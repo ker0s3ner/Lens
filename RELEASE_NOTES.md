@@ -1,3 +1,26 @@
+# Lens 0.6.520 — Fourier
+
+- Import global PDB data names and declared type spellings from both global and module symbol streams.
+- Show recovered PDB global types in the Data list and address comments.
+- Use validated PDB struct and union layouts to name direct global fields in the listing.
+- Create data cross-references from validated pointer members of PDB-typed globals.
+- Recover inline CodeView primitive types for PDB globals, even when the type is not in the TPI map.
+- Use PDB scalar widths and pointer classification during automatic data analysis.
+- Normalize `const`, `volatile`, and `restrict` qualifiers when classifying PDB scalar globals.
+- Seed pseudocode type inference with PDB global types so assignments and dereferences can inherit known pointer and record types.
+- Expose PDB global data types through the Rhai `type_at()` API.
+- Include imported debug layouts in Rhai type exports and global type records in CLI analysis JSON.
+- Distinguish Registry `Reg*` status returns from similarly named `Register*` results in dynamic event summaries.
+- Interpret `RegisterClass*` results as class atoms and `RegisterServiceCtrlHandler*` results as handles.
+- Summarize Unix file-descriptor return conventions for common open, socket, shared-memory, and process-descriptor APIs.
+- Recognize the `MAP_FAILED` sentinel for stepped-over `mmap` calls.
+- Summarize null and non-null allocation results for common allocation APIs.
+- Distinguish reported fork/clone failure, child-process, and child-process-ID results.
+- Summarize Unix read/write/network I/O byte counts separately from failure sentinels.
+- Interpret common Unix zero-success status APIs, including memory protection, file, process, and sandbox calls.
+- Preserve raw return values alongside every recognized outcome; outcomes describe reported API results, not proof of system effects.
+- Carry forward the last complete weighted parity audit, 41.8% from 0.6.514. Builds 0.6.515–0.6.520 have not received a full category audit; the 50% target remains unverified and unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
 # Lens 0.6.519 — Fourier
 
 - Link debugger stop and behavior events to their exact zero-based instruction-trace step and show the one-based step in the UI.
