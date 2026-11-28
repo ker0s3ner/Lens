@@ -2467,6 +2467,28 @@ impl<'a> Dc<'a> {
                     let (a, _) = self.mem_operand(&mut st, ins, sz);
                     self.write_op(&mut st, ins, 0, a);
                 }
+                // VEX arithmetic is non-destructive: operand 0 is only the
+                // destination, while operands 1 and 2 are the actual inputs.
+                // Reusing the legacy two-operand path would read the previous
+                // destination value and silently drop the final source.
+                Mnemonic::Vaddps | Mnemonic::Vaddpd | Mnemonic::Vsubps | Mnemonic::Vsubpd
+                | Mnemonic::Vmulps | Mnemonic::Vmulpd | Mnemonic::Vdivps | Mnemonic::Vdivpd
+                | Mnemonic::Vminss | Mnemonic::Vminsd | Mnemonic::Vminps | Mnemonic::Vminpd
+                | Mnemonic::Vmaxss | Mnemonic::Vmaxsd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd
+                if ins.op_count() >= 3 => {
+                    let a = self.read_op(&mut st, ins, 1);
+                    let b = self.read_op(&mut st, ins, 2);
+                    let r = match m {
+                        Mnemonic::Vaddps | Mnemonic::Vaddpd => bin("+", a, b),
+                        Mnemonic::Vsubps | Mnemonic::Vsubpd => bin("-", a, b),
+                        Mnemonic::Vmulps | Mnemonic::Vmulpd => bin("*", a, b),
+                        Mnemonic::Vminss | Mnemonic::Vminsd | Mnemonic::Vminps | Mnemonic::Vminpd => Ex::Call(Box::new(var("fmin")), vec![a, b]),
+                        Mnemonic::Vmaxss | Mnemonic::Vmaxsd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd => Ex::Call(Box::new(var("fmax")), vec![a, b]),
+                        _ => bin("/", a, b),
+                    };
+                    st.flags = Flags::Op(r.clone());
+                    self.write_op(&mut st, ins, 0, r);
+                }
                 Mnemonic::Xchg => {
                     let a = self.read_op(&mut st, ins, 0);
                     let b = self.read_op(&mut st, ins, 1);
