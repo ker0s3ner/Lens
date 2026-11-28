@@ -150,7 +150,7 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
         out.push(ThreatSignal { severity: 3, name: "Persistence behavior".into(), evidence: format!("imports: {}", c.apis.join(", ")) });
     }
     if let Some(c) = has("Credential store") {
-        out.push(ThreatSignal { severity: 2, name: "Credential store access".into(), evidence: format!("imports: {}; review the call paths and runtime context", c.apis.join(", ")) });
+        out.push(ThreatSignal { severity: 2, name: "Credential store activity".into(), evidence: format!("imports: {}; review the call paths and runtime context", c.apis.join(", ")) });
     }
     if let Some(c) = has("Keyboard & screen capture") {
         out.push(ThreatSignal { severity: 3, name: "Input or screen capture".into(), evidence: format!("imports: {}", c.apis.join(", ")) });
@@ -245,7 +245,7 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     }
     correlated_signal(&mut out, capabilities, "File downloads", "Loads code at run time", 3, "Download and runtime loading", "download and dynamic-loading capabilities coexist");
     correlated_signal(&mut out, capabilities, "Shared and anonymous memory APIs", "Loads code at run time", 3, "Shared/anonymous memory with runtime code loading", "shared/anonymous-memory APIs and code-loading APIs coexist in this binary; inspect call sites and control flow to confirm a relationship");
-    correlated_signal(&mut out, capabilities, "Credential store", "Network", 2, "Credential access with network capability", "credential-store and network capabilities coexist");
+    correlated_signal(&mut out, capabilities, "Credential store", "Network", 2, "Credential activity with network capability", "credential-store and network capabilities coexist");
     correlated_signal(&mut out, capabilities, "Keyboard & screen capture", "Network", 3, "Capture with network capability", "input or screen capture and network capabilities coexist");
     correlated_signal(&mut out, capabilities, "Registry & settings", "Persistence mechanisms", 2, "Settings with persistence capability", "settings access and persistence capabilities coexist");
     correlated_signal(&mut out, capabilities, "Process injection primitives", "Process control", 3, "Injection with process control", "process-memory or thread-control primitives coexist with process control");
@@ -632,7 +632,7 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Registry & settings", &["RegOpenKey", "RegSetValue", "RegQueryValue", "RegGetValue", "RegEnumKey", "RegEnumValue", "RegCreateKey", "RegDeleteKey", "NSUserDefaults", "CFPreferences", "GetPrivateProfile"]),
     ("Configuration removal", &["RegDeleteKey", "RegDeleteValue", "RegDeleteTree", "DeleteValue", "DeleteKey"]),
     ("Persistence mechanisms", &["CreateService", "ChangeServiceConfig", "StartService", "ChangeServiceConfig2", "NtLoadDriver", "ZwLoadDriver", "RegisterTaskDefinition", "SMAppServiceRegister", "LSSharedFileListInsertItemURL"]),
-    ("Credential store", &["CredRead", "CredEnumerate", "LsaRetrievePrivateData", "SecItemCopyMatching", "SecKeychainFindGenericPassword", "pam_get_authtok"]),
+    ("Credential store", &["CredRead", "CredWrite", "CredDelete", "CredEnumerate", "LsaRetrievePrivateData", "SecItemCopyMatching", "SecKeychainFindGenericPassword", "pam_get_authtok"]),
     ("Cryptography", &["Crypt", "BCrypt", "NCrypt", "EVP_", "AES_", "RSA_", "SHA256", "MD5", "CC_SHA", "CC_MD5", "CCCrypt", "SecKey", "SecRandom", "mbedtls", "sodium_", "gcry_"]),
     ("Memory tricks", &["VirtualAlloc", "VirtualProtect", "WriteProcessMemory", "ReadProcessMemory", "NtReadVirtualMemory", "ZwReadVirtualMemory", "NtQueryVirtualMemory", "ZwQueryVirtualMemory", "CreateRemoteThread", "NtUnmapViewOfSection", "mprotect", "mmap", "mremap", "madvise", "mlock", "munlock", "ptrace", "task_for_pid", "mach_vm_"]),
     ("Shared and anonymous memory APIs", &["memfd_create", "memfd_secret", "shm_open", "shmget", "shmat"]),

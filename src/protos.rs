@@ -392,6 +392,8 @@ LONG RegDeleteValueW(void *key, const uint16_t *value); LONG RegDeleteKeyW(void 
 LONG RegCloseKey(void *key); LONG RegEnumKeyExW(void *key, DWORD index, uint16_t *name, DWORD *name_length, DWORD *reserved, uint16_t *class_name, DWORD *class_length, uint64_t *last_write_time);
 LONG RegEnumValueW(void *key, DWORD index, uint16_t *value_name, DWORD *value_name_length, DWORD *reserved, DWORD *type, uint8_t *data, DWORD *data_size);
 LONG RegGetValueW(void *key, LPCWSTR subkey, LPCWSTR value_name, DWORD flags, DWORD *type, void *data, DWORD *data_size);
+BOOL CredReadW(LPCWSTR target, DWORD type, DWORD flags, void **credential); BOOL CredWriteW(const void *credential, DWORD flags);
+BOOL CredDeleteW(LPCWSTR target, DWORD type, DWORD flags); void CredFree(void *buffer);
 void *OpenSCManagerW(const uint16_t *machine, const uint16_t *database, DWORD access);
 void *OpenServiceW(void *manager, const uint16_t *service_name, DWORD access);
 void *CreateServiceW(void *manager, const uint16_t *name, const uint16_t *display_name, DWORD access, DWORD service_type, DWORD start_type, DWORD error_control, const uint16_t *path, const uint16_t *group, DWORD *tag, const uint16_t *dependencies, const uint16_t *account, const uint16_t *password);

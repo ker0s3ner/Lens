@@ -288,6 +288,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve collaboration and interchange; IDC/Ghidra script and JSON/map exports and partial IDC/Ghidra import already exist, but richer database import remains.
 
 ## Done so far (toward parity)
+- Windows Credential Manager write/delete APIs now join read/enumeration calls in static credential-store clues and dynamic event categories, with typed credential and target arguments.
 - Static behavior clues now recognize Windows registry enumeration and service start/configuration/driver-load APIs; built-in prototypes expose their typed names, buffers, handles, status outputs, and service configuration arguments to pseudocode and runtime triage.
 - Watched behavior API calls now retain their expected return address; Step over records completion only when the debugger stops there and captures the architecture's ABI return register for non-void prototypes, carrying both details into JSON/TSV event exports.
 - Dynamic API triage now groups Windows service start/delete and driver-loading calls with persistence, and includes native registry enumeration/deletion calls in registry events.
