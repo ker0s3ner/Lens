@@ -416,6 +416,10 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         if signed < 0 { "reported process creation failure" }
         else if signed == 0 { "reported child process" }
         else { "reported child process ID" }
+    } else if matches!(name.as_str(), "read" | "pread" | "pread64" | "readv" | "write" | "pwrite" | "pwrite64" | "writev" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto" | "sendmsg" | "copy_file_range" | "splice") {
+        if signed < 0 { "reported I/O failure (-1 or errno)" } else { "reported I/O byte count" }
+    } else if matches!(name.as_str(), "close" | "mprotect" | "munmap" | "ftruncate" | "unlink" | "unlinkat" | "rename" | "renameat" | "renameat2" | "chmod" | "fchmod" | "mkdir" | "mkdirat" | "rmdir" | "kill" | "ptrace" | "seccomp" | "prctl" | "pledge" | "unveil") {
+        if signed == 0 { "reported success (status 0)" } else { "reported failure (-1 or errno)" }
     } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject") {
         if numeric == 0 { "reported false (API failure)" } else { "reported true" }
     } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew") {

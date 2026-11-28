@@ -151,7 +151,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - Unreleased after 0.6.519: imported PDB scalar and pointer globals seed data-width and pointer classification, so the Data list and generated names use recovered widths.
 - Unreleased after 0.6.519: PDB global types seed pseudocode type inference, allowing local assignments and dereferences to inherit global pointer and record types.
 - Unreleased after 0.6.519: dynamic return summaries distinguish Registry `Reg*` status APIs from similarly named `Register*` BOOL APIs, avoiding false success/failure labels.
-- Unreleased after 0.6.519: dynamic return summaries recognize Unix descriptor, `mmap`, allocation, and process-creation result conventions when an API call is stepped over.
+- Unreleased after 0.6.519: dynamic return summaries recognize Unix descriptor, `mmap`, allocation, process-creation, I/O byte-count, and zero-status API conventions when a call is stepped over.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.
 - Recent debug events can be copied as a compact runtime handoff.
