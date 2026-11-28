@@ -2328,6 +2328,19 @@ impl<'a> Dc<'a> {
                     let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
                     self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(&format!("__{:?}", m))), args));
                 }
+                Mnemonic::Vandps | Mnemonic::Vandpd | Mnemonic::Vandnps | Mnemonic::Vandnpd
+                | Mnemonic::Vorps | Mnemonic::Vorpd | Mnemonic::Vxorps | Mnemonic::Vxorpd
+                if ins.op_count() >= 3 => {
+                    let a = self.read_op(&mut st, ins, 1);
+                    let b = self.read_op(&mut st, ins, 2);
+                    let r = match m {
+                        Mnemonic::Vandps | Mnemonic::Vandpd => bin("&", a, b),
+                        Mnemonic::Vandnps | Mnemonic::Vandnpd => bin("&", un("~", a), b),
+                        Mnemonic::Vorps | Mnemonic::Vorpd => bin("|", a, b),
+                        _ => bin("^", a, b),
+                    };
+                    self.write_op(&mut st, ins, 0, r);
+                }
                 Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movapd | Mnemonic::Movupd | Mnemonic::Movdqa
                 | Mnemonic::Movdqu | Mnemonic::Movq | Mnemonic::Movd | Mnemonic::Movss | Mnemonic::Movsd | Mnemonic::Vmovss | Mnemonic::Vmovsd
                 | Mnemonic::Vmovaps | Mnemonic::Vmovups | Mnemonic::Vmovapd | Mnemonic::Vmovupd | Mnemonic::Vmovdqa | Mnemonic::Vmovdqu => {
@@ -2674,11 +2687,17 @@ impl<'a> Dc<'a> {
                     let b = self.read_op(&mut st, ins, 1);
                     st.flags = if a == b { Flags::Op(a) } else { Flags::Op(bin("&", a, b)) };
                 }
+                Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtss2sd | Mnemonic::Vcvtsd2ss
+                if ins.op_count() >= 3 => {
+                    let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(&format!("__{:?}", m))), args));
+                }
                 Mnemonic::Cvtsi2sd | Mnemonic::Cvtsi2ss | Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss | Mnemonic::Cvttsd2si | Mnemonic::Cvttss2si
-                | Mnemonic::Cvtsd2si | Mnemonic::Cvtss2si => {
+                | Mnemonic::Cvtsd2si | Mnemonic::Cvtss2si | Mnemonic::Vcvttsd2si | Mnemonic::Vcvttss2si
+                | Mnemonic::Vcvtsd2si | Mnemonic::Vcvtss2si => {
                     let t = match m {
-                        Mnemonic::Cvtsi2sd | Mnemonic::Cvtss2sd => "double",
-                        Mnemonic::Cvtsi2ss | Mnemonic::Cvtsd2ss => "float",
+                        Mnemonic::Cvtsi2sd | Mnemonic::Cvtss2sd | Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtss2sd => "double",
+                        Mnemonic::Cvtsi2ss | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtsd2ss => "float",
                         _ => "int64_t",
                     };
                     let v = self.read_op(&mut st, ins, 1);
@@ -3889,17 +3908,21 @@ fn decompile_inner(
             let ty = match ins.mnemonic() {
                 Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss
                 | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss
-                | Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Cvtsi2ss | Mnemonic::Cvtss2sd => "float",
+                | Mnemonic::Vminss | Mnemonic::Vmaxss | Mnemonic::Movss | Mnemonic::Vmovss
+                | Mnemonic::Cvtsi2ss | Mnemonic::Cvtss2sd | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtsd2ss => "float",
                 Mnemonic::Addsd | Mnemonic::Subsd | Mnemonic::Mulsd | Mnemonic::Divsd
                 | Mnemonic::Vaddsd | Mnemonic::Vsubsd | Mnemonic::Vmulsd | Mnemonic::Vdivsd
-                | Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Cvtsi2sd | Mnemonic::Cvtsd2ss => "double",
+                | Mnemonic::Vminsd | Mnemonic::Vmaxsd | Mnemonic::Movsd | Mnemonic::Vmovsd
+                | Mnemonic::Cvtsi2sd | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtss2sd => "double",
                 Mnemonic::Addps | Mnemonic::Subps | Mnemonic::Mulps | Mnemonic::Divps
                 | Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Paddd | Mnemonic::Psubd => "__m128",
                 Mnemonic::Vaddps | Mnemonic::Vsubps | Mnemonic::Vmulps | Mnemonic::Vdivps
+                | Mnemonic::Vandps | Mnemonic::Vandnps | Mnemonic::Vorps | Mnemonic::Vxorps
                 | Mnemonic::Vmovaps | Mnemonic::Vmovups | Mnemonic::Vmovdqa | Mnemonic::Vmovdqu => "__m256",
                 Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd
                 | Mnemonic::Movapd | Mnemonic::Movupd | Mnemonic::Xorpd | Mnemonic::Andpd => "__m128d",
                 Mnemonic::Vaddpd | Mnemonic::Vsubpd | Mnemonic::Vmulpd | Mnemonic::Vdivpd
+                | Mnemonic::Vandpd | Mnemonic::Vandnpd | Mnemonic::Vorpd | Mnemonic::Vxorpd
                 | Mnemonic::Vmovapd | Mnemonic::Vmovupd => "__m256d",
                 _ => continue,
             };
