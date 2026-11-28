@@ -611,6 +611,25 @@ fn effective_event_severity<'a>(
 }
 
 type RuntimeCall = (u64, u64, u64, String, String, Vec<String>);
+type RuntimeBehaviorSequence = (u64, u64, u64, u64, String, String);
+
+fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequence> {
+    let is_memory_write = |name: &str| ["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid"]
+        .iter().any(|api| name.contains(api));
+    let is_thread_control = |name: &str| ["CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "thread_create_running"]
+        .iter().any(|api| name.contains(api));
+    let mut sequences = Vec::new();
+    for (index, write) in calls.iter().enumerate() {
+        if !is_memory_write(&write.4) { continue; }
+        let end = (index + 1 + 32).min(calls.len());
+        if let Some(control) = calls[index + 1..end].iter().find(|call| {
+            call.0.saturating_sub(write.0) <= 256 && is_thread_control(&call.4)
+        }) {
+            sequences.push((write.0, control.0, write.2, control.2, write.4.clone(), control.4.clone()));
+        }
+    }
+    sequences
+}
 
 fn signal_matches_callee(signal: &crate::detect::ThreatSignal, callee_name: &str) -> bool {
     signal.evidence.strip_prefix("imports:")
@@ -1275,6 +1294,7 @@ impl LensApp {
             (Some(d), Some(l)) => observed_runtime_calls(&d.trace, d.trace_total_steps.saturating_sub(d.trace.len() as u64), &l.an, &l.names, &l.det.threat_signals),
             _ => vec![],
         };
+        let behavior_sequences = observed_behavior_sequences(&runtime_calls);
         let dynamic_lookup: HashMap<u64, (String, Vec<String>)> = dynamic_trace.iter().cloned().fold(HashMap::new(), |mut map, (address, name, signals)| {
             map.entry(address).or_insert((name, signals));
             map
@@ -1527,6 +1547,7 @@ impl LensApp {
                                 }
                                 let signal_hit_counts = weighted_signal_counts(&d.trace, &dynamic_lookup);
                                 let observed_calls = runtime_calls.iter().map(|(step, from, to, caller, callee, signals)| serde_json::json!({"step": step, "from": from, "to": to, "caller": caller, "callee": callee, "heuristic_signals": signals})).collect::<Vec<_>>();
+                                let observed_sequences = behavior_sequences.iter().map(|(first_step, last_step, first_pc, last_pc, write_api, control_api)| serde_json::json!({"kind": "ordered_memory_write_then_thread_control", "first_step": first_step, "last_step": last_step, "first_pc": first_pc, "last_pc": last_pc, "memory_write_api": write_api, "thread_control_api": control_api, "heuristic": true})).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                                     serde_json::json!({"id": event.id, "category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "trace_step": event.trace_step, "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
@@ -1539,7 +1560,7 @@ impl LensApp {
                                     *counts.entry(runtime_event_category(event, annotation).to_string()).or_default() += 1;
                                     counts
                                 });
-                                let value = serde_json::json!({"schema": "lens.dynamic-trace.v1", "entries": d.trace.len(), "unique_addresses": unique_addresses, "hot_addresses": hot_addresses, "max_hits": max_hits, "flagged_addresses": flagged_addresses, "flagged_functions": flagged_functions, "flagged_function_names": flagged_function_names, "heuristic_matches": heuristic_matches, "signal_names": signal_names, "signal_counts": signal_counts, "signal_hit_counts": signal_hit_counts, "observed_call_count": observed_calls.len(), "observed_calls": observed_calls, "event_count": d.dynamic_events.len(), "event_capacity": 512, "event_severity_counts": event_counts, "event_category_counts": event_category_counts, "events": d.dynamic_events.iter().map(|event| event.message.clone()).collect::<Vec<_>>(), "runtime_events": runtime_events, "records": records});
+                                let value = serde_json::json!({"schema": "lens.dynamic-trace.v1", "entries": d.trace.len(), "unique_addresses": unique_addresses, "hot_addresses": hot_addresses, "max_hits": max_hits, "flagged_addresses": flagged_addresses, "flagged_functions": flagged_functions, "flagged_function_names": flagged_function_names, "heuristic_matches": heuristic_matches, "signal_names": signal_names, "signal_counts": signal_counts, "signal_hit_counts": signal_hit_counts, "observed_call_count": observed_calls.len(), "observed_calls": observed_calls, "observed_behavior_sequence_count": observed_sequences.len(), "observed_behavior_sequences": observed_sequences, "event_count": d.dynamic_events.len(), "event_capacity": 512, "event_severity_counts": event_counts, "event_category_counts": event_category_counts, "events": d.dynamic_events.iter().map(|event| event.message.clone()).collect::<Vec<_>>(), "runtime_events": runtime_events, "records": records});
                                 match std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap_or_default()) {
                                     Ok(_) => d.console.push(format!("trace JSON exported to {}", path.display())),
                                     Err(error) => d.console.push(format!("trace JSON export failed: {error}")),
@@ -1630,6 +1651,14 @@ impl LensApp {
                             let label = format!("step {step} · {caller} → {callee} · {to:016X}{}", if signals.is_empty() { String::new() } else { format!(" · {}", signals.join(", ")) });
                             if ui.add(egui::Button::new(RichText::new(label).small().color(if signals.is_empty() { p.muted } else { p.edge_not }))).clicked() { goto = Some(*to); }
                             ui.label(RichText::new(format!("call at {from:016X}")).monospace().small().color(p.muted));
+                        }
+                        if !behavior_sequences.is_empty() {
+                            ui.label(RichText::new(format!("OBSERVED BEHAVIOR SEQUENCES · {} heuristic", behavior_sequences.len())).small().color(p.edge_not));
+                            ui.label(RichText::new("Ordered call-site evidence only; this does not establish that an operation succeeded or prove malware activity.").small().color(p.muted));
+                            for (first_step, last_step, _, last_pc, write_api, control_api) in behavior_sequences.iter().rev().take(8) {
+                                let label = format!("steps {first_step}–{last_step} · {write_api} → {control_api} · {last_pc:016X}");
+                                if ui.add(egui::Button::new(RichText::new(label).small().color(p.edge_not))).clicked() { goto = Some(*last_pc); }
+                            }
                         }
                     }
                     if !d.dynamic_events.is_empty() {
