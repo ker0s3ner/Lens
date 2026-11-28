@@ -171,6 +171,11 @@ fn compare_operator(mn: &str) -> &'static str {
     if matches!(mn, "sltu" | "sltiu") { "<u" } else { "<" }
 }
 
+fn unsigned_compare_operands(width: u8, left: Ex, right: Ex) -> (Ex, Ex) {
+    let ty = if width <= 4 { "uint32_t" } else { "uint64_t" };
+    (Ex::Cast(ty, Box::new(left)), Ex::Cast(ty, Box::new(right)))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fam {
     A64,
@@ -959,6 +964,9 @@ fn g_condition(dc: &mut Dc, st: &mut St, fm: Fam, mn: &str, ops: &[String]) -> E
             // branches compare registers directly
             let a = reg(0).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Raw("?".into()));
             let b = ops.get(1).and_then(|s| parse_reg(fm, s)).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+            let unsigned = matches!(mn, "bltu" | "bgeu" | "bgtu" | "bleu");
+            let width = reg(0).map(|r| r.w).unwrap_or(8);
+            let (a, b) = if unsigned { unsigned_compare_operands(width, a, b) } else { (a, b) };
             match mn.trim_start_matches("c.") {
                 "beq" => cmp("==", a, b),
                 "bne" => cmp("!=", a, b),
@@ -1928,7 +1936,12 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::Rv | Fam::Mips, "slt" | "slti" | "sltu" | "sltiu") => {
             let (a, b) = (dc.g_val(st, o(1), None), dc.g_val(st, o(2), None));
-            set(dc, st, 0, Ex::Bin(compare_operator(base_mn), Box::new(a), Box::new(b)));
+            let operator = compare_operator(base_mn);
+            let (a, b) = if operator == "<u" {
+                let width = reg(0).map(|register| register.w).unwrap_or(8);
+                unsigned_compare_operands(width, a, b)
+            } else { (a, b) };
+            set(dc, st, 0, Ex::Bin("<", Box::new(a), Box::new(b)));
         }
         (Fam::Rv, "seqz") => {
             let a = dc.g_val(st, o(1), None);
