@@ -3068,8 +3068,14 @@ impl Emit<'_> {
                 _ => return None,
             }
         }
-        let Some(exit) = common_exit else { return None };
-        let Some(&exit_block) = self.idx.get(&exit) else { return None };
+        let exit_block = if let Some(exit) = common_exit {
+            let Some(&block) = self.idx.get(&exit) else { return None };
+            block
+        } else if cases.iter().all(|(block, _)| matches!(self.outs[*block].term, Term::Ret(_))) {
+            cases.iter().map(|(block, _)| *block).max()?.saturating_add(1)
+        } else {
+            return None;
+        };
         if exit_block <= dispatch || cases.iter().any(|(block, _)| *block == exit_block) { return None; }
         let case_blocks: HashSet<usize> = cases.iter().map(|(block, _)| *block).collect();
         if (dispatch + 1..exit_block).any(|block| !case_blocks.contains(&block)) { return None; }
@@ -3104,7 +3110,7 @@ impl Emit<'_> {
             self.done.insert(block);
         }
         self.line(ind, addr, "}".into());
-        Some(dispatch + 1)
+        Some(exit_block)
     }
 
     fn emit_one(&mut self, i: usize, hi: usize, ind: usize, lp: Option<(usize, usize)>) -> usize {
