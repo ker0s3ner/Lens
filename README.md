@@ -28,6 +28,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - Contiguous matching data elements can be promoted to a persistent inferred array from the same workflow.
 - Control-flow analysis recognizes additional C++, Rust and Swift panic/trap entry points as non-returning.
 - Prototype parsing preserves named function-pointer parameters and emits valid callback signatures.
+- When no prototype is available, pseudocode infers a return type from consistent typed return expressions, including pointer returns with null exit paths; mixed or unknown returns keep the architecture-width integer fallback.
 - Known prototype return types now propagate through simple temporary-to-temporary assignments in pseudocode declarations.
 - Identify direct and imported-slot forwarding thunks, including common `nop`/`endbr`-decorated stubs, and show their destination in function lists.
 - Detect conservative vtable-like runs in read-only data by validating consecutive pointers into executable code, including Itanium C++ tables with offset-to-top and typeinfo headers; available RTTI symbols are converted to readable C++ names in Lists and JSON. Objective-C method/property-name sections in Mach-O files receive selector-aware `sel_` names, Swift `$s` symbols get readable component names, and Swift reflection/type-reference strings receive `swift_` names.

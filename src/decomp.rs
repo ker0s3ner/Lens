@@ -3700,7 +3700,14 @@ fn decompile_inner(
             if p.variadic { ps.push("...".into()); }
             (p.ret.clone(), ps)
         }
-        None => ((if returns_value { ptype } else { "void" }).to_string(), params),
+        None => {
+            let inferred = if returns_value {
+                infer_return_type(&outs, &render_types, structs).unwrap_or(ptype)
+            } else {
+                "void"
+            };
+            (inferred.to_string(), params)
+        }
     };
     lines.push(DLine {
         text: format!("{} {}({})", ret_ty, name, if params.is_empty() { "void".to_string() } else { params.join(", ") }),
@@ -3951,6 +3958,37 @@ fn render_expression_type(expression: &Ex, types: &HashMap<String, String>, stru
         }
         _ => None,
     }
+}
+
+fn infer_return_type(
+    outs: &[BlockOut],
+    types: &HashMap<String, String>,
+    structs: &[crate::types::StructDef],
+) -> Option<String> {
+    let mut inferred: Option<String> = None;
+    let mut saw_null_return = false;
+    for out in outs {
+        let Term::Ret(value) = &out.term else { continue };
+        let Some(value) = value else { return None };
+        if let Some(candidate) = render_expression_type(value, types, structs) {
+            if inferred.as_ref().is_some_and(|existing| existing != &candidate) {
+                return None;
+            }
+            inferred = Some(candidate);
+        } else if constant_value(value) == Some(Ex::Num(0)) {
+            saw_null_return = true;
+        } else {
+            return None;
+        }
+    }
+    let inferred = inferred?;
+    // Keep pointer/null exit paths typed when every otherwise-unknown return
+    // is the conventional null value. Other untyped return expressions remain
+    // ambiguous and fall back to the architecture-width integer type.
+    if saw_null_return && !is_pointer_type(&inferred, structs) {
+        return None;
+    }
+    Some(inferred)
 }
 
 fn infer_render_types(outs: &[BlockOut]) -> HashMap<String, String> {
