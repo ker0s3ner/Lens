@@ -232,7 +232,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 
 ## Phase 1 - Reliability (first, everything else depends on it)
 - Expand the existing 200-program system-binary run into a repeatable corpus covering ELF, PE, Mach-O, stripped files, dylibs, and Go/Rust/Swift; fix crashes and incorrect results found by it.
-- Performance on 100 MB+ files: GitHub Actions analyzed a 104,865,792-byte synthetic ELF with a 100 MiB file-backed segment and 128 MiB of virtual zero-fill in 3.373 s at 212.80 MiB peak RSS (120-second and 384-MiB limits). The earlier 0.6.505 run measured 134,225,920 bytes in 2.520 s at 267.77 MiB. Lens avoids per-segment zero-fill allocations and reads virtual zeros lazily. These synthetic measurements do not replace broader real-binary measurements. Background analysis and incremental listing remain open. Call-graph expansion bounds high-fanout neighborhoods, indexes visible neighbors, preserves crossing edges, and surfaces truncation.
+- Performance on 100 MB+ files: GitHub Actions analyzed a 104,865,792-byte synthetic ELF with a 100 MiB file-backed segment and 128 MiB of virtual zero-fill in 3.373 s at 212.80 MiB peak RSS (120-second and 384-MiB limits). The earlier 0.6.505 run measured 134,225,920 bytes in 2.520 s at 267.77 MiB. Lens avoids per-segment zero-fill allocations and reads virtual zeros lazily. These synthetic measurements do not replace broader real-binary measurements. Background analysis and incremental listing remain open. Call and caller adjacency plus switch destinations are indexed once during analysis; graph expansion uses bounded indexes and retains its visible-neighbor caps, crossing edges, and truncation notices.
 - Add a repeatable regression suite with golden outputs for disassembly and pseudocode; the repository has targeted unit tests, but not this corpus-level suite.
 
 ## Phase 2 - Analysis depth
@@ -285,6 +285,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve collaboration and interchange; IDC/Ghidra script and JSON/map exports and partial IDC/Ghidra import already exist, but richer database import remains.
 
 ## Done so far (toward parity)
+- Call graphs now read pre-indexed function callers and switch destinations, avoiding per-expansion xref and instruction scans while keeping depth, node, neighbor, and edge bounds.
 - Debugger attach and remote startup validate positive platform-range PIDs, hostnames/IP addresses, bracketed IPv6, and nonzero ports before invoking LLDB.
 - Prototype-seeded local types now carry pointer parameters through callback typedefs into call arguments and pointer-return inference; callback null constants render with C-compatible function-pointer casts.
 - Malware triage now distinguishes explicit persistence mechanisms from ordinary registry/preferences access and flags credential-store imports with explainable evidence; runtime call matching parses the API evidence list independently of explanatory text.

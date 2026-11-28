@@ -14,9 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 const CALL_GRAPH_MAX_NODES: usize = 120;
 const CALL_GRAPH_MAX_NEIGHBORS: usize = 24;
-const CALL_GRAPH_MAX_INSTRUCTIONS_PER_FUNCTION: usize = 8192;
 const CALL_GRAPH_MAX_EDGES: usize = 2048;
-const CALL_GRAPH_MAX_CALLER_XREFS: usize = CALL_GRAPH_MAX_NEIGHBORS * 8;
 const CALL_GRAPH_MAX_CALLEE_TARGETS: usize = CALL_GRAPH_MAX_NEIGHBORS * 8;
 use std::path::Path;
 use std::sync::Arc;
@@ -1101,25 +1099,27 @@ fn callees_of(l: &Loaded, f: u64) -> (Vec<u64>, bool) {
     if func.kind == FuncKind::Import {
         return (vec![], false);
     }
-    // Analysis already canonicalizes direct calls, indirect import-slot calls,
-    // and conservative tail-call edges in Function::calls. Reusing that index
-    // avoids rescanning thousands of instructions every time the graph opens.
-    let mut truncated = func.calls.len() > CALL_GRAPH_MAX_CALLEE_TARGETS || func.insn_count > CALL_GRAPH_MAX_INSTRUCTIONS_PER_FUNCTION;
-    let mut v: Vec<u64> = func.calls.iter().copied().take(CALL_GRAPH_MAX_CALLEE_TARGETS)
+    // Both call and switch adjacency are built during analysis. Graph expansion
+    // therefore reads bounded indexes instead of rescanning a large function's
+    // instructions on the UI thread each time a node is visited.
+    let direct_count = func.calls.len().min(CALL_GRAPH_MAX_CALLEE_TARGETS);
+    let mut truncated = func.calls.len() > direct_count;
+    let mut v: Vec<u64> = func.calls.iter().copied().take(direct_count)
         .filter(|target| l.an.functions.contains_key(target))
         .collect();
-    // Indirect switch cases have no single instruction target. Walk only this
-    // function's instructions and consult the analyzer's indexed switch map;
-    // this bounded scan preserves case edges without redoing call discovery.
-    let mut switch_target_budget = CALL_GRAPH_MAX_CALLEE_TARGETS;
-    for a in func.blocks.iter().flat_map(|b| b.insns.iter().copied()).take(CALL_GRAPH_MAX_INSTRUCTIONS_PER_FUNCTION) {
-        if switch_target_budget == 0 { truncated = true; break; }
-        if let Some(targets) = l.an.switches.get(&a) {
-            let inspected = targets.len().min(switch_target_budget);
-            v.extend(targets.iter().copied().take(inspected).filter(|target| l.an.functions.contains_key(target)));
-            truncated |= targets.len() > inspected;
-            switch_target_budget -= inspected;
+    let switch_addresses = l.an.switches_by_function.get(&f).map(Vec::as_slice).unwrap_or(&[]);
+    let mut switch_target_budget = CALL_GRAPH_MAX_CALLEE_TARGETS.saturating_sub(direct_count);
+    for &address in switch_addresses {
+        if switch_target_budget == 0 {
+            truncated = true;
+            break;
         }
+        let Some(targets) = l.an.switches.get(&address) else { continue };
+        let inspected = targets.len().min(switch_target_budget);
+        v.extend(targets.iter().copied().take(inspected)
+            .filter(|target| l.an.functions.contains_key(target)));
+        truncated |= targets.len() > inspected;
+        switch_target_budget -= inspected;
     }
     v.sort_unstable();
     v.dedup();
@@ -1129,24 +1129,11 @@ fn callees_of(l: &Loaded, f: u64) -> (Vec<u64>, bool) {
 }
 
 fn callers_of(l: &Loaded, f: u64) -> (Vec<u64>, bool) {
-    // Analysis keeps each xref list sorted by source address. Filter and cap
-    // before resolving containing functions so extreme fan-in stays bounded.
-    let mut v = Vec::with_capacity(CALL_GRAPH_MAX_NEIGHBORS * 4);
-    let mut truncated = false;
-    if let Some(refs) = l.an.xrefs_to.get(&f) {
-        let mut matching = refs.iter().filter(|x| matches!(x.kind, crate::analysis::XrefKind::Call | crate::analysis::XrefKind::Jump));
-        for _ in 0..CALL_GRAPH_MAX_CALLER_XREFS {
-            let Some(x) = matching.next() else { break };
-            if let Some(caller) = l.an.function_containing(x.from).map(|func| func.start) {
-                if caller != f { v.push(caller); }
-            }
-        }
-        truncated = matching.next().is_some();
-    }
-    v.sort_unstable();
-    v.dedup();
-    truncated |= v.len() > CALL_GRAPH_MAX_NEIGHBORS * 4;
-    v.truncate(CALL_GRAPH_MAX_NEIGHBORS * 4);
+    let max_callers = CALL_GRAPH_MAX_NEIGHBORS * 4;
+    let callers = l.an.callers.get(&f).map(Vec::as_slice).unwrap_or(&[]);
+    let mut matching = callers.iter().copied().filter(|caller| *caller != f);
+    let v = matching.by_ref().take(max_callers).collect();
+    let truncated = matching.next().is_some();
     (v, truncated)
 }
 

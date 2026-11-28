@@ -186,6 +186,10 @@ pub struct Analysis {
     pub switches: HashMap<u64, Vec<u64>>,
     /// Zero-based case indices aligned with each recovered switch target.
     pub switch_case_indices: HashMap<u64, Vec<i64>>,
+    /// Function-level callers indexed once from the canonical call edges.
+    pub callers: HashMap<u64, Vec<u64>>,
+    /// Switch-table addresses grouped by their owning function for call-graph lookup.
+    pub switches_by_function: HashMap<u64, Vec<u64>>,
     /// Conservative vtable-like tables: table address -> consecutive code pointers.
     /// Only runs with at least two executable, mapped targets are reported.
     pub vtables: HashMap<u64, Vec<u64>>,
@@ -1889,6 +1893,47 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         names.insert(*t, (format!("{pre}_{:X}", t), NameKind::Data));
     }
 
+    let mut callers: HashMap<u64, Vec<u64>> = HashMap::new();
+    for function in functions.values() {
+        for &target in &function.calls {
+            if functions.contains_key(&target) {
+                callers.entry(target).or_default().push(function.start);
+            }
+        }
+    }
+    // Preserve jump xrefs that reach function entries even when the control
+    // transfer was too unusual to become a canonical Function::calls edge.
+    for (&target, refs) in &xrefs_to {
+        if !functions.contains_key(&target) {
+            continue;
+        }
+        for reference in refs.iter().filter(|reference| reference.kind == XrefKind::Jump) {
+            let Some((&source, function)) = functions.range(..=reference.from).next_back() else { continue };
+            if source != target
+                && reference.from < function.end
+                && function.blocks.iter().any(|block| reference.from >= block.start && reference.from < block.end)
+            {
+                callers.entry(target).or_default().push(source);
+            }
+        }
+    }
+    for sources in callers.values_mut() {
+        sources.sort_unstable();
+        sources.dedup();
+    }
+    let mut switches_by_function: HashMap<u64, Vec<u64>> = HashMap::new();
+    for &address in switches.keys() {
+        let Some((&owner, function)) = functions.range(..=address).next_back() else { continue };
+        if address < function.end
+            && function.blocks.iter().any(|block| address >= block.start && address < block.end)
+        {
+            switches_by_function.entry(owner).or_default().push(address);
+        }
+    }
+    for addresses in switches_by_function.values_mut() {
+        addresses.sort_unstable();
+        addresses.dedup();
+    }
     let mut a = Analysis {
         insns,
         functions,
@@ -1902,6 +1947,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         stats: String::new(),
         switches,
         switch_case_indices,
+        callers,
+        switches_by_function,
         vtables,
         vtable_names,
         pointer_tables,
