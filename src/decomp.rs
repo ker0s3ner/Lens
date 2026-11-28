@@ -139,6 +139,11 @@ fn merge_conditional_type(
     structs: &[crate::types::StructDef],
 ) -> Option<String> {
     if yes == no { return yes; }
+    if let (Some(yes_type), Some(no_type)) = (&yes, &no) {
+        if unqualified_type(yes_type) == unqualified_type(no_type) {
+            return yes;
+        }
+    }
     if constant_value(yes_expr) == Some(Ex::Num(0)) {
         if let Some(ty) = no.filter(|ty| is_pointer_type(ty, structs)) { return Some(ty); }
     }
@@ -146,6 +151,92 @@ fn merge_conditional_type(
         if let Some(ty) = yes.filter(|ty| is_pointer_type(ty, structs)) { return Some(ty); }
     }
     None
+}
+
+fn arithmetic_scalar_type(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> bool {
+    if depth > structs.len() || crate::types::is_pointer_type(ty, structs) {
+        return false;
+    }
+    let ty = unqualified_type(ty);
+    let name = ty
+        .trim_start_matches("struct ")
+        .trim_start_matches("union ")
+        .trim_start_matches("enum ")
+        .trim();
+    if let Some(def) = structs.iter().find(|def| def.name == name) {
+        return def.alias_of.as_deref().is_some_and(|alias| {
+            arithmetic_scalar_type(alias, structs, depth + 1)
+        }) || def.is_enum;
+    }
+    let normalized = name
+        .strip_prefix("unsigned ")
+        .or_else(|| name.strip_prefix("signed "))
+        .unwrap_or(name)
+        .trim();
+    matches!(
+        normalized,
+        "char" | "char8_t" | "char16_t" | "char32_t" | "wchar_t" | "signed char"
+            | "unsigned char" | "short" | "short int"
+            | "unsigned short" | "unsigned short int" | "int" | "unsigned"
+            | "unsigned int" | "long" | "long int" | "unsigned long"
+            | "unsigned long int" | "long long" | "long long int"
+            | "unsigned long long" | "unsigned long long int" | "int8_t"
+            | "uint8_t" | "int16_t" | "uint16_t" | "int32_t" | "uint32_t"
+            | "int64_t" | "uint64_t" | "i8" | "u8" | "i16" | "u16" | "i32"
+            | "u32" | "i64" | "u64" | "bool" | "_Bool" | "float" | "double"
+            | "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" | "ptrdiff_t"
+            | "off_t" | "time_t" | "pid_t" | "socklen_t" | "long32" | "BYTE" | "byte" | "WORD"
+            | "DWORD" | "QWORD" | "HRESULT" | "ULONG" | "ULONG_PTR" | "DWORD_PTR"
+            | "WPARAM" | "LPARAM" | "LRESULT"
+    )
+}
+
+fn binary_result_type(
+    op: &str,
+    left: Option<String>,
+    right: Option<String>,
+    left_expr: &Ex,
+    right_expr: &Ex,
+    structs: &[crate::types::StructDef],
+) -> Option<String> {
+    let left_is_null = matches!(left_expr, Ex::Num(_));
+    let right_is_null = matches!(right_expr, Ex::Num(_));
+    let left_pointer = left.as_deref().is_some_and(|ty| crate::types::is_pointer_type(ty, structs));
+    let right_pointer = right.as_deref().is_some_and(|ty| crate::types::is_pointer_type(ty, structs));
+    let integer_offset = |ty: Option<&str>, literal: bool| {
+        literal || ty.is_some_and(|ty| arithmetic_scalar_type(ty, structs, 0))
+    };
+
+    if matches!(op, "+" | "-") {
+        if left_pointer && !right_pointer {
+            return left;
+        }
+        if op == "+" && right_pointer && integer_offset(left.as_deref(), left_is_null) {
+            return right;
+        }
+    }
+
+    let left_type = left.as_deref()?;
+    if !arithmetic_scalar_type(left_type, structs, 0) {
+        return None;
+    }
+    if matches!(op, "<<" | ">>" | ">>>") {
+        return integer_offset(right.as_deref(), right_is_null).then(|| left.unwrap());
+    }
+    if !matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") {
+        return None;
+    }
+    if right_is_null {
+        return Some(left_type.to_string());
+    }
+    let right_type = right.as_deref()?;
+    (arithmetic_scalar_type(right_type, structs, 0)
+        && unqualified_type(left_type) == unqualified_type(right_type))
+    .then(|| left_type.to_string())
+}
+
+fn boolean_result_operator(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
 }
 
 fn call_return_type(callee: &Ex) -> Option<String> {
@@ -339,16 +430,24 @@ impl Fmt<'_> {
             Ex::Call(callee, _) => self.call_proto(callee).map(|proto| proto.ret)
                 .filter(|ret| ret != "void").or_else(|| call_return_type(callee)),
             Ex::Deref(address, _) => self.expression_type(address).and_then(|ty| self.pointer_target(&ty)),
-            Ex::Bin("+" | "-", base, offset) => {
-                let base_type = self.expression_type(base)?;
-                self.pointer_target(&base_type).filter(|_| self.expression_type(offset).and_then(|ty| self.pointer_target(&ty)).is_none()).map(|_| base_type)
-            }
+            Ex::Bin(op, _, _) if boolean_result_operator(op) => Some("int".into()),
+            Ex::Bin(op, left, right) => binary_result_type(
+                op,
+                self.expression_type(left),
+                self.expression_type(right),
+                left,
+                right,
+                self.structs,
+            ),
             Ex::Tern(_, yes, no) => {
                 merge_conditional_type(
                     self.expression_type(yes), self.expression_type(no), yes, no, self.structs,
                 )
             }
-            Ex::Un("+" | "-", inner) => self.expression_type(inner),
+            Ex::Un("!", _) => Some("int".into()),
+            Ex::Un("+" | "-" | "~", inner) => self
+                .expression_type(inner)
+                .filter(|ty| arithmetic_scalar_type(ty, self.structs, 0)),
             _ => None,
         }
     }
@@ -4001,7 +4100,20 @@ fn render_pointee_type(expression: &Ex, types: &HashMap<String, String>, structs
         Ex::Var(name) => types.get(name).and_then(|ty| pointer_target_type(ty, structs)),
         Ex::Cast(ty, _) => pointer_target_type(ty, structs),
         Ex::CastOwned(ty, _) => pointer_target_type(ty, structs),
-        Ex::Bin("+" | "-", base, offset) if render_pointee_type(offset, types, structs).is_none() => render_pointee_type(base, types, structs),
+        Ex::Bin("+" | "-", base, offset) => {
+            let base_pointee = render_pointee_type(base, types, structs);
+            if base_pointee.is_some() && render_pointee_type(offset, types, structs).is_none() {
+                base_pointee
+            } else if render_pointee_type(offset, types, structs).is_some()
+                && (matches!(base.as_ref(), Ex::Num(_))
+                    || render_expression_type(base, types, structs)
+                        .is_some_and(|ty| arithmetic_scalar_type(&ty, structs, 0)))
+            {
+                render_pointee_type(offset, types, structs)
+            } else {
+                None
+            }
+        }
         Ex::Tern(_, yes, no) => {
             let yes = render_pointee_type(yes, types, structs);
             let no = render_pointee_type(no, types, structs);
@@ -4018,9 +4130,18 @@ fn render_expression_type(expression: &Ex, types: &HashMap<String, String>, stru
         Ex::Cast(ty, _) => Some((*ty).to_string()),
         Ex::CastOwned(ty, _) => Some(ty.clone()),
         Ex::Var(name) => types.get(name).cloned(),
-        Ex::Bin("+" | "-", base, offset) if render_pointee_type(offset, types, structs).is_none() => {
-            render_expression_type(base, types, structs)
-        }
+        Ex::Bin(op, _, _) if boolean_result_operator(op) => Some("int".into()),
+        Ex::Bin(op, left, right) => binary_result_type(
+            op,
+            render_expression_type(left, types, structs),
+            render_expression_type(right, types, structs),
+            left,
+            right,
+            structs,
+        ),
+        Ex::Un("!", _) => Some("int".into()),
+        Ex::Un("+" | "-" | "~", inner) => render_expression_type(inner, types, structs)
+            .filter(|ty| arithmetic_scalar_type(ty, structs, 0)),
         Ex::Tern(_, yes, no) => {
             let yes_ty = render_expression_type(yes, types, structs);
             let no_ty = render_expression_type(no, types, structs);
