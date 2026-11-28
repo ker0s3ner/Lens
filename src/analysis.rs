@@ -302,6 +302,54 @@ fn itanium_typeinfo_name(bin: &Binary, typeinfo: u64) -> Option<String> {
     itanium_type_name(name).or_else(|| demangle(name))
 }
 
+fn msvc_rtti_class_name(name: &str) -> Option<String> {
+    let body = name.strip_prefix(".?AV")
+        .or_else(|| name.strip_prefix(".?AU"))?;
+    let body = body.strip_suffix("@@")?;
+    let mut parts = body.split('@').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    if parts.is_empty() || parts.iter().any(|part| part.starts_with('?')) { return None; }
+    parts.reverse();
+    Some(parts.join("::"))
+}
+
+/// Read and validate an MSVC Complete Object Locator immediately before a
+/// vftable. PE32+ uses image-relative locator fields; PE32 stores absolute VAs.
+fn msvc_vftable_name(bin: &Binary, table: u64, ptr: u64) -> Option<String> {
+    if !bin.format.starts_with("PE") { return None; }
+    let locator = bin.read_ptr(table.checked_sub(ptr)?)?;
+    if !bin.is_mapped(locator) || bin.is_exec(locator) { return None; }
+    let read_u32 = |address: u64| -> Option<u32> {
+        let bytes = bin.read(address, 4);
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let signature = read_u32(locator)?;
+    let (image_base, type_descriptor, class_hierarchy) = if ptr == 8 {
+        if signature != 1 { return None; }
+        let self_rva = read_u32(locator.checked_add(20)?)? as u64;
+        let image_base = locator.checked_sub(self_rva)?;
+        let type_rva = read_u32(locator.checked_add(12)?)? as u64;
+        let hierarchy_rva = read_u32(locator.checked_add(16)?)? as u64;
+        (Some(image_base), image_base.checked_add(type_rva)?, image_base.checked_add(hierarchy_rva)?)
+    } else {
+        if signature != 0 { return None; }
+        (None, read_u32(locator.checked_add(12)?)? as u64, read_u32(locator.checked_add(16)?)? as u64)
+    };
+    if !bin.is_mapped(type_descriptor) || bin.is_exec(type_descriptor) { return None; }
+    if !bin.is_mapped(class_hierarchy) || bin.is_exec(class_hierarchy) { return None; }
+    let base_count = read_u32(class_hierarchy.checked_add(8)?)?;
+    let base_array_raw = read_u32(class_hierarchy.checked_add(12)?)? as u64;
+    let base_array = image_base.map(|base| base.checked_add(base_array_raw)).unwrap_or(Some(base_array_raw))?;
+    if base_count == 0 || base_count > 1024 || !bin.is_mapped(base_array) || bin.is_exec(base_array) { return None; }
+    let type_vftable = bin.read_ptr(type_descriptor)?;
+    let spare = bin.read_ptr(type_descriptor.checked_add(ptr)?)?;
+    if type_vftable == 0 || spare != 0 { return None; }
+    let name_address = type_descriptor.checked_add(ptr.checked_mul(2)?)?;
+    let name_bytes = bin.read(name_address, 512);
+    let end = name_bytes.iter().position(|byte| *byte == 0)?;
+    let decorated = std::str::from_utf8(&name_bytes[..end]).ok()?;
+    msvc_rtti_class_name(decorated)
+}
+
 /// Arch-neutral summary of the instruction at `addr` (any supported CPU).
 /// Finds the targets of a compiler-generated switch: `cmp idx, N; ja default; lea base,[table]; movsxd; add; jmp reg`
 /// (position independent, 4-byte offsets) or `jmp [table + idx*8]` (absolute pointers).
@@ -1730,6 +1778,15 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 if let Some(type_name) = type_name {
                     vtable_names.entry(header).or_insert_with(|| format!("vtable for {type_name}"));
                 }
+            }
+        }
+    }
+    if bin.format.starts_with("PE") {
+        let ptr = w as u64;
+        for table in vtables.keys().copied().collect::<Vec<_>>() {
+            if vtable_names.contains_key(&table) { continue; }
+            if let Some(class) = msvc_vftable_name(bin, table, ptr) {
+                vtable_names.insert(table, format!("vtable for {class}"));
             }
         }
     }

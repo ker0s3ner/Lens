@@ -245,7 +245,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 
 ## Phase 2 - Analysis depth
 - Extend switch/jump-table recovery beyond x86, ARM64 and basic Thumb TBB/TBH tables to additional ARM/Thumb patterns, RISC-V, MIPS and PowerPC; common absolute-table forms and Thumb register-based PC tables are implemented, while more compiler idioms and corpus validation remain.
-- Vtable, RTTI and Objective-C / Swift metadata recovery.
+- Vtable, RTTI and Objective-C / Swift metadata recovery. Itanium RTTI names are available; unreleased after 0.6.520, simple MSVC PE vftables can use validated Complete Object Locator and type-descriptor records. Template and other unsupported decorated names remain open.
 - Extend function-boundary recovery beyond ELF `.eh_frame`, PE `.pdata` and Mach-O `LC_FUNCTION_STARTS` / `__unwind_info`; add more robust malformed-table handling and additional format-specific tables.
 - Improve constant propagation and broaden no-return, tail-call and thunk detection beyond the current known names/prototypes and direct-target cases.
 - Better data-vs-code discrimination and string / array / pointer-table typing.
@@ -294,6 +294,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve collaboration and interchange; IDC/Ghidra script and JSON/map exports and partial IDC/Ghidra import already exist, but richer database import remains.
 
 ## Done so far (toward parity)
+- Unreleased after 0.6.520: recover simple MSVC PE vftable class names using validated x86 absolute-VA or x64 image-relative RTTI structures.
 - 0.6.520: import PDB global data type spellings alongside names; surface them in the Data list and address comments, use direct struct/union fields for listing names, and add pointer-member xrefs from validated layouts.
 - 0.6.520: expose imported PDB global types and debug layouts through the script snapshot and CLI JSON handoff.
 - 0.6.520: feed recovered PDB scalar, pointer, and qualified global types into automatic data-width and pointer classification.
