@@ -1798,9 +1798,9 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         (Fam::A64, "smin" | "smax" | "umin" | "umax") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
-            let unsigned = base_mn.starts_with('u');
-            let choose_a = if matches!(base_mn, "smin" | "umin") { if unsigned { "<u" } else { "<" } } else if unsigned { ">u" } else { ">" };
-            set(dc, st, 0, Ex::Tern(Box::new(bin(choose_a, a.clone(), b.clone())), Box::new(a), Box::new(b)));
+            // These are lane-wise AArch64 operations. Keep them explicit
+            // instead of printing scalar ternaries or internal unsigned-op tokens.
+            set(dc, st, 0, Ex::Call(Box::new(var(base_mn)), vec![a, b]));
         }
         (Fam::A64, "sabd" | "uabd") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
@@ -2077,8 +2077,9 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
             let unsigned = base_mn.ends_with('u');
-            let less = if unsigned { "<u" } else { "<" };
-            let choose_a = if matches!(base_mn, "min" | "minu") { less } else if unsigned { ">u" } else { ">" };
+            let width = reg(0).map(|register| register.w).unwrap_or(8);
+            let (a, b) = if unsigned { unsigned_compare_operands(width, a, b) } else { (a, b) };
+            let choose_a = if matches!(base_mn, "min" | "minu") { "<" } else { ">" };
             set(dc, st, 0, Ex::Tern(Box::new(bin(choose_a, a.clone(), b.clone())), Box::new(a), Box::new(b)));
         }
         // ---------------------------------------------------------- flags
