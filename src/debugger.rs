@@ -392,7 +392,9 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
     let value = raw_value.trim().trim_start_matches('$');
     let numeric = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .or_else(|| value.parse::<u64>().ok())?;
+        .or_else(|| value.parse::<u64>().ok())
+        .or_else(|| value.parse::<i64>().ok().map(|value| value as u64))?;
+    let signed = if numeric <= u32::MAX as u64 { (numeric as u32 as i32) as i64 } else { numeric as i64 };
     let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
     let outcome = if name.starts_with("reg") && !name.starts_with("register") {
         if numeric == 0 { "reported success (status 0)" } else { "reported error (nonzero status)" }
@@ -404,6 +406,16 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         if numeric == 0 { "reported class registration failure (atom 0)" } else { "reported class registration success (nonzero atom)" }
     } else if matches!(name.as_str(), "registerservicectrlhandlera" | "registerservicectrlhandlerw" | "registerservicectrlhandlerexa" | "registerservicectrlhandlerexw") {
         if numeric == 0 { "reported null service-handler handle" } else { "reported non-null service-handler handle" }
+    } else if matches!(name.as_str(), "open" | "open64" | "openat" | "openat64" | "creat" | "creat64" | "socket" | "accept" | "accept4" | "shm_open" | "memfd_create" | "pidfd_open") {
+        if signed < 0 { "reported descriptor failure (-1 or errno)" } else { "reported nonnegative file descriptor" }
+    } else if matches!(name.as_str(), "mmap" | "mmap64") {
+        if signed == -1 { "reported MAP_FAILED sentinel" } else { "reported mapping address" }
+    } else if matches!(name.as_str(), "malloc" | "calloc" | "realloc" | "aligned_alloc" | "valloc" | "pvalloc") {
+        if numeric == 0 { "reported null allocation" } else { "reported non-null allocation" }
+    } else if matches!(name.as_str(), "fork" | "vfork" | "clone" | "clone3") {
+        if signed < 0 { "reported process creation failure" }
+        else if signed == 0 { "reported child process" }
+        else { "reported child process ID" }
     } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject") {
         if numeric == 0 { "reported false (API failure)" } else { "reported true" }
     } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew") {
