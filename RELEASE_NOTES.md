@@ -1,3 +1,22 @@
+# Lens 0.6.527 — Fourier
+
+- Enable the native debugger's existing-process attach workflow on Linux for one selected PID/TID.
+- Run Linux ptrace attach, continue, step, and detach operations in the isolated helper process.
+- Explain Linux `EPERM`/`EACCES` attach failures with the relevant permissions and `ptrace_scope` policy hint.
+- Show the attached Linux executable path from `/proc/<pid>/exe` when available.
+- State clearly in the UI that Linux thread-group attach is not yet supported.
+- Keep attached-target pause, resume, counted stepping, stop-signal forwarding, detach, and explicit termination distinct.
+- Detect remote allocation → memory write → thread-control call sequences in dynamic traces.
+- Cover `VirtualAllocEx`, native Windows allocation calls, and Mach remote allocation/map APIs in the allocation stage.
+- Bound sequence searches to 32 observed calls per stage and 256 traced instructions across the full sequence.
+- Retain the existing memory-write → thread-control correlation when no preceding allocation call is observed.
+- Preserve the complete API order, first/last trace steps, and first/last call-site addresses in sequence records.
+- Show each observed API in order in the debugger and navigate to the final call site.
+- Export the three-stage kind and ordered API list while retaining the existing two-stage kind and API fields for consumers.
+- Keep all sequence matches labeled as call-site heuristics; they do not prove that an API succeeded or that malware ran.
+- Carry forward the last complete weighted parity audit, 41.8% at 0.6.514. Builds 0.6.515–0.6.527 remain unscored; 50% remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.526 — Fourier
 
 - Attach the native macOS debugger to an already running process.

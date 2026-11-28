@@ -27,11 +27,11 @@ enum State {
 pub(crate) struct NativeDebugger {
     session: Option<NativeSession>,
     consent_for: Weak<crate::loader::Binary>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     attach_pid: String,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     attach_confirmed: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     attach_confirmed_pid: String,
     args: String,
     environment: String,
@@ -90,6 +90,24 @@ fn trace_attach(pid: libc::pid_t) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn trace_attach(pid: libc::pid_t) -> io::Result<()> {
+    // SAFETY: the user confirmed attaching to this positive process ID.
+    if unsafe {
+        libc::ptrace(
+            libc::PTRACE_ATTACH,
+            pid,
+            std::ptr::null_mut::<libc::c_void>(),
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    } == -1
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn trace_detach(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: this session owns the attached, stopped PID.
     if unsafe {
@@ -122,7 +140,7 @@ fn parse_attach_event(line: &str) -> Option<AttachEvent> {
         .map(|error| AttachEvent::Error(error.to_string()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
     use std::io::BufWriter;
     let stdout = std::io::stdout();
@@ -136,7 +154,15 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
         return 2;
     }
     if let Err(error) = trace_attach(pid) {
-        let _ = send(&mut output, &format!("ERROR {error}"));
+        #[cfg(target_os = "linux")]
+        let message = if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+            format!("{error} (Linux ptrace policy denied access; check the target user's permissions and kernel ptrace_scope)")
+        } else {
+            error.to_string()
+        };
+        #[cfg(target_os = "macos")]
+        let message = error.to_string();
+        let _ = send(&mut output, &format!("ERROR {message}"));
         return 1;
     }
     let mut status = 0;
@@ -164,8 +190,8 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
         return 0;
     }
 
-    // Keep PT_ATTACH and all later ptrace operations in this isolated helper.
-    // A target that rejects tracing can fault this process without taking Lens down.
+    // Keep attach and all later ptrace operations in this isolated helper.
+    // A target that rejects tracing cannot take down Lens itself.
     let fd = libc::STDIN_FILENO;
     // SAFETY: fcntl only reads and updates the helper's stdin descriptor flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -605,7 +631,7 @@ impl NativeSession {
         Ok(session)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn attach(pid: libc::pid_t) -> io::Result<Self> {
         if pid <= 1 || pid == unsafe { libc::getpid() } {
             return Err(io::Error::new(
@@ -654,6 +680,11 @@ impl NativeSession {
                 ));
             }
         };
+        #[cfg(target_os = "macos")]
+        let program = PathBuf::from(format!("<attached process {pid}>"));
+        #[cfg(target_os = "linux")]
+        let program = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .unwrap_or_else(|_| PathBuf::from(format!("<attached process {pid}>")));
         let (state, stop_signal) = match initial {
             AttachEvent::Stopped(signal) => (State::Paused, Some(signal)),
             AttachEvent::Exited(status) => (State::Exited(ExitStatus::from_raw(status)), None),
@@ -714,7 +745,7 @@ impl NativeSession {
             detach_pending: false,
             pid,
             attached: true,
-            program: PathBuf::from(format!("<attached process {pid}>")),
+            program,
             state,
             traced: true,
             output,
@@ -728,7 +759,7 @@ impl NativeSession {
             event_sequence: 0,
             events: VecDeque::new(),
         };
-        session.record_event(format!("Attached to process {pid}"));
+        session.record_event(format!("Attached to target PID {pid}"));
         if let Some(signal) = stop_signal {
             session.record_stop(signal);
         } else if let State::Exited(status) = session.state {
@@ -1225,13 +1256,18 @@ impl LensApp {
             self.native_debugger.consent_for = Weak::new();
             return false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.native_debugger.session.is_none() {
             let mut confirmed = self.native_debugger.attach_confirmed;
             let attach = ui.collapsing("Attach native debugger", |ui| {
-                ui.label("Stop and trace an existing process. Detaching resumes it; the attach action requires macOS permission for the target.");
+                ui.label("Attach requires OS permission and may be restricted by process tracing policy.");
+                #[cfg(target_os = "linux")]
+                ui.label("Linux currently traces only the selected PID/TID; other process threads are not attached.");
                 ui.horizontal(|ui| {
+                    #[cfg(target_os = "macos")]
                     ui.label("Process ID");
+                    #[cfg(target_os = "linux")]
+                    ui.label("PID / TID");
                     ui.text_edit_singleline(&mut self.native_debugger.attach_pid);
                 });
                 if self.native_debugger.attach_pid != self.native_debugger.attach_confirmed_pid {
@@ -1241,7 +1277,7 @@ impl LensApp {
                 if confirmed {
                     self.native_debugger.attach_confirmed_pid = self.native_debugger.attach_pid.clone();
                 }
-                ui.add_enabled(confirmed, egui::Button::new("Attach to process")).clicked()
+                ui.add_enabled(confirmed, egui::Button::new("Attach to target")).clicked()
             });
             self.native_debugger.attach_confirmed = confirmed;
             if confirmed && attach.body_returned == Some(true) {
@@ -1331,7 +1367,7 @@ impl LensApp {
             ui.label(format!(
                 "{} · PID {} · {}",
                 if session.attached {
-                    "Attached process"
+                    "Attached target"
                 } else {
                     "Local child"
                 },

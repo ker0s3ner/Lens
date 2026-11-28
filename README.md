@@ -12,6 +12,8 @@ Release 0.6.524 was built and published by GitHub Actions after the release gate
 
 Release 0.6.526 passed GitHub unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon packaging gates. Artifact SHA-256: `51ad37c113d5bb387fcb834ef6925ce40dbab8c52b03cd8e755bfe9c9028fac3`. No local build or installation was performed.
 
+Unreleased on `main`: native debugging now has a Linux single-PID/TID attach path, subject to the host's ptrace policy. Dynamic trace review now links remote allocation, memory-write, and thread-control calls into an ordered heuristic sequence, while retaining the earlier two-call correlation. GitHub validation is pending; these changes have not been included in a release.
+
 ## IDA Pro parity status
 
 The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.526 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, Linux attach and remote debugging remain LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
