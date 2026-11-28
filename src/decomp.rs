@@ -3638,9 +3638,17 @@ fn decompile_inner(
 
     // emit (twice: the first run finds which blocks are jump targets, the second prints their labels)
     let own_proto = crate::protos::find(&name);
-    let type_seeds: HashMap<String, String> = own_proto.as_ref().map(|proto| {
+    let mut type_seeds: HashMap<String, String> = own_proto.as_ref().map(|proto| {
         proto.params.iter().enumerate().map(|(index, (ty, _))| (format!("a{}", index + 1), ty.trim().to_string())).collect()
     }).unwrap_or_default();
+    // PDB globals are expressions in the lifted body too. Seeding their
+    // recovered types lets assignments and dereferences inherit the pointee
+    // or record layout instead of falling back to an untyped integer.
+    for (address, ty) in &bin.debug_data_types {
+        if let Some((name, _)) = names.get(address) {
+            type_seeds.entry(display_symbol(name)).or_insert_with(|| ty.clone());
+        }
+    }
     let rename_ref = rename.clone();
     let mut render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs);
     let var_prefix = format!("{:X}:", f.start);
