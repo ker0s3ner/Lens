@@ -2677,7 +2677,8 @@ impl<'a> Dc<'a> {
                     self.wr_reg(&mut st, Register::RDX, Ex::Bin("%", Box::new(a.clone()), Box::new(b.clone())), addr);
                     self.wr_reg(&mut st, Register::RAX, Ex::Bin("/", Box::new(a), Box::new(b)), addr);
                 }
-                Mnemonic::Cmp | Mnemonic::Ucomiss | Mnemonic::Ucomisd | Mnemonic::Comiss | Mnemonic::Comisd => {
+                Mnemonic::Cmp | Mnemonic::Ucomiss | Mnemonic::Ucomisd | Mnemonic::Comiss | Mnemonic::Comisd
+                | Mnemonic::Vucomiss | Mnemonic::Vucomisd | Mnemonic::Vcomiss | Mnemonic::Vcomisd => {
                     let a = self.read_op(&mut st, ins, 0);
                     let b = self.read_op(&mut st, ins, 1);
                     st.flags = Flags::Cmp(a, b);
@@ -2703,7 +2704,7 @@ impl<'a> Dc<'a> {
                     let v = self.read_op(&mut st, ins, 1);
                     self.write_op(&mut st, ins, 0, Ex::Cast(t, Box::new(v)));
                 }
-                Mnemonic::Sqrtss | Mnemonic::Sqrtsd => {
+                Mnemonic::Sqrtss | Mnemonic::Sqrtsd | Mnemonic::Vsqrtss | Mnemonic::Vsqrtsd => {
                     let v = self.read_op(&mut st, ins, 1);
                     self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("sqrt")), vec![v]));
                 }
@@ -3908,11 +3909,13 @@ fn decompile_inner(
             let ty = match ins.mnemonic() {
                 Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss
                 | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss
-                | Mnemonic::Vminss | Mnemonic::Vmaxss | Mnemonic::Movss | Mnemonic::Vmovss
+                | Mnemonic::Vminss | Mnemonic::Vmaxss | Mnemonic::Vsqrtss | Mnemonic::Vucomiss | Mnemonic::Vcomiss
+                | Mnemonic::Movss | Mnemonic::Vmovss
                 | Mnemonic::Cvtsi2ss | Mnemonic::Cvtss2sd | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtsd2ss => "float",
                 Mnemonic::Addsd | Mnemonic::Subsd | Mnemonic::Mulsd | Mnemonic::Divsd
                 | Mnemonic::Vaddsd | Mnemonic::Vsubsd | Mnemonic::Vmulsd | Mnemonic::Vdivsd
-                | Mnemonic::Vminsd | Mnemonic::Vmaxsd | Mnemonic::Movsd | Mnemonic::Vmovsd
+                | Mnemonic::Vminsd | Mnemonic::Vmaxsd | Mnemonic::Vsqrtsd | Mnemonic::Vucomisd | Mnemonic::Vcomisd
+                | Mnemonic::Movsd | Mnemonic::Vmovsd
                 | Mnemonic::Cvtsi2sd | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtss2sd => "double",
                 Mnemonic::Addps | Mnemonic::Subps | Mnemonic::Mulps | Mnemonic::Divps
                 | Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Paddd | Mnemonic::Psubd => "__m128",
