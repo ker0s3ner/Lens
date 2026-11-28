@@ -21,6 +21,10 @@
 - Skip archive paths containing absolute, parent, or other non-normal components.
 - Reject extraction destinations, parent directories, or output files that are symbolic links.
 - Keep the in-app What's New feed, GitHub release notes, and version archive in sync for this build.
+- GitHub Actions passed unit tests, the analysis smoke corpus, golden analysis, version/tag validation, Apple Silicon packaging, and release upload.
+- The 104,865,792-byte synthetic large-file fixture completed in 4.474 seconds at 212.74 MiB peak RSS on GitHub Actions.
+- Apple Silicon artifact SHA-256: `1a35ed2b6c9d8192a4e83580ab2718c40121ae0a35f7c2783d2174699d20ab85`.
+- No local app build or installation was performed.
 
 # Lens 0.6.527 — Fourier
 

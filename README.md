@@ -14,6 +14,8 @@ Release 0.6.526 passed GitHub unit, smoke-corpus, golden-analysis, tag/version, 
 
 Release 0.6.527 passed GitHub unit, analysis-regression, golden-analysis, Linux large-file, tag/version, and Apple Silicon packaging gates. Artifact SHA-256: `448d6cb3719093f03b82ffbd29d56a7e9986b9fa68fd39e5bbbc4f542976e6c8`. No local build or installation was performed.
 
+Release 0.6.528 passed GitHub unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and large-file gates. The 104,865,792-byte synthetic ELF completed in 4.474 seconds at 212.74 MiB peak RSS. Artifact SHA-256: `1a35ed2b6c9d8192a4e83580ab2718c40121ae0a35f7c2783d2174699d20ab85`. No local app build or installation was performed.
+
 ## IDA Pro parity status
 
 The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.528 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, Linux thread-group and remote debugging remain LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
