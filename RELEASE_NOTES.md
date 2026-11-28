@@ -1,3 +1,20 @@
+# Lens 0.6.517 — Fourier
+
+- Recover fixed arrays of PDB structs, unions, enums, pointers, and nested arrays using validated element sizes.
+- Import DWARF C++ class layouts and known non-virtual base subobjects at their recorded offsets.
+- Preserve multidimensional DWARF array order and signed lower bounds, and calculate checked array-member sizes.
+- Add 18 typed Windows registry, service-control, and WinHTTP prototypes for argument and return recovery.
+- Validate debugger process IDs and local/remote endpoints before starting LLDB.
+- Preview bounded Windows UTF-16 runtime arguments from `wchar_t*`, `char16_t*`, and `uint16_t*` pointers.
+- Release debugger terminal descriptors automatically when setup or process launch fails.
+- Build caller, callee, and switch adjacency indexes during analysis so bounded call-graph expansion avoids instruction and xref rescans.
+- Draw visible call-graph curves and arrowheads without allocating temporary point vectors per edge and frame.
+- Infer a function's return type from consistent typed return expressions when no prototype exists; accept null exit paths for pointer returns.
+- Expand the GitHub large-file fixture to 100 MiB of file-backed data plus 128 MiB of virtual zero-fill; it completed in 3.373 seconds at 212.80 MiB peak RSS.
+- Group Windows service start/delete and driver-loading events as persistence, and include native registry enumeration/deletion in registry events.
+- Carry forward the last complete weighted audit, 41.8% at 0.6.514; 0.6.515 through 0.6.517 still need a fresh category audit, so the 50% target remains unmet.
+- GitHub Actions builds the release artifact; no local app build or installation was performed.
+
 # Lens 0.6.516 — Fourier
 
 - Reuse call-graph node rectangles for hit testing, edge clipping, and drawing instead of recomputing geometry per edge each frame.
