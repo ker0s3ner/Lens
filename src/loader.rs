@@ -1386,7 +1386,9 @@ pub struct RawSpec {
 }
 
 pub fn raw_binary(spec: &RawSpec) -> Binary {
-    let total: u64 = spec.segs.iter().map(|s| s.1.len() as u64).sum();
+    let total: u64 = spec.segs.iter().fold(0u64, |total, segment| {
+        total.saturating_add(segment.1.len() as u64)
+    });
     let mut bin = Binary {
         path: spec.path.clone(),
         file_name: spec.name.clone(),

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.528 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">Lens release</p><h1>0.6.528 — Fourier</h1><p class="lead">Target-ABI type recovery, protection-call trace correlation, and bounded archive extraction.</p>
+<ul>
+<li>Resolve <code>long</code> according to the loaded binary's known ABI: LLP64 for PE, and ILP32/LP64 for ELF and Mach-O.</li>
+<li>Keep platform-dependent <code>long</code> unresolved for raw and unknown-format inputs.</li>
+<li>Resolve <code>size_t</code>, <code>ssize_t</code>, <code>intptr_t</code>, <code>uintptr_t</code>, and <code>ptrdiff_t</code> to the target pointer width.</li>
+<li>Resolve Windows <code>LONG</code>, <code>BOOL</code>, <code>DWORD</code>, <code>ULONG</code>, <code>WORD</code>, and <code>BOOLEAN</code> to their PE widths and signedness.</li>
+<li>Resolve Windows <code>LONG_PTR</code>, <code>INT_PTR</code>, <code>UINT_PTR</code>, <code>WPARAM</code>, <code>LPARAM</code>, and <code>LRESULT</code> with target pointer width.</li>
+<li>Carry ABI-normalized widths through typed call returns, casts, dereferences, assignments, arithmetic, conditional merges, and inferred returns.</li>
+<li>Preserve <code>long double</code> arithmetic and merge types instead of downgrading them to <code>double</code>.</li>
+<li>Recognize <code>char8_t</code>, <code>char16_t</code>, and <code>char32_t</code> as unsigned 8-, 16-, and 32-bit scalars.</li>
+<li>Detect bounded memory-write → memory-protection-call → thread-control sequences in runtime traces.</li>
+<li>Add the protection-call stage to allocation → write → protection-call → thread-control sequences.</li>
+<li>Retain existing two- and three-stage sequence kinds when no protection call is observed.</li>
+<li>Preserve the exact memory-write and thread-control API fields in JSON when a protection stage is present.</li>
+<li>Keep sequence searches bounded to 32 observed calls per stage and 256 trace steps; matches remain call-site heuristics.</li>
+<li>Reduce call-graph curve segments at lower zoom levels to cut painter work while preserving detail when zoomed in.</li>
+<li>Saturate overview segment-size totals and use <code>f64</code> proportions for very large mapped ranges.</li>
+<li>Saturate raw-binary and ASAR reported byte totals instead of overflowing their summaries.</li>
+<li>Stream ASAR entries to disk in bounded memory rather than allocating each complete entry.</li>
+<li>Validate all ASAR entry offsets and lengths against overflow and archive boundaries before writing extracted files.</li>
+<li>Skip archive paths containing absolute, parent, or other non-normal components.</li>
+<li>Reject extraction destinations, parent directories, or output files that are symbolic links.</li>
+</ul>
+<p>The last complete weighted IDA Pro audit remains 41.8% at 0.6.514. This build is not yet scored; the 50% target remains unmet.</p>
+<p><a href="whats-new.html">What's New</a> · <a href="releases.html">Release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.528">GitHub release</a></p></main></body></html>

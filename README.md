@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest GitHub build: **0.6.527 — Fourier**. It adds Linux native attach and ordered dynamic injection-sequence triage. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.527 release page](docs/release-0.6.527.html), or the [complete GitHub Pages release archive](docs/releases.html).
+Latest GitHub build: **0.6.528 — Fourier**. It adds target-ABI scalar recovery, memory-protection sequence triage, and bounded, path-checked ASAR extraction. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.528 release page](docs/release-0.6.528.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
 Release 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
 
@@ -16,7 +16,7 @@ Release 0.6.527 passed GitHub unit, analysis-regression, golden-analysis, Linux 
 
 ## IDA Pro parity status
 
-The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.527 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, Linux thread-group and remote debugging remain LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
+The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.528 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, Linux thread-group and remote debugging remain LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
 
 ## What it can do
 
@@ -153,6 +153,9 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - The same export includes deduplicated flagged function names so downstream review tools can present actionable context without reparsing records.
 - Dynamic-trace JSON includes per-signal observation counts for prioritizing repeated behavior categories.
 - Dynamic-trace JSON also includes hit-weighted signal counts, separating breadth from repeated execution intensity.
+- 0.6.528: decompiler arithmetic and merge inference resolve `long` and pointer-sized aliases from known PE/ELF/Mach-O data models, including Windows LLP64 typedefs; unknown raw formats stay conservative.
+- 0.6.528: dynamic trace correlation includes memory-protection calls between observed writes and thread-control APIs, while retaining legacy sequence fields and heuristic labeling.
+- 0.6.528: call-graph curves use fewer segments when zoomed out; large segment and file-size totals saturate safely, and ASAR extraction streams bounded chunks after validating archive ranges and output paths.
 - 0.6.523: VEX scalar arithmetic, moves, conversions, comparisons, square roots, and AVX bitwise operations preserve non-destructive source operands; bounded ordered memory-write followed by remote-thread/API call sequences are highlighted and exported as heuristic evidence, not proof of successful behavior.
 - Structured dynamic-trace JSON now carries a bounded list of LLDB stop/exit events alongside instruction records.
 - 0.6.519: JSON trace records now list stable IDs for runtime events at that step; trace JSON, copied event JSON, event TSV, and the event panel all carry the same IDs. Inline trace badges show severity as text as well as color.

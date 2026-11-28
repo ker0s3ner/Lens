@@ -69,29 +69,80 @@ pub fn asar_info(path: &Path) -> Option<AsarInfo> {
         path: path.to_path_buf(),
         files: e.len(),
         js_files: e.iter().filter(|x| x.path.ends_with(".js") || x.path.ends_with(".mjs") || x.path.ends_with(".ts")).count(),
-        bytes: e.iter().map(|x| x.size).sum(),
+        bytes: e.iter().fold(0u64, |total, entry| total.saturating_add(entry.size)),
     })
 }
 
 /// Writes every file of the archive under `dest`. Returns how many were written.
 pub fn extract_asar(path: &Path, dest: &Path) -> Result<usize, String> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Read, Seek, SeekFrom, Write};
     let (entries, data_start) = read_header(path)?;
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut n = 0;
-    for e in entries {
-        let rel = Path::new(&e.path);
-        if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    let archive_len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut validated = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let relative = Path::new(&entry.path);
+        if relative.as_os_str().is_empty()
+            || relative.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
             continue;
         }
-        let target = dest.join(rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let start = data_start.checked_add(entry.offset)
+            .ok_or_else(|| format!("ASAR entry offset overflow: {}", entry.path))?;
+        let end = start.checked_add(entry.size)
+            .ok_or_else(|| format!("ASAR entry size overflow: {}", entry.path))?;
+        if end > archive_len {
+            return Err(format!("ASAR entry extends past end of archive: {}", entry.path));
         }
-        f.seek(SeekFrom::Start(data_start + e.offset)).map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; e.size as usize];
-        f.read_exact(&mut buf).map_err(|e| e.to_string())?;
-        std::fs::write(&target, buf).map_err(|e| e.to_string())?;
+        validated.push((entry, start));
+    }
+    let mut n = 0;
+    for (e, start) in validated {
+        let rel = Path::new(&e.path);
+        let target = dest.join(rel);
+        std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+        if std::fs::symlink_metadata(dest).map_err(|e| e.to_string())?.file_type().is_symlink() {
+            return Err("ASAR extraction destination may not be a symbolic link".into());
+        }
+        if let Some(parent) = target.parent() {
+            let relative_parent = parent.strip_prefix(dest).map_err(|e| e.to_string())?;
+            let mut current = dest.to_path_buf();
+            for component in relative_parent.components() {
+                let std::path::Component::Normal(part) = component else { continue };
+                current.push(part);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(format!("ASAR extraction path crosses a symbolic link: {}", e.path));
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(format!("ASAR extraction parent is not a directory: {}", e.path));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&current).map_err(|e| e.to_string())?;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        }
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!("ASAR extraction target is a symbolic link: {}", e.path));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!("ASAR extraction target is a directory: {}", e.path));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        let mut output = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+        let copied = std::io::copy(&mut (&mut f).take(e.size), &mut output).map_err(|e| e.to_string())?;
+        if copied != e.size {
+            return Err(format!("ASAR entry was truncated during extraction: {}", e.path));
+        }
+        output.flush().map_err(|e| e.to_string())?;
         n += 1;
     }
     Ok(n)

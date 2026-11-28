@@ -617,6 +617,8 @@ struct RuntimeBehaviorSequence {
     last_step: u64,
     first_pc: u64,
     last_pc: u64,
+    memory_write_api: String,
+    thread_control_api: String,
     apis: Vec<String>,
 }
 
@@ -624,6 +626,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     let is_remote_allocation = |name: &str| ["VirtualAllocEx", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "mach_vm_allocate", "mach_vm_map"]
         .iter().any(|api| name.contains(api));
     let is_memory_write = |name: &str| ["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid"]
+        .iter().any(|api| name.contains(api));
+    let is_memory_protection = |name: &str| ["VirtualProtectEx", "NtProtectVirtualMemory", "ZwProtectVirtualMemory", "mach_vm_protect", "vm_protect"]
         .iter().any(|api| name.contains(api));
     let is_thread_control = |name: &str| ["CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "thread_create_running"]
         .iter().any(|api| name.contains(api));
@@ -637,6 +641,12 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         else { continue };
         let write = &calls[write_index];
         if control.0.saturating_sub(write.0) > 256 { continue; }
+        let protection_start = control_index.saturating_sub(32).max(write_index + 1);
+        let protection = calls[protection_start..control_index]
+            .iter()
+            .rposition(|call| is_memory_protection(&call.4))
+            .map(|offset| &calls[protection_start + offset])
+            .filter(|call| control.0.saturating_sub(call.0) <= 256 && call.0.saturating_sub(write.0) <= 256);
         let allocation_start = write_index.saturating_sub(32);
         let allocation = calls[allocation_start..write_index]
             .iter()
@@ -644,13 +654,39 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             .map(|offset| &calls[allocation_start + offset])
             .filter(|call| write.0.saturating_sub(call.0) <= 256 && control.0.saturating_sub(call.0) <= 256);
         if let Some(allocation) = allocation {
+            if let Some(protection) = protection {
+                sequences.push(RuntimeBehaviorSequence {
+                    kind: "ordered_remote_allocation_write_protection_thread_control",
+                    first_step: allocation.0,
+                    last_step: control.0,
+                    first_pc: allocation.2,
+                    last_pc: control.2,
+                    memory_write_api: write.4.clone(),
+                    thread_control_api: control.4.clone(),
+                    apis: vec![allocation.4.clone(), write.4.clone(), protection.4.clone(), control.4.clone()],
+                });
+                continue;
+            }
             sequences.push(RuntimeBehaviorSequence {
                 kind: "ordered_remote_allocation_write_thread_control",
                 first_step: allocation.0,
                 last_step: control.0,
                 first_pc: allocation.2,
                 last_pc: control.2,
+                memory_write_api: write.4.clone(),
+                thread_control_api: control.4.clone(),
                 apis: vec![allocation.4.clone(), write.4.clone(), control.4.clone()],
+            });
+        } else if let Some(protection) = protection {
+            sequences.push(RuntimeBehaviorSequence {
+                kind: "ordered_memory_write_protection_thread_control",
+                first_step: write.0,
+                last_step: control.0,
+                first_pc: write.2,
+                last_pc: control.2,
+                memory_write_api: write.4.clone(),
+                thread_control_api: control.4.clone(),
+                apis: vec![write.4.clone(), protection.4.clone(), control.4.clone()],
             });
         } else {
             sequences.push(RuntimeBehaviorSequence {
@@ -659,6 +695,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
                 last_step: control.0,
                 first_pc: write.2,
                 last_pc: control.2,
+                memory_write_api: write.4.clone(),
+                thread_control_api: control.4.clone(),
                 apis: vec![write.4.clone(), control.4.clone()],
             });
         }
@@ -1582,7 +1620,7 @@ impl LensApp {
                                 }
                                 let signal_hit_counts = weighted_signal_counts(&d.trace, &dynamic_lookup);
                                 let observed_calls = runtime_calls.iter().map(|(step, from, to, caller, callee, signals)| serde_json::json!({"step": step, "from": from, "to": to, "caller": caller, "callee": callee, "heuristic_signals": signals})).collect::<Vec<_>>();
-                                let observed_sequences = behavior_sequences.iter().map(|sequence| serde_json::json!({"kind": sequence.kind, "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "apis": sequence.apis, "memory_write_api": sequence.apis.get(sequence.apis.len().saturating_sub(2)), "thread_control_api": sequence.apis.last(), "heuristic": true})).collect::<Vec<_>>();
+                                let observed_sequences = behavior_sequences.iter().map(|sequence| serde_json::json!({"kind": sequence.kind, "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "apis": sequence.apis, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                                     serde_json::json!({"id": event.id, "category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "trace_step": event.trace_step, "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})

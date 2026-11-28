@@ -111,15 +111,19 @@ fn heat(p: &Palette, t: f32) -> Color32 {
 // ------------------------------------------------------------------ overview charts
 
 fn section_map(ui: &mut egui::Ui, p: &Palette, bin: &Binary, acts: &mut Vec<Action>) {
-    let total: u64 = bin.segments.iter().map(|s| s.size.max(1)).sum::<u64>().max(1);
+    // Malformed binaries can describe overlapping or enormous virtual ranges;
+    // saturate the aggregate instead of overflowing while painting the overview.
+    let total: u64 = bin.segments.iter().fold(0u64, |total, segment| {
+        total.saturating_add(segment.size.max(1))
+    }).max(1);
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, 46.0), Sense::hover());
     let painter = ui.painter_at(rect);
     let mut x = rect.left();
     let min_w = 6.0;
-    let scale = (w - min_w * bin.segments.len() as f32).max(10.0) / total as f32;
+    let scale = (w - min_w * bin.segments.len() as f32).max(10.0) as f64 / total as f64;
     for (i, s) in bin.segments.iter().enumerate() {
-        let sw = min_w + s.size as f32 * scale;
+        let sw = min_w + (s.size as f64 * scale) as f32;
         let r = Rect::from_min_size(pos2(x, rect.top()), vec2((sw - 2.0).max(2.0), rect.height()));
         let col = if s.exec {
             p.nav_code
@@ -755,6 +759,9 @@ impl LensApp {
         }
         if !vis.cg_pan.x.is_finite() || !vis.cg_pan.y.is_finite() { vis.cg_pan = Vec2::ZERO; }
         let z = vis.cg_zoom;
+        // Dense call graphs are commonly zoomed out to inspect their shape;
+        // use fewer curve segments at that scale to keep panning responsive.
+        let curve_steps = if z < 0.55 { 2 } else if z < 0.9 { 4 } else { 6 };
         let origin = area.center() + vis.cg_pan;
         let (nw, nh) = (214.0f32, 40.0f32);
         let rect_of = |n: &CNode| Rect::from_min_size(origin + vec2(n.layer as f32 * 280.0 - nw / 2.0, n.y - nh / 2.0) * z, vec2(nw, nh) * z);
@@ -782,8 +789,8 @@ impl LensApp {
             if !bounds.intersects(edge_view) { continue; }
             let edge_stroke = Stroke::new(if hot { 2.0 } else { 1.2 }, col);
             let mut previous = s;
-            for i in 1..=6 {
-                let t = i as f32 / 6.0;
+            for i in 1..=curve_steps {
+                let t = i as f32 / curve_steps as f32;
                 let u = 1.0 - t;
                 let point = pos2(
                     u * u * u * s.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * e.x,

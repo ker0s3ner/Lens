@@ -137,6 +137,94 @@ enum ScalarClass {
     Float { bits: u8 },
 }
 
+#[derive(Clone, Copy)]
+struct ScalarAbi {
+    pointer_bits: Option<u8>,
+    long_bits: Option<u8>,
+    windows: bool,
+}
+
+impl ScalarAbi {
+    fn for_binary(binary: &Binary) -> Self {
+        let pointer_bits = (binary.arch != crate::loader::Arch::Other)
+            .then(|| binary.arch.bits().min(u8::MAX as u32) as u8);
+        let is_windows = binary.format.starts_with("PE");
+        let known_model = is_windows || binary.format.starts_with("ELF") || binary.format.starts_with("Mach-O");
+        Self {
+            pointer_bits,
+            // Windows uses LLP64: pointers are 64-bit while long remains 32-bit.
+            // ELF and Mach-O targets use the common ILP32/LP64 data models.
+            long_bits: known_model.then(|| if is_windows || pointer_bits.unwrap_or(64) <= 32 { 32 } else { 64 }),
+            windows: is_windows,
+        }
+    }
+
+    fn default_for_helpers() -> Self {
+        Self { pointer_bits: None, long_bits: None, windows: false }
+    }
+}
+
+fn normalize_abi_scalar_type(
+    ty: &str,
+    structs: &[crate::types::StructDef],
+    abi: ScalarAbi,
+    depth: usize,
+) -> String {
+    if depth > structs.len() || ty.contains('*') {
+        return ty.to_string();
+    }
+    let name = unqualified_type(ty);
+    if let Some(def) = structs.iter().find(|def| def.name == name) {
+        if let Some(alias) = def.alias_of.as_deref() {
+            return normalize_abi_scalar_type(alias, structs, abi, depth + 1);
+        }
+        return ty.to_string();
+    }
+    let (bits, signed) = match name {
+        "long" | "long int" | "signed long" | "signed long int" => {
+            let Some(bits) = abi.long_bits else { return ty.to_string() };
+            (bits, true)
+        }
+        "unsigned long" | "unsigned long int" => {
+            let Some(bits) = abi.long_bits else { return ty.to_string() };
+            (bits, false)
+        }
+        "size_t" | "uintptr_t" | "ULONG_PTR" | "DWORD_PTR" | "WPARAM" => {
+            let Some(bits) = abi.pointer_bits else { return ty.to_string() };
+            (bits, false)
+        }
+        "ssize_t" | "intptr_t" | "ptrdiff_t" | "LPARAM" | "LRESULT" => {
+            let Some(bits) = abi.pointer_bits else { return ty.to_string() };
+            (bits, true)
+        }
+        "long32" => (32, true),
+        "LONG" | "INT" | "BOOL" if abi.windows => (32, true),
+        "UINT" | "DWORD" | "ULONG" if abi.windows => (32, false),
+        "WORD" if abi.windows => (16, false),
+        "BYTE" | "BOOLEAN" if abi.windows => (8, false),
+        "LONG_PTR" | "INT_PTR" if abi.windows => {
+            let Some(bits) = abi.pointer_bits else { return ty.to_string() };
+            (bits, true)
+        }
+        "UINT_PTR" if abi.windows => {
+            let Some(bits) = abi.pointer_bits else { return ty.to_string() };
+            (bits, false)
+        }
+        "LONGLONG" | "LONG64" if abi.windows => (64, true),
+        "ULONGLONG" | "DWORD64" | "ULONG64" if abi.windows => (64, false),
+        _ => return ty.to_string(),
+    };
+    match (bits, signed) {
+        (16, true) => "int16_t".into(),
+        (16, false) => "uint16_t".into(),
+        (32, true) => "int32_t".into(),
+        (32, false) => "uint32_t".into(),
+        (64, true) => "int64_t".into(),
+        (64, false) => "uint64_t".into(),
+        _ => ty.to_string(),
+    }
+}
+
 fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> Option<ScalarClass> {
     if depth > structs.len() { return None; }
     let name = unqualified_type(ty)
@@ -149,15 +237,16 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
     let (bits, signed) = match name {
         "bool" | "_Bool" => (1, false),
         "char" | "signed char" | "int8_t" | "i8" => (8, true),
-        "unsigned char" | "uint8_t" | "u8" | "BYTE" | "byte" => (8, false),
+        "unsigned char" | "uint8_t" | "u8" | "char8_t" | "BYTE" | "byte" => (8, false),
         "short" | "short int" | "signed short" | "signed short int" | "int16_t" | "i16" => (16, true),
-        "unsigned short" | "unsigned short int" | "uint16_t" | "u16" | "WORD" => (16, false),
+        "unsigned short" | "unsigned short int" | "uint16_t" | "u16" | "char16_t" | "WORD" => (16, false),
         "int" | "signed" | "signed int" | "int32_t" | "i32" | "HRESULT" => (32, true),
-        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "DWORD" | "ULONG" => (32, false),
+        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "char32_t" | "DWORD" | "ULONG" => (32, false),
         "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "i64" => (64, true),
         "unsigned long long" | "unsigned long long int" | "uint64_t" | "u64" | "QWORD" => (64, false),
         "float" => return Some(ScalarClass::Float { bits: 32 }),
         "double" => return Some(ScalarClass::Float { bits: 64 }),
+        "long double" => return Some(ScalarClass::Float { bits: 80 }),
         _ => return None,
     };
     Some(ScalarClass::Integer { bits, signed })
@@ -170,11 +259,15 @@ fn common_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDe
     let (left_class, right_class) = (scalar_class(left, structs, 0)?, scalar_class(right, structs, 0)?);
     let (bits, signed) = match (left_class, right_class) {
         (ScalarClass::Float { bits: left }, ScalarClass::Float { bits: right }) => {
-            return Some(if left.max(right) >= 64 { "double" } else { "float" }.into());
+            return Some(match left.max(right) {
+                0..=32 => "float",
+                33..=64 => "double",
+                _ => "long double",
+            }.into());
         }
         (ScalarClass::Float { bits }, ScalarClass::Integer { .. })
         | (ScalarClass::Integer { .. }, ScalarClass::Float { bits }) => {
-            return Some(if bits >= 64 { "double" } else { "float" }.into());
+            return Some(if bits > 64 { "long double" } else if bits >= 64 { "double" } else { "float" }.into());
         }
         (ScalarClass::Integer { bits: left_bits, signed: left_signed }, ScalarClass::Integer { bits: right_bits, signed: right_signed }) => {
             let bits = left_bits.max(right_bits);
@@ -269,7 +362,7 @@ fn arithmetic_scalar_type(ty: &str, structs: &[crate::types::StructDef], depth: 
             | "unsigned long long" | "unsigned long long int" | "int8_t"
             | "uint8_t" | "int16_t" | "uint16_t" | "int32_t" | "uint32_t"
             | "int64_t" | "uint64_t" | "i8" | "u8" | "i16" | "u16" | "i32"
-            | "u32" | "i64" | "u64" | "bool" | "_Bool" | "float" | "double"
+            | "u32" | "i64" | "u64" | "bool" | "_Bool" | "float" | "double" | "long double"
             | "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" | "ptrdiff_t"
             | "off_t" | "time_t" | "pid_t" | "socklen_t" | "long32" | "BYTE" | "byte" | "WORD"
             | "DWORD" | "QWORD" | "HRESULT" | "ULONG" | "ULONG_PTR" | "DWORD_PTR"
@@ -3904,7 +3997,8 @@ fn decompile_inner(
         }
     }
     let rename_ref = rename.clone();
-    let mut render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs);
+    let scalar_abi = ScalarAbi::for_binary(bin);
+    let mut render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi);
     let var_prefix = format!("{:X}:", f.start);
     for (key, ty) in var_type_overrides {
         if let Some(name) = key.strip_prefix(&var_prefix) {
@@ -3964,7 +4058,7 @@ fn decompile_inner(
         }
         None => {
             let inferred = if returns_value {
-                infer_return_type(&outs, &render_types, structs).unwrap_or_else(|| ptype.to_string())
+                infer_return_type(&outs, &render_types, structs, scalar_abi).unwrap_or_else(|| ptype.to_string())
             } else {
                 "void".to_string()
             };
@@ -4053,7 +4147,7 @@ fn decompile_inner(
     let mut zero_assignments = HashSet::new();
     let mut other_unknown_assignments = HashSet::new();
     for (t, rhs) in &assignments {
-        let ty = render_expression_type(rhs, &known_types, structs);
+        let ty = render_expression_type(rhs, &known_types, structs, scalar_abi);
         if let Some(ty) = ty {
             if let Some(old) = type_candidates.get(t).cloned() {
                 if old != ty {
@@ -4200,7 +4294,12 @@ pub fn render_text(d: &Decompiled) -> String {
     s
 }
 
-fn render_pointee_type(expression: &Ex, types: &HashMap<String, String>, structs: &[crate::types::StructDef]) -> Option<String> {
+fn render_pointee_type(
+    expression: &Ex,
+    types: &HashMap<String, String>,
+    structs: &[crate::types::StructDef],
+    abi: ScalarAbi,
+) -> Option<String> {
     match expression {
         Ex::Call(callee, _) => call_return_type_with_types(callee, types, structs)
             .and_then(|ret| pointer_target_type(&ret, structs)),
@@ -4208,67 +4307,74 @@ fn render_pointee_type(expression: &Ex, types: &HashMap<String, String>, structs
         Ex::Cast(ty, _) => pointer_target_type(ty, structs),
         Ex::CastOwned(ty, _) => pointer_target_type(ty, structs),
         Ex::Bin("+" | "-", base, offset) => {
-            let base_pointee = render_pointee_type(base, types, structs);
-            if base_pointee.is_some() && render_pointee_type(offset, types, structs).is_none() {
+            let base_pointee = render_pointee_type(base, types, structs, abi);
+            if base_pointee.is_some() && render_pointee_type(offset, types, structs, abi).is_none() {
                 base_pointee
-            } else if render_pointee_type(offset, types, structs).is_some()
+            } else if render_pointee_type(offset, types, structs, abi).is_some()
                 && (matches!(base.as_ref(), Ex::Num(_))
-                    || render_expression_type(base, types, structs)
+                    || render_expression_type(base, types, structs, abi)
                         .is_some_and(|ty| arithmetic_scalar_type(&ty, structs, 0)))
             {
-                render_pointee_type(offset, types, structs)
+                render_pointee_type(offset, types, structs, abi)
             } else {
                 None
             }
         }
         Ex::Tern(_, yes, no) => {
-            let yes = render_pointee_type(yes, types, structs);
-            let no = render_pointee_type(no, types, structs);
+            let yes = render_pointee_type(yes, types, structs, abi);
+            let no = render_pointee_type(no, types, structs, abi);
             (yes == no).then_some(yes).flatten()
         }
         _ => None,
     }
 }
 
-fn render_expression_type(expression: &Ex, types: &HashMap<String, String>, structs: &[crate::types::StructDef]) -> Option<String> {
-    match expression {
+fn render_expression_type(
+    expression: &Ex,
+    types: &HashMap<String, String>,
+    structs: &[crate::types::StructDef],
+    abi: ScalarAbi,
+) -> Option<String> {
+    let inferred = match expression {
         Ex::Call(callee, _) => call_return_type_with_types(callee, types, structs),
-        Ex::Deref(inner, _) => render_pointee_type(inner, types, structs),
+        Ex::Deref(inner, _) => render_pointee_type(inner, types, structs, abi),
         Ex::Cast(ty, _) => Some((*ty).to_string()),
         Ex::CastOwned(ty, _) => Some(ty.clone()),
         Ex::Var(name) => types.get(name).cloned(),
         Ex::Bin(op, _, _) if boolean_result_operator(op) => Some("int".into()),
         Ex::Bin(op, left, right) => binary_result_type(
             op,
-            render_expression_type(left, types, structs),
-            render_expression_type(right, types, structs),
+            render_expression_type(left, types, structs, abi),
+            render_expression_type(right, types, structs, abi),
             left,
             right,
             structs,
         ),
         Ex::Un("!", _) => Some("int".into()),
-        Ex::Un("+" | "-" | "~", inner) => render_expression_type(inner, types, structs)
+        Ex::Un("+" | "-" | "~", inner) => render_expression_type(inner, types, structs, abi)
             .filter(|ty| arithmetic_scalar_type(ty, structs, 0)),
         Ex::Tern(_, yes, no) => {
-            let yes_ty = render_expression_type(yes, types, structs);
-            let no_ty = render_expression_type(no, types, structs);
+            let yes_ty = render_expression_type(yes, types, structs, abi);
+            let no_ty = render_expression_type(no, types, structs, abi);
             merge_conditional_type(yes_ty, no_ty, yes, no, structs)
         }
         _ => None,
-    }
+    };
+    inferred.map(|ty| normalize_abi_scalar_type(&ty, structs, abi, 0))
 }
 
 fn infer_return_type(
     outs: &[BlockOut],
     types: &HashMap<String, String>,
     structs: &[crate::types::StructDef],
+    abi: ScalarAbi,
 ) -> Option<String> {
     let mut inferred: Option<String> = None;
     let mut saw_null_return = false;
     for out in outs {
         let Term::Ret(value) = &out.term else { continue };
         let Some(value) = value else { return None };
-        if let Some(candidate) = render_expression_type(value, types, structs) {
+        if let Some(candidate) = render_expression_type(value, types, structs, abi) {
             if inferred.as_ref().is_some_and(|existing| existing != &candidate) {
                 return None;
             }
@@ -4290,10 +4396,15 @@ fn infer_return_type(
 }
 
 fn infer_render_types(outs: &[BlockOut]) -> HashMap<String, String> {
-    infer_render_types_with_seeds(outs, HashMap::new(), &[])
+    infer_render_types_with_seeds(outs, HashMap::new(), &[], ScalarAbi::default_for_helpers())
 }
 
-fn infer_render_types_with_seeds(outs: &[BlockOut], mut types: HashMap<String, String>, structs: &[crate::types::StructDef]) -> HashMap<String, String> {
+fn infer_render_types_with_seeds(
+    outs: &[BlockOut],
+    mut types: HashMap<String, String>,
+    structs: &[crate::types::StructDef],
+    abi: ScalarAbi,
+) -> HashMap<String, String> {
     let seeds = types.clone();
     let mut assignments = Vec::new();
     for out in outs {
@@ -4314,7 +4425,7 @@ fn infer_render_types_with_seeds(outs: &[BlockOut], mut types: HashMap<String, S
             if seeds.contains_key(name) {
                 continue;
             }
-            let ty = render_expression_type(rhs, &types, structs);
+            let ty = render_expression_type(rhs, &types, structs, abi);
             if let Some(ty) = ty {
                 if let Some(previous) = candidates.get(name).cloned() {
                     if previous != ty {

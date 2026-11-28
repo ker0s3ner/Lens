@@ -1,3 +1,27 @@
+# Lens 0.6.528 — Fourier
+
+- Resolve `long` according to the loaded binary's known ABI: LLP64 for PE, and ILP32/LP64 for ELF and Mach-O.
+- Keep platform-dependent `long` unresolved for raw and unknown-format inputs.
+- Resolve `size_t`, `ssize_t`, `intptr_t`, `uintptr_t`, and `ptrdiff_t` to the target pointer width.
+- Resolve Windows `LONG`, `BOOL`, `DWORD`, `ULONG`, `WORD`, and `BOOLEAN` to their PE widths and signedness.
+- Resolve Windows `LONG_PTR`, `INT_PTR`, `UINT_PTR`, `WPARAM`, `LPARAM`, and `LRESULT` with target pointer width.
+- Carry ABI-normalized widths through typed call returns, casts, dereferences, assignments, arithmetic, conditional merges, and inferred returns.
+- Preserve `long double` arithmetic and merge types instead of downgrading them to `double`.
+- Recognize `char8_t`, `char16_t`, and `char32_t` as unsigned 8-, 16-, and 32-bit scalars.
+- Detect bounded memory-write → memory-protection-call → thread-control sequences in runtime traces.
+- Add the protection-call stage to allocation → write → protection → thread-control sequences.
+- Retain existing two- and three-stage sequence kinds when no protection call is observed.
+- Preserve the exact memory-write and thread-control API fields in JSON when a protection stage is present.
+- Keep sequence searches bounded to 32 observed calls per stage and 256 trace steps; matches remain call-site heuristics.
+- Reduce call-graph curve segments at lower zoom levels to cut painter work while preserving detail when zoomed in.
+- Saturate overview segment-size totals and use `f64` proportions for very large mapped ranges.
+- Saturate raw-binary and ASAR reported byte totals instead of overflowing their summaries.
+- Stream ASAR entries to disk in bounded memory rather than allocating each complete entry.
+- Validate all ASAR entry offsets and lengths against overflow and archive boundaries before writing extracted files.
+- Skip archive paths containing absolute, parent, or other non-normal components.
+- Reject extraction destinations, parent directories, or output files that are symbolic links.
+- Keep the in-app What's New feed, GitHub release notes, and version archive in sync for this build.
+
 # Lens 0.6.527 — Fourier
 
 - Enable the native debugger's existing-process attach workflow on Linux for one selected PID/TID.
