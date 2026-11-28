@@ -285,6 +285,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve collaboration and interchange; IDC/Ghidra script and JSON/map exports and partial IDC/Ghidra import already exist, but richer database import remains.
 
 ## Done so far (toward parity)
+- Dynamic API triage now groups Windows service start/delete and driver-loading calls with persistence, and includes native registry enumeration/deletion calls in registry events.
 - Functions without prototypes now infer a return type from consistent typed return expressions, while conflicting or untyped returns conservatively retain the architecture-width integer fallback.
 - Call graph edge rendering now draws its bounded curve samples and arrowheads directly, avoiding per-edge heap-vector allocations on every frame.
 - Call graphs now read pre-indexed function callers and switch destinations, avoiding per-expansion xref and instruction scans while keeping depth, node, neighbor, and edge bounds.
