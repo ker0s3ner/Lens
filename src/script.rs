@@ -580,6 +580,14 @@ impl LensApp {
             let d = crate::decomp::decompile_with_variable_types(&l.bin, &l.an, &l.names, f, l.det.conv, "", &l.ann.structs, &l.ann.var_types);
             (f.start, crate::decomp::render_text(&d))
         }).collect();
+        let mut applied_types: HashMap<u64, String> = l.ann.applied.iter().cloned().collect();
+        for (address, ty) in &l.bin.debug_data_types {
+            applied_types.entry(*address).or_insert_with(|| ty.clone());
+        }
+        let mut types = l.ann.structs.clone();
+        for def in &l.bin.debug_structs {
+            if !types.iter().any(|existing| existing.name == def.name) { types.push(def.clone()); }
+        }
         Some(Snap {
             bin: l.bin.clone(),
             funcs,
@@ -596,8 +604,8 @@ impl LensApp {
             pointer_tables: l.an.pointer_tables.iter().map(|(a, v)| (*a, v.clone())).collect(),
             vtables: l.an.vtables.iter().map(|(a, v)| (*a, v.clone())).collect(),
             vtable_names: l.an.vtable_names.clone(),
-            applied_types: l.ann.applied.iter().cloned().collect(),
-            types: l.ann.structs.clone(),
+            applied_types,
+            types,
             threat_signals: l.det.threat_signals.iter().map(|s| (s.severity, s.name.clone(), s.evidence.clone())).collect(),
         })
     }

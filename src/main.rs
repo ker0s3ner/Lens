@@ -382,6 +382,11 @@ fn cli(args: &[String]) -> bool {
                 "size": if *code == analysis::DEF_STRING { serde_json::Value::Null } else { serde_json::json!(code & 0x7f) },
                 "references": an.xrefs_to.get(address).map(|refs| refs.iter().map(|xref| xref.from).collect::<Vec<_>>()).unwrap_or_default(),
             })).collect::<Vec<_>>(),
+            "pdb_global_data_types": bin.debug_data_types.iter().map(|(address, ty)| serde_json::json!({
+                "address": address,
+                "name": bin.data_symbols.iter().find(|(symbol_address, _)| symbol_address == address).map(|(_, name)| name),
+                "type": ty,
+            })).collect::<Vec<_>>(),
             "array_records": array_records(&an),
             "pointer_table_records": an.pointer_tables.iter().map(|(address, targets)| serde_json::json!({
                 "address": address,

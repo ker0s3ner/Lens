@@ -147,6 +147,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - 0.6.519: JSON trace records now list stable IDs for runtime events at that step; trace JSON, copied event JSON, event TSV, and the event panel all carry the same IDs. Inline trace badges show severity as text as well as color.
 - 0.6.519: process triage recognizes the generic `system` API by exact name, preventing unrelated API names such as `GetSystemTime` from being mislabeled as process execution.
 - Unreleased after 0.6.519: PE global data imports retain their PDB type spelling; direct struct/union globals expose member names and validated pointer-member xrefs.
+- Unreleased after 0.6.519: scripts can query PDB global data types with `type_at()` and inspect imported CodeView layouts with `types()`; CLI analysis JSON emits a `pdb_global_data_types` record list.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.
 - Recent debug events can be copied as a compact runtime handoff.
