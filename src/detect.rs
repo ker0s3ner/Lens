@@ -627,6 +627,7 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Files", &["CreateFile", "ReadFile", "WriteFile", "DeleteFile", "FindFirstFile", "CopyFile", "MoveFile", "fopen", "fread", "fwrite", "unlink", "unlinkat", "opendir", "readdir", "stat", "NSFileManager", "open", "openat", "rename", "renameat", "renameat2", "copy_file_range", "splice", "mkdir", "shm_open", "shm_unlink", "fallocate", "ftruncate"]),
     ("Data removal", &["DeleteFile", "RemoveDirectory", "SHFileOperation", "unlink", "unlinkat", "remove", "rmdir", "truncate", "ftruncate", "SetEndOfFile"]),
     ("Processes", &["CreateProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "posix_spawn", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess"]),
+    ("Process enumeration", &["CreateToolhelp32Snapshot", "Process32First", "Process32Next", "Module32First", "Module32Next", "EnumProcesses", "EnumProcessModules", "GetModuleBaseName", "GetModuleFileNameEx"]),
     ("Process control", &["TerminateProcess", "task_terminate", "NtSuspendProcess", "ZwSuspendProcess", "NtResumeProcess", "ZwResumeProcess", "kill", "killpg", "tgkill", "pidfd_send_signal"]),
     ("File downloads", &["URLDownloadToFile", "URLDownloadToCacheFile", "InternetReadFile", "WinHttpReadData", "URLSessionDownloadTask"]),
     ("Registry & settings", &["RegOpenKey", "RegSetValue", "RegQueryValue", "RegGetValue", "RegEnumKey", "RegEnumValue", "RegCreateKey", "RegDeleteKey", "NSUserDefaults", "CFPreferences", "GetPrivateProfile"]),
