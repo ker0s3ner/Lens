@@ -3702,11 +3702,11 @@ fn decompile_inner(
         }
         None => {
             let inferred = if returns_value {
-                infer_return_type(&outs, &render_types, structs).unwrap_or(ptype)
+                infer_return_type(&outs, &render_types, structs).unwrap_or_else(|| ptype.to_string())
             } else {
-                "void"
+                "void".to_string()
             };
-            (inferred.to_string(), params)
+            (inferred, params)
         }
     };
     lines.push(DLine {

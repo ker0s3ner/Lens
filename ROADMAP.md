@@ -286,6 +286,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 
 ## Done so far (toward parity)
 - Functions without prototypes now infer a return type from consistent typed return expressions, while conflicting or untyped returns conservatively retain the architecture-width integer fallback.
+- Call graph edge rendering now draws its bounded curve samples and arrowheads directly, avoiding per-edge heap-vector allocations on every frame.
 - Call graphs now read pre-indexed function callers and switch destinations, avoiding per-expansion xref and instruction scans while keeping depth, node, neighbor, and edge bounds.
 - Debugger attach and remote startup validate positive platform-range PIDs, hostnames/IP addresses, bracketed IPv6, and nonzero ports before invoking LLDB.
 - Prototype-seeded local types now carry pointer parameters through callback typedefs into call arguments and pointer-return inference; callback null constants render with C-compatible function-pointer casts.

@@ -8,7 +8,7 @@ use crate::detect::Detection;
 use crate::loader::Binary;
 use crate::theme::Palette;
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -780,22 +780,27 @@ impl LensApp {
             // A curve can cross the viewport even when both nodes are outside it.
             let bounds = Rect::from_two_pos(s, e).union(Rect::from_two_pos(c1, c2));
             if !bounds.intersects(edge_view) { continue; }
-            let pts: Vec<Pos2> = (0..=6)
-                .map(|i| {
-                    let t = i as f32 / 6.0;
-                    let u = 1.0 - t;
-                    pos2(
-                        u * u * u * s.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * e.x,
-                        u * u * u * s.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * e.y,
-                    )
-                })
-                .collect();
-            painter.add(Shape::line(pts, Stroke::new(if hot { 2.0 } else { 1.2 }, col)));
+            let edge_stroke = Stroke::new(if hot { 2.0 } else { 1.2 }, col);
+            let mut previous = s;
+            for i in 1..=6 {
+                let t = i as f32 / 6.0;
+                let u = 1.0 - t;
+                let point = pos2(
+                    u * u * u * s.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * e.x,
+                    u * u * u * s.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * e.y,
+                );
+                painter.line_segment([previous, point], edge_stroke);
+                previous = point;
+            }
             let tangent = e - c2;
             let dir = if tangent.length_sq() > f32::EPSILON { tangent.normalized() } else { vec2(1.0, 0.0) };
             let sz = 7.0 * z.max(0.6);
             let nrm = vec2(-dir.y, dir.x);
-            painter.add(Shape::convex_polygon(vec![e, e - dir * sz + nrm * sz * 0.5, e - dir * sz - nrm * sz * 0.5], col, Stroke::NONE));
+            let tip_a = e - dir * sz + nrm * sz * 0.5;
+            let tip_b = e - dir * sz - nrm * sz * 0.5;
+            painter.line_segment([e, tip_a], edge_stroke);
+            painter.line_segment([tip_a, tip_b], edge_stroke);
+            painter.line_segment([tip_b, e], edge_stroke);
         }
         // nodes
         let mut goto = None;
