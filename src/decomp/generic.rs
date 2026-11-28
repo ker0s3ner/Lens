@@ -171,7 +171,7 @@ fn compare_operator(mn: &str) -> &'static str {
     if matches!(mn, "sltu" | "sltiu") { "<u" } else { "<" }
 }
 
-fn unsigned_compare_operands(width: u8, left: Ex, right: Ex) -> (Ex, Ex) {
+fn unsigned_operands(width: u8, left: Ex, right: Ex) -> (Ex, Ex) {
     let ty = if width <= 4 { "uint32_t" } else { "uint64_t" };
     (Ex::Cast(ty, Box::new(left)), Ex::Cast(ty, Box::new(right)))
 }
@@ -966,7 +966,7 @@ fn g_condition(dc: &mut Dc, st: &mut St, fm: Fam, mn: &str, ops: &[String]) -> E
             let b = ops.get(1).and_then(|s| parse_reg(fm, s)).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
             let unsigned = matches!(mn, "bltu" | "bgeu" | "bgtu" | "bleu");
             let width = reg(0).map(|r| r.w).unwrap_or(8);
-            let (a, b) = if unsigned { unsigned_compare_operands(width, a, b) } else { (a, b) };
+            let (a, b) = if unsigned { unsigned_operands(width, a, b) } else { (a, b) };
             match mn.trim_start_matches("c.") {
                 "beq" => cmp("==", a, b),
                 "bne" => cmp("!=", a, b),
@@ -1723,9 +1723,29 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let field = if width == 32 { u64::from(u32::MAX) } else { ((1u64 << width) - 1) << lsb };
             set(dc, st, 0, bin("&", dst, Ex::Num((!(field as u32)) as i64)));
         }
-        (Fam::A64 | Fam::A32, "sdiv" | "udiv") | (Fam::Rv, "div" | "divu" | "divw" | "divuw") | (Fam::Ppc, "divw" | "divwu" | "divd" | "divdu") | (Fam::M68k, "divu" | "divs") => arith(dc, st, "/", fm == Fam::M68k),
-        (Fam::Ppc, "modsw" | "moduw" | "modsd" | "modud") => arith(dc, st, "%", false),
-        (Fam::Rv, "rem" | "remu" | "remw" | "remuw") => arith(dc, st, "%", false),
+        (Fam::A64 | Fam::A32, "udiv")
+        | (Fam::Rv, "divu" | "divuw" | "remu" | "remuw")
+        | (Fam::Ppc, "divwu" | "divdu" | "moduw" | "modud") if ops.len() >= 3 => {
+            let width = if matches!(base_mn, "divuw" | "remuw" | "divwu" | "moduw") {
+                4
+            } else {
+                reg(0).map(|register| register.w).unwrap_or((dc.bin.arch.bits() / 8) as u8)
+            };
+            let (a, b) = unsigned_operands(width, dc.g_val(st, o(1), None), dc.g_val(st, o(2), None));
+            let operator = if matches!(base_mn, "remu" | "remuw" | "moduw" | "modud") { "%" } else { "/" };
+            let value = Ex::Bin(operator, Box::new(a), Box::new(b));
+            let value = if width == 4 && dc.bin.bitness() == 64 && matches!(fm, Fam::Rv | Fam::Ppc) {
+                Ex::Cast("int32_t", Box::new(value))
+            } else { value };
+            set(dc, st, 0, value);
+        }
+        (Fam::A64 | Fam::A32, "sdiv")
+        | (Fam::Rv, "div" | "divw" | "rem" | "remw")
+        | (Fam::Ppc, "divw" | "divd" | "modsw" | "modsd") => {
+            let operator = if matches!(base_mn, "rem" | "remw" | "modsw" | "modsd") { "%" } else { "/" };
+            arith(dc, st, operator, false)
+        }
+        (Fam::M68k, "divu" | "divs") => arith(dc, st, "/", true),
         (Fam::A64 | Fam::A32, "and") | (Fam::Rv | Fam::Mips, "and" | "andi") | (Fam::Ppc, "and" | "andi." | "andis.") | (Fam::M68k, "and") => arith(dc, st, "&", fm == Fam::M68k),
         (Fam::A64 | Fam::A32, "bic" | "bics" | "orn" | "orns" | "eon" | "eons") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
@@ -1939,7 +1959,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let operator = compare_operator(base_mn);
             let (a, b) = if operator == "<u" {
                 let width = reg(0).map(|register| register.w).unwrap_or(8);
-                unsigned_compare_operands(width, a, b)
+                unsigned_operands(width, a, b)
             } else { (a, b) };
             set(dc, st, 0, Ex::Bin("<", Box::new(a), Box::new(b)));
         }
@@ -2078,7 +2098,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let b = dc.g_val(st, o(2), None);
             let unsigned = base_mn.ends_with('u');
             let width = reg(0).map(|register| register.w).unwrap_or(8);
-            let (a, b) = if unsigned { unsigned_compare_operands(width, a, b) } else { (a, b) };
+            let (a, b) = if unsigned { unsigned_operands(width, a, b) } else { (a, b) };
             let choose_a = if matches!(base_mn, "min" | "minu") { "<" } else { ">" };
             set(dc, st, 0, Ex::Tern(Box::new(bin(choose_a, a.clone(), b.clone())), Box::new(a), Box::new(b)));
         }
