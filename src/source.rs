@@ -2,6 +2,7 @@
 //! JavaScript in app.asar), and honest notes where it doesn't.
 
 use serde_json::Value;
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
