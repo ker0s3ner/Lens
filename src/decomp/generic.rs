@@ -2082,12 +2082,17 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let right = dc.g_val(st, o(2), None);
             set(dc, st, 0, bin("+", Ex::Cast("uint32_t", Box::new(left)), right));
         }
-        (Fam::Rv, "rol" | "rolw" | "ror" | "rorw") if ops.len() >= 3 => {
-            let left = base_mn.starts_with("rol");
-            let helper = if left { "rol" } else { "ror" };
+        (Fam::Rv, "rol" | "rolw" | "ror" | "rorw" | "rori" | "roriw") if ops.len() >= 3 => {
+            let word_result = matches!(base_mn, "rolw" | "rorw" | "roriw");
+            let width = if word_result { 4 } else { reg(0).map(|register| register.w).unwrap_or(8) };
             let value = dc.g_val(st, o(1), None);
             let amount = dc.g_val(st, o(2), None);
-            set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![value, amount]));
+            let (value, amount) = unsigned_operands(width, value, amount);
+            let amount = bin("&", amount, Ex::Num(i64::from(width * 8 - 1)));
+            let helper = if base_mn.starts_with("rol") { "rol" } else { "ror" };
+            let result = Ex::Call(Box::new(var(helper)), vec![value, amount]);
+            let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else { result };
+            set(dc, st, 0, result);
         }
         (Fam::Ppc, "rotlw" | "rotld" | "rotlwi" | "rotldi") if ops.len() >= 3 => {
             let value = dc.g_val(st, o(1), None);
