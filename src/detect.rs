@@ -623,7 +623,7 @@ fn bundle_info(path: &str) -> (Vec<String>, Vec<(String, String)>) {
 // ---------------------------------------------------------------- capabilities
 
 const CAPS: &[(&str, &[&str])] = &[
-    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "InternetOpen", "InternetConnect", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "CFNetwork", "NSURLSession", "NSURLConnection", "send", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
+    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "CFNetwork", "NSURLSession", "NSURLConnection", "send", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
     ("Files", &["CreateFile", "ReadFile", "WriteFile", "DeleteFile", "FindFirstFile", "CopyFile", "MoveFile", "fopen", "fread", "fwrite", "unlink", "unlinkat", "opendir", "readdir", "stat", "NSFileManager", "open", "openat", "rename", "renameat", "renameat2", "copy_file_range", "splice", "mkdir", "shm_open", "shm_unlink", "fallocate", "ftruncate"]),
     ("Data removal", &["DeleteFile", "RemoveDirectory", "SHFileOperation", "unlink", "unlinkat", "remove", "rmdir", "truncate", "ftruncate", "SetEndOfFile"]),
     ("Processes", &["CreateProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "posix_spawn", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess"]),

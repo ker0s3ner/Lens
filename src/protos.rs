@@ -29,7 +29,7 @@ impl Proto {
     }
 }
 
-const BASE_TYPES: &[&str] = &["void", "int", "char", "short", "long", "float", "double", "unsigned", "signed", "const", "struct", "union", "enum", "size_t", "ssize_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "intptr_t", "uintptr_t", "__int128", "__uint128", "__int128_t", "__uint128_t", "bool", "BOOL", "DWORD", "HANDLE", "LPVOID", "LPCSTR", "LPCWSTR", "HMODULE", "UINT", "ULONG", "LONG", "WORD", "BYTE", "off_t", "pid_t", "FILE", "va_list", "time_t", "mode_t", "socklen_t"];
+const BASE_TYPES: &[&str] = &["void", "int", "char", "short", "long", "float", "double", "unsigned", "signed", "const", "struct", "union", "enum", "size_t", "ssize_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "intptr_t", "uintptr_t", "__int128", "__uint128", "__int128_t", "__uint128_t", "bool", "BOOL", "DWORD", "HANDLE", "LPVOID", "LPWSTR", "LPCSTR", "LPCWSTR", "HMODULE", "HRESULT", "UINT", "ULONG", "LONG", "WORD", "BYTE", "off_t", "pid_t", "FILE", "va_list", "time_t", "mode_t", "socklen_t"];
 
 fn strip_comments(s: &str) -> String {
     let mut out = String::new();
@@ -407,6 +407,15 @@ void *WinHttpConnect(void *session, const uint16_t *server, WORD port, DWORD res
 void *WinHttpOpenRequest(void *connection, const uint16_t *verb, const uint16_t *object, const uint16_t *version, const uint16_t *referrer, const uint16_t **accept_types, DWORD flags);
 BOOL WinHttpSendRequest(void *request, const uint16_t *headers, DWORD headers_length, void *optional, DWORD optional_length, DWORD total_length, uintptr_t context);
 BOOL WinHttpReceiveResponse(void *request, void *reserved); BOOL WinHttpReadData(void *request, void *buffer, DWORD bytes_to_read, DWORD *bytes_read); BOOL WinHttpCloseHandle(void *handle);
+void *InternetOpenW(LPCWSTR agent, DWORD access_type, LPCWSTR proxy, LPCWSTR proxy_bypass, DWORD flags);
+void *InternetConnectW(void *internet, LPCWSTR server, WORD port, LPCWSTR username, LPCWSTR password, DWORD service, DWORD flags, uintptr_t context);
+void *HttpOpenRequestW(void *connection, LPCWSTR verb, LPCWSTR object, LPCWSTR version, LPCWSTR referrer, const uint16_t **accept_types, DWORD flags, uintptr_t context);
+BOOL HttpSendRequestW(void *request, LPCWSTR headers, DWORD headers_length, void *optional, DWORD optional_length);
+void *InternetOpenUrlW(void *internet, LPCWSTR url, LPCWSTR headers, DWORD headers_length, DWORD flags, uintptr_t context);
+BOOL InternetReadFile(void *handle, void *buffer, DWORD bytes_to_read, DWORD *bytes_read);
+BOOL InternetSetOptionW(void *handle, DWORD option, void *buffer, DWORD buffer_length); BOOL InternetQueryOptionW(void *handle, DWORD option, void *buffer, DWORD *buffer_length);
+BOOL InternetCloseHandle(void *handle); HRESULT URLDownloadToFileW(void *caller, LPCWSTR url, LPCWSTR file_name, DWORD reserved, void *callback);
+DWORD URLDownloadToCacheFileW(void *caller, LPCWSTR url, LPWSTR file_name, DWORD buffer_length, DWORD reserved, void *callback);
 int WSAStartup(WORD ver, void *data); int closesocket(int s);
 int task_for_pid(unsigned target_task, int pid, unsigned *task); int mach_vm_write(unsigned target_task, uint64_t address, uint64_t data, uint32_t size);
 int mach_vm_allocate(unsigned target_task, uint64_t *address, uint64_t size, int flags); int mach_vm_map(unsigned target_task, uint64_t *address, uint64_t size, uint64_t mask, int flags, unsigned object, uint64_t offset, int copy, int cur_protection, int max_protection, int inheritance);

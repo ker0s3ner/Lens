@@ -258,7 +258,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 
 ## Phase 4 - Type system and libraries
 - Expand the C-like type parser: structs, unions, basic enums, scalar/pointer aliases, function-pointer typedef aliases, nested records, bounded arrays, scoped `#pragma pack` and simple packed integer bitfields are supported; compiler-specific bitfield ABI/layout rules remain.
-- Extend the built-in/user prototype library (about 220 signatures) and improve type propagation from prototypes into variables, memory accesses, and pseudocode. Built-in entries now cover Windows service management/status and driver loading, Unicode registry enumeration and value access, and WinHTTP request/read flows with typed pointer arguments.
+- Extend the built-in/user prototype library (about 230 signatures) and improve type propagation from prototypes into variables, memory accesses, and pseudocode. Built-in entries now cover Windows service management/status and driver loading, Unicode registry enumeration and value access, WinHTTP/WinINet request/download flows, and Credential Manager read/write/delete APIs with typed pointer arguments.
 - Generate and ship broader versioned signature/type libraries from system libraries (libSystem, libc, MSVC CRT and platform frameworks); the current built-in prototype set is not a complete type library.
 
 ## Phase 5 - Debugger
@@ -288,6 +288,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve collaboration and interchange; IDC/Ghidra script and JSON/map exports and partial IDC/Ghidra import already exist, but richer database import remains.
 
 ## Done so far (toward parity)
+- Add WinINet open/connect/request/send/read/option/close and URL download prototypes; classify their call sites as network behavior so static clues can arm runtime review.
 - Windows Credential Manager write/delete APIs now join read/enumeration calls in static credential-store clues and dynamic event categories, with typed credential and target arguments.
 - Static behavior clues now recognize Windows registry enumeration and service start/configuration/driver-load APIs; built-in prototypes expose their typed names, buffers, handles, status outputs, and service configuration arguments to pseudocode and runtime triage.
 - Watched behavior API calls now retain their expected return address; Step over records completion only when the debugger stops there and captures the architecture's ABI return register for non-void prototypes, carrying both details into JSON/TSV event exports.

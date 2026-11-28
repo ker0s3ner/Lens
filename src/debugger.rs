@@ -294,7 +294,7 @@ fn behavior_api_category(api: &str) -> &'static str {
         "registry"
     } else if ["createservice", "changeserviceconfig", "startservice", "deleteservice", "ntloaddriver", "zwloaddriver", "registertaskdefinition", "smappserviceregister", "lssharedfilelistinsertitemurl"].iter().any(|name| api.contains(name)) {
         "persistence"
-    } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "winhttp", "urlopen", "dnsquery", "wsastartup"].iter().any(|name| api.contains(name)) {
+    } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup"].iter().any(|name| api.contains(name)) {
         "network"
     } else if ["virtualallocex", "virtualprotectex", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "ntallocvirtualmemory", "zwallocvirtualmemory", "ntprotectvirtualmemory", "createremotethread", "queueuserapc", "ntqueueapcthread"].iter().any(|name| api.contains(name)) {
         "process-injection"
