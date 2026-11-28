@@ -1598,12 +1598,16 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         // subset separately as vtables; isolated callbacks never qualify.
         let mut run_start = 0usize;
         let mut run: Vec<u64> = Vec::new();
-        let flush = |start: &mut usize, entries: &mut Vec<u64>, all: &mut HashMap<u64, Vec<u64>>, code: &mut HashMap<u64, Vec<u64>>, seg_start: u64| {
+        let mut aligned_table_ranges = Vec::new();
+        let flush = |start: &mut usize, entries: &mut Vec<u64>, all: &mut HashMap<u64, Vec<u64>>, code: &mut HashMap<u64, Vec<u64>>, seg_start: u64, ranges: &mut Vec<(usize, usize)>| {
             if entries.len() >= 2 {
                 if let Some(addr) = seg_start.checked_add(*start as u64) {
                     all.insert(addr, entries.clone());
                     if entries.iter().all(|v| bin.is_exec(*v)) {
                         code.insert(addr, entries.clone());
+                    }
+                    if let Some(end) = start.checked_add(entries.len().saturating_mul(w)) {
+                        ranges.push((*start, end));
                     }
                 }
             }
@@ -1615,10 +1619,10 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 if run.is_empty() { run_start = off; }
                 run.push(v);
             } else {
-                flush(&mut run_start, &mut run, &mut pointer_tables, &mut vtables, s.start);
+                flush(&mut run_start, &mut run, &mut pointer_tables, &mut vtables, s.start, &mut aligned_table_ranges);
             }
         }
-        flush(&mut run_start, &mut run, &mut pointer_tables, &mut vtables, s.start);
+        flush(&mut run_start, &mut run, &mut pointer_tables, &mut vtables, s.start, &mut aligned_table_ranges);
 
         // Packed tables may begin between native-word boundaries. Scan each
         // shifted alignment once; restarting a forward scan at every byte in
@@ -1631,7 +1635,13 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let mut entries = Vec::new();
             let mut flush_unaligned = |start: &mut Option<usize>, entries: &mut Vec<u64>| {
                 if entries.len() >= 2 {
-                    if let Some(addr) = start.and_then(|offset| s.start.checked_add(offset as u64)) {
+                    let offset = start.as_ref().copied();
+                    let covered_by_aligned = offset.is_some_and(|offset| {
+                        let range = aligned_table_ranges.partition_point(|(_, end)| *end <= offset);
+                        let candidate_end = offset.saturating_add(entries.len().saturating_mul(w));
+                        aligned_table_ranges.get(range).is_some_and(|(begin, _)| *begin < candidate_end)
+                    });
+                    if let Some(addr) = offset.filter(|_| !covered_by_aligned).and_then(|offset| s.start.checked_add(offset as u64)) {
                         pointer_tables.entry(addr).or_insert_with(|| entries.clone());
                         if entries.iter().all(|value| bin.is_exec(*value)) {
                             vtables.entry(addr).or_insert_with(|| entries.clone());
