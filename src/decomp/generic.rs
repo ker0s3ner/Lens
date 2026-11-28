@@ -2039,13 +2039,18 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             set(dc, st, 0, Ex::Bin("!=", Box::new(a), Box::new(Ex::Num(0))));
         }
         (Fam::Rv, "clz" | "clzw" | "ctz" | "ctzw" | "cpop" | "cpopw") if ops.len() >= 2 => {
-            let a = dc.g_val(st, o(1), None);
+            let word_result = matches!(base_mn, "clzw" | "ctzw" | "cpopw");
+            let width = if word_result { 4 } else { reg(0).map(|register| register.w).unwrap_or(8) };
+            let mut a = dc.g_val(st, o(1), None);
+            if word_result { a = Ex::Cast("uint32_t", Box::new(a)); }
             let helper = match base_mn {
                 "ctz" | "ctzw" => "ctz",
                 "cpop" | "cpopw" => "popcount",
                 _ => "clz",
             };
-            set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![a]));
+            let result = Ex::Call(Box::new(var(helper)), vec![a]);
+            let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else if width == 4 { Ex::Cast("uint32_t", Box::new(result)) } else { result };
+            set(dc, st, 0, result);
         }
         (Fam::Rv, "andn" | "orn" | "xnor") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
