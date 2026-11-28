@@ -1,3 +1,19 @@
+# Lens 0.6.522 — Fourier
+
+- Cache treemap prefix areas and bounds per greedy row so large function maps avoid repeatedly rescanning candidates.
+- Preserve unsigned operand types in RISC-V conditional branches and MIPS unsigned branch comparisons.
+- Render RISC-V `sltu` and `sltiu` as typed unsigned comparisons.
+- Preserve unsigned types for RISC-V, ARM, and PowerPC division and remainder expressions.
+- Model RV64 word add, subtract, and multiply with 32-bit wrapping and sign-extended results.
+- Model RV64 word logical and arithmetic shifts with 32-bit operands and the correct shift-count width.
+- Model RV64 word signed and unsigned division and remainder with 32-bit result semantics.
+- Lift RV64 word rotate-left and rotate-right operations with 32-bit widths and sign extension.
+- Lift RV64 word leading-zero, trailing-zero, and population counts on 32-bit inputs.
+- Preserve both source operands for non-destructive VEX vector arithmetic and min/max; do not reuse the prior destination value.
+- Keep AArch64 lane-wise signed and unsigned min/max operations explicit as named intrinsics.
+- Carry forward the last complete weighted parity audit, 41.8% from 0.6.514. Builds 0.6.515–0.6.522 remain unscored; 50% remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.521 — Fourier
 
 - Recover simple MSVC PE vftable class names from validated x86 absolute-VA and x64 image-relative RTTI records.
