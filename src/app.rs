@@ -1332,6 +1332,17 @@ impl Loaded {
                 }
             }
         }
+        for (base, type_name) in &self.bin.debug_data_types {
+            let Some(type_name) = direct_debug_layout_name(type_name) else { continue };
+            let Some(def) = self.bin.debug_structs.iter().find(|def| def.name == type_name && !def.is_enum) else { continue };
+            for field in crate::types::flatten_fields(&self.bin.debug_structs, def) {
+                if !crate::types::is_pointer_type(&field.ty, &self.bin.debug_structs) { continue; }
+                let slot = base.saturating_add(field.off as u64);
+                if let Some(target) = self.bin.read_ptr(slot).filter(|target| *target != 0 && self.bin.is_mapped(*target)) {
+                    typed_edges.push((target, analysis::Xref { from: slot, kind: analysis::XrefKind::Data }));
+                }
+            }
+        }
         for (target, edge) in typed_edges {
             let refs = self.an.xrefs_to.entry(target).or_default();
             if !refs.iter().any(|old| old.from == edge.from && old.kind == edge.kind) { refs.push(edge); }
@@ -1407,6 +1418,19 @@ impl Loaded {
     pub fn item_len(&self, line: usize) -> u64 {
         self.an.lines.get(line).map(|l| l.len.max(1) as u64).unwrap_or(1)
     }
+}
+
+fn direct_debug_layout_name(ty: &str) -> Option<&str> {
+    let mut ty = ty.trim();
+    loop {
+        if let Some(rest) = ["const ", "volatile ", "restrict "]
+            .iter().find_map(|qualifier| ty.strip_prefix(qualifier))
+        {
+            ty = rest.trim_start();
+        } else { break; }
+    }
+    let name = ty.strip_prefix("struct ").or_else(|| ty.strip_prefix("union ")).or_else(|| ty.strip_prefix("enum "))?;
+    (!name.is_empty() && !name.contains(['*', '[', ']'])).then_some(name)
 }
 
 /// Navigation band categories: 0 zero-fill, 1 unexplored, 2 data, 3 string, 4 import, 5 code.
@@ -1485,6 +1509,21 @@ pub fn build_names(an: &Analysis, ann: &Annotations, det: &Detection, bin: &Bina
             if let Some(value) = crate::types::enum_value(bin, *a, def) {
                 let member = value.split(" (").next().unwrap_or(&value);
                 m.insert(*a, (format!("{type_name}::{member}"), NameKind::Data));
+            }
+        }
+    }
+    for (a, ty) in &bin.debug_data_types {
+        let Some(type_name) = direct_debug_layout_name(ty) else { continue };
+        let Some(def) = bin.debug_structs.iter().find(|def| def.name == type_name) else { continue };
+        if def.is_enum {
+            if let Some(value) = crate::types::enum_value(bin, *a, def) {
+                let member = value.split(" (").next().unwrap_or(&value);
+                m.insert(*a, (format!("{type_name}::{member}"), NameKind::Data));
+            }
+        } else {
+            for field in crate::types::flatten_fields(&bin.debug_structs, def) {
+                let address = a.saturating_add(field.off as u64);
+                m.entry(address).or_insert((field.name, NameKind::Data));
             }
         }
     }

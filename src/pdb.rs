@@ -285,7 +285,7 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
     (out, type_sizes)
 }
 
-fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, data_out: &mut Vec<(u32, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>) {
+fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, data_out: &mut Vec<(u32, String, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>) {
     while let Ok(Some(symbol)) = iter.next() {
         let Ok(data) = symbol.parse() else { continue };
         let (offset, name) = match data {
@@ -294,7 +294,8 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
                 if data.global {
                     if let Some(rva) = data.offset.to_rva(map) {
                         let name = data.name.to_string().into_owned();
-                        if !name.is_empty() { data_out.push((rva.0, name)); }
+                        let ty = types.get(&data.type_index).cloned().unwrap_or_default();
+                        if !name.is_empty() { data_out.push((rva.0, name, ty)); }
                     }
                 }
                 continue;
@@ -319,7 +320,7 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
 }
 
 /// Read procedure/public and global data symbols, prototypes, and recovered types from a PDB.
-pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>)> {
+pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, String, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>)> {
     let file = std::fs::File::open(path).ok()?;
     let mut db = pdb::PDB::open(file).ok()?;
     let map = db.address_map().ok()?;
@@ -346,8 +347,8 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, S
     }
     out.sort_by_key(|(rva, _)| *rva);
     out.dedup_by_key(|(rva, _)| *rva);
-    data_out.sort_by_key(|(rva, _)| *rva);
-    data_out.dedup_by_key(|(rva, _)| *rva);
+    data_out.sort_by_key(|(rva, _, ty)| (*rva, ty.is_empty()));
+    data_out.dedup_by_key(|(rva, _, _)| *rva);
     protos.sort();
     protos.dedup();
     noreturn.sort();

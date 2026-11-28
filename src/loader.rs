@@ -120,6 +120,8 @@ pub struct Binary {
     pub symbols: Vec<(u64, String)>,
     /// Data symbols (address, name).
     pub data_symbols: Vec<(u64, String)>,
+    /// Validated CodeView/PDB global data types (address, C-like type spelling).
+    pub debug_data_types: Vec<(u64, String)>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
     pub libraries: Vec<String>,
@@ -366,6 +368,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         data_ranges: vec![],
         symbols: vec![],
         data_symbols: vec![],
+        debug_data_types: vec![],
         imports: vec![],
         exports: vec![],
         libraries: vec![],
@@ -839,11 +842,18 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
                 added += 1;
             }
         }
-        for (rva, name) in data_symbols {
+        let mut added_data_types = 0;
+        for (rva, name, ty) in data_symbols {
             let addr = base.saturating_add(rva as u64);
-            if bin.is_mapped(addr) && !bin.is_exec(addr) && !bin.data_symbols.iter().any(|(a, _)| *a == addr) {
-                bin.data_symbols.push((addr, name));
-                added_data += 1;
+            if bin.is_mapped(addr) && !bin.is_exec(addr) {
+                if !bin.data_symbols.iter().any(|(a, _)| *a == addr) {
+                    bin.data_symbols.push((addr, name));
+                    added_data += 1;
+                }
+                if !ty.is_empty() && !bin.debug_data_types.iter().any(|(a, _)| *a == addr) {
+                    bin.debug_data_types.push((addr, ty));
+                    added_data_types += 1;
+                }
             }
         }
         if !protos.is_empty() {
@@ -867,7 +877,10 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         if added_data > 0 {
             bin.notes.push(format!("PDB symbols: {added_data} global data name(s) imported from {}.", candidate.display()));
         }
-        if added > 0 || added_data > 0 || !protos.is_empty() { break; }
+        if added_data_types > 0 {
+            bin.notes.push(format!("PDB types: {added_data_types} global data type(s) imported from {}.", candidate.display()));
+        }
+        if added > 0 || added_data > 0 || added_data_types > 0 || !protos.is_empty() { break; }
     }
 }
 
@@ -1385,6 +1398,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         data_ranges: vec![],
         symbols: vec![],
         data_symbols: vec![],
+        debug_data_types: vec![],
         imports: vec![],
         exports: vec![],
         libraries: vec![],

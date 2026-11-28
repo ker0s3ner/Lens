@@ -282,6 +282,7 @@ fn rows(l: &Loaded, tab: ListTab) -> Vec<Row> {
                 let xrefs = l.an.xrefs_to.get(addr).map(|refs| refs.len()).unwrap_or(0);
                 let mut detail = if size == 0 { format!("{kind} · {xrefs} xrefs") } else { format!("{kind} · {size} bytes · {xrefs} xrefs") };
                 if let Some(ty) = l.ann.applied.iter().find(|(base, _)| base == addr).map(|(_, ty)| ty) { detail.push_str(&format!(" · type {ty}")); }
+                else if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| base == addr) { detail.push_str(&format!(" · PDB type {ty}")); }
                 if let Some(comment) = l.ann.comments.get(addr).filter(|comment| !comment.is_empty()) { detail.push_str(&format!(" · {}", comment.replace('\n', " "))); }
                 out.push(Row { addr: *addr, name: name_of(*addr), detail, num: size });
             }
@@ -290,8 +291,14 @@ fn rows(l: &Loaded, tab: ListTab) -> Vec<Row> {
                 let xrefs = l.an.xrefs_to.get(addr).map(|refs| refs.len()).unwrap_or(0);
                 let mut detail = format!("inferred scalar · {} bytes · {xrefs} xrefs", size);
                 if let Some(ty) = l.ann.applied.iter().find(|(base, _)| base == addr).map(|(_, ty)| ty) { detail.push_str(&format!(" · type {ty}")); }
+                else if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| base == addr) { detail.push_str(&format!(" · PDB type {ty}")); }
                 if let Some(comment) = l.ann.comments.get(addr).filter(|comment| !comment.is_empty()) { detail.push_str(&format!(" · {}", comment.replace('\n', " "))); }
                 out.push(Row { addr: *addr, name: name_of(*addr), detail, num: *size as u64 });
+            }
+            for (addr, ty) in &l.bin.debug_data_types {
+                if out.iter().any(|row| row.addr == *addr) { continue; }
+                let xrefs = l.an.xrefs_to.get(addr).map(|refs| refs.len()).unwrap_or(0);
+                out.push(Row { addr: *addr, name: name_of(*addr), detail: format!("PDB global · {ty} · {xrefs} xrefs"), num: 0 });
             }
             out
         }

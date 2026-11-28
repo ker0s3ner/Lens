@@ -267,7 +267,7 @@ impl LensApp {
                 return;
             };
             ui.label(RichText::new("Paste a C struct, union or enum. Apply it to data to see field names or resolve an enum value.").color(p.muted));
-            if !debug_structs.is_empty() && ui.button(format!("Import {} DWARF layouts", debug_structs.len())).on_hover_text("Copies compiler-recovered struct, union and enum offsets into this file's type database").clicked() {
+            if !debug_structs.is_empty() && ui.button(format!("Import {} debug layouts", debug_structs.len())).on_hover_text("Copies validated DWARF/PDB struct, union and enum layouts into this file's type database").clicked() {
                 import_debug = true;
             }
             ui.add(TextEdit::multiline(&mut self.tools2.types.def).code_editor().desired_rows(5).desired_width(f32::INFINITY).hint_text("struct Header {\n  uint32_t magic;\n  char name[16];\n  void *next;\n};\n\nunion Value { uint32_t integer; float real; };\n\nenum State { IDLE, BUSY = 4, DONE };\n\ntypedef uint32_t HeaderSize;"));
@@ -379,7 +379,7 @@ impl LensApp {
                     if l.ann.structs.iter().any(|existing| existing.name == def.name) { skipped += 1; }
                     else { l.ann.structs.push(def.clone()); imported += 1; }
                 }
-                msg = format!("Imported {imported} DWARF layouts; skipped {skipped} existing names.");
+                msg = format!("Imported {imported} debug layouts; skipped {skipped} existing names.");
                 changed |= imported > 0;
             }
             if let Some(s) = add_def {
