@@ -294,6 +294,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 ## Done so far (toward parity)
 - Unreleased after 0.6.519: import PDB global data type spellings alongside names; surface them in the Data list and address comments, use direct struct/union fields for listing names, and add pointer-member xrefs from validated layouts.
 - Unreleased after 0.6.519: expose imported PDB global types and debug layouts through the script snapshot and CLI JSON handoff.
+- Unreleased after 0.6.519: feed recovered PDB scalar and pointer global types into automatic data-width and pointer classification.
 - 0.6.519: runtime events now appear inline beside their exact instruction-trace step, with severity-based color, API/category labels, message tooltips, and click-through to mapped event addresses.
 - 0.6.519: unaligned pointer-table discovery scans each shifted alignment once, avoiding quadratic rescans and excessive overlapping table records on long pointer runs.
 - 0.6.519: trace records, copied event JSON, and event TSV share stable runtime-event IDs for direct cross-export correlation.

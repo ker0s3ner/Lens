@@ -289,11 +289,20 @@ fn rows(l: &Loaded, tab: ListTab) -> Vec<Row> {
             for (addr, size) in &l.an.data_size {
                 if l.ann.data_defs.contains_key(addr) || *size == 0 { continue; }
                 let xrefs = l.an.xrefs_to.get(addr).map(|refs| refs.len()).unwrap_or(0);
-                let mut detail = format!("inferred scalar · {} bytes · {xrefs} xrefs", size);
+                let pointer = size & 0x80 != 0;
+                let width = size & 0x7f;
+                let is_pdb_typed = l.bin.debug_data_types.iter().any(|(base, _)| base == addr);
+                let kind = match (is_pdb_typed, pointer) {
+                    (true, true) => "PDB typed pointer",
+                    (true, false) => "PDB typed global",
+                    (false, true) => "inferred pointer",
+                    (false, false) => "inferred scalar",
+                };
+                let mut detail = format!("{kind} · {width} bytes · {xrefs} xrefs");
                 if let Some(ty) = l.ann.applied.iter().find(|(base, _)| base == addr).map(|(_, ty)| ty) { detail.push_str(&format!(" · type {ty}")); }
                 else if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| base == addr) { detail.push_str(&format!(" · PDB type {ty}")); }
                 if let Some(comment) = l.ann.comments.get(addr).filter(|comment| !comment.is_empty()) { detail.push_str(&format!(" · {}", comment.replace('\n', " "))); }
-                out.push(Row { addr: *addr, name: name_of(*addr), detail, num: *size as u64 });
+                out.push(Row { addr: *addr, name: name_of(*addr), detail, num: width as u64 });
             }
             for (addr, ty) in &l.bin.debug_data_types {
                 if out.iter().any(|row| row.addr == *addr) { continue; }

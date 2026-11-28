@@ -1180,6 +1180,21 @@ fn data_prefix(size: u8) -> &'static str {
     }
 }
 
+fn pdb_scalar_data_code(ty: &str, pointer_width: u8) -> Option<u8> {
+    let ty = ty.trim();
+    if ty.ends_with('*') {
+        return Some(pointer_width | 0x80);
+    }
+    let size = match ty {
+        "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "bool" => 1,
+        "short" | "unsigned short" | "int16_t" | "uint16_t" | "wchar_t" | "char16_t" => 2,
+        "int" | "unsigned int" | "int32_t" | "uint32_t" | "float" | "HRESULT" | "char32_t" => 4,
+        "long long" | "unsigned long long" | "int64_t" | "uint64_t" | "double" => 8,
+        _ => return None,
+    };
+    Some(size)
+}
+
 pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> Analysis {
     let mut insns: BTreeMap<u64, Insn> = BTreeMap::new();
     let mut functions: BTreeMap<u64, Function> = BTreeMap::new();
@@ -1544,6 +1559,14 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     let mut xrefs_to: HashMap<u64, Vec<Xref>> = HashMap::new();
     propagate_noreturn(&mut functions);
     let mut data_size: HashMap<u64, u8> = HashMap::new();
+    let pointer_width = (bin.bitness() / 8) as u8;
+    for (address, ty) in &bin.debug_data_types {
+        if !bin.is_exec(*address) && bin.is_mapped(*address) {
+            if let Some(code) = pdb_scalar_data_code(ty, pointer_width) {
+                data_size.insert(*address, code);
+            }
+        }
+    }
     for (&a, i) in &insns {
         match i.flow {
             Flow::Call => xrefs_to.entry(i.target).or_default().push(Xref { from: a, kind: XrefKind::Call }),
