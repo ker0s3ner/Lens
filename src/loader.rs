@@ -829,13 +829,21 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         }
     }
     for candidate in pdb_candidates {
-        let Some((symbols, protos, noreturn, enum_decls, pdb_structs)) = crate::pdb::symbols(&candidate, (bin.bitness() / 8) as u32) else { continue };
+        let Some((symbols, data_symbols, protos, noreturn, enum_decls, pdb_structs)) = crate::pdb::symbols(&candidate, (bin.bitness() / 8) as u32) else { continue };
         let mut added = 0;
+        let mut added_data = 0;
         for (rva, name) in symbols {
             let addr = base.saturating_add(rva as u64);
             if bin.is_exec(addr) && !bin.symbols.iter().any(|(a, _)| *a == addr) {
                 bin.symbols.push((addr, name));
                 added += 1;
+            }
+        }
+        for (rva, name) in data_symbols {
+            let addr = base.saturating_add(rva as u64);
+            if bin.is_mapped(addr) && !bin.is_exec(addr) && !bin.data_symbols.iter().any(|(a, _)| *a == addr) {
+                bin.data_symbols.push((addr, name));
+                added_data += 1;
             }
         }
         if !protos.is_empty() {
@@ -855,9 +863,11 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         }
         if added > 0 {
             bin.notes.push(format!("PDB symbols: {added} function name(s) imported from {}.", candidate.display()));
-            break;
         }
-        if !protos.is_empty() { break; }
+        if added_data > 0 {
+            bin.notes.push(format!("PDB symbols: {added_data} global data name(s) imported from {}.", candidate.display()));
+        }
+        if added > 0 || added_data > 0 || !protos.is_empty() { break; }
     }
 }
 

@@ -285,11 +285,20 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
     (out, type_sizes)
 }
 
-fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>) {
+fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, data_out: &mut Vec<(u32, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>) {
     while let Ok(Some(symbol)) = iter.next() {
         let Ok(data) = symbol.parse() else { continue };
         let (offset, name) = match data {
             SymbolData::Public(data) => (data.offset, data.name),
+            SymbolData::Data(data) => {
+                if data.global {
+                    if let Some(rva) = data.offset.to_rva(map) {
+                        let name = data.name.to_string().into_owned();
+                        if !name.is_empty() { data_out.push((rva.0, name)); }
+                    }
+                }
+                continue;
+            }
             SymbolData::Procedure(data) => {
                 if data.flags.never { noreturn.push(data.name.to_string().into_owned()); }
                 let signature = types.get(&data.type_index).cloned();
@@ -309,8 +318,8 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
     }
 }
 
-/// Read global procedure/public symbols and return their RVAs plus display names.
-pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>)> {
+/// Read procedure/public and global data symbols, prototypes, and recovered types from a PDB.
+pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>)> {
     let file = std::fs::File::open(path).ok()?;
     let mut db = pdb::PDB::open(file).ok()?;
     let map = db.address_map().ok()?;
@@ -318,17 +327,18 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, String, Vec
     let enum_decls = pdb_enum_declarations(&mut db);
     let structs = pdb_structs(&mut db, &types, &type_sizes, ptr);
     let mut out = Vec::new();
+    let mut data_out = Vec::new();
     let mut protos = Vec::new();
     let mut noreturn = Vec::new();
     if let Ok(table) = db.global_symbols() {
-        collect(table.iter(), &map, &types, &mut out, &mut protos, &mut noreturn);
+        collect(table.iter(), &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn);
     }
     if let Ok(info) = db.debug_information() {
         if let Ok(mut modules) = info.modules() {
             while let Ok(Some(module)) = modules.next() {
                 if let Ok(Some(module_info)) = db.module_info(&module) {
                     if let Ok(symbols) = module_info.symbols() {
-                        collect(symbols, &map, &types, &mut out, &mut protos, &mut noreturn);
+                        collect(symbols, &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn);
                     }
                 }
             }
@@ -336,11 +346,13 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, String, Vec
     }
     out.sort_by_key(|(rva, _)| *rva);
     out.dedup_by_key(|(rva, _)| *rva);
+    data_out.sort_by_key(|(rva, _)| *rva);
+    data_out.dedup_by_key(|(rva, _)| *rva);
     protos.sort();
     protos.dedup();
     noreturn.sort();
     noreturn.dedup();
-    Some((out, protos.join("\n"), noreturn, enum_decls, structs))
+    Some((out, data_out, protos.join("\n"), noreturn, enum_decls, structs))
 }
 
 #[cfg(test)]

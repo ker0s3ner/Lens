@@ -288,6 +288,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve collaboration and interchange; IDC/Ghidra script and JSON/map exports and partial IDC/Ghidra import already exist, but richer database import remains.
 
 ## Done so far (toward parity)
+- PE PDB ingestion now imports validated global data symbols into Lens's existing data-name path alongside function and public symbols.
 - Add WinINet open/connect/request/send/read/option/close and URL download prototypes; classify their call sites as network behavior so static clues can arm runtime review.
 - Windows Credential Manager write/delete APIs now join read/enumeration calls in static credential-store clues and dynamic event categories, with typed credential and target arguments.
 - Static behavior clues now recognize Windows registry enumeration and service start/configuration/driver-load APIs; built-in prototypes expose their typed names, buffers, handles, status outputs, and service configuration arguments to pseudocode and runtime triage.
@@ -445,9 +446,9 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - DWARF callback types now retain return and formal-parameter types when imported into function-pointer fields.
 - Named DWARF callback parameters are retained in imported function-pointer signatures when available.
 - DWARF variadic callback signatures now retain their `...` parameter marker.
-- PE files now import global procedure/public symbols from an adjacent CodeView PDB.
+- PE files now import global procedure/public and data symbols from an adjacent CodeView PDB; global data names feed the existing listing and data analysis path.
 - PDB discovery now honors a valid embedded absolute path before local executable-directory fallbacks.
-- PE analysis also imports procedure/public symbols from PDB module streams, not only the global symbol table.
+- PE analysis also imports procedure/public and global data symbols from PDB module streams, not only the global symbol table.
 - PDB procedure records now contribute conservative primitive/pointer prototypes to the decompiler.
 - PDB prototypes are retained even when their symbol names were already known from PE exports.
 - Inline CodeView primitive PDB type indices now resolve to concrete prototype types.
