@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.519 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">Lens release</p><h1>0.6.519 — Fourier</h1><p class="lead">Trace-linked debugger events and faster packed pointer-table discovery.</p><ul>
+<li>Link debugger stop and behavior events to exact instruction-trace steps; show event badges inline with explicit severity and color.</li>
+<li>Use stable runtime-event IDs in the debugger panel, trace JSON records, copied event JSON, and event TSV for direct correlation.</li>
+<li>Wrap trace badges in narrow panels, retain full event details in tooltips, and navigate to mapped event addresses.</li>
+<li>Include named columns in copied event TSV.</li>
+<li>Match the generic <code>system</code> API exactly to avoid mislabeling unrelated APIs such as <code>GetSystemTime</code>.</li>
+<li>Scan unaligned pointer-table candidates once per shifted alignment and skip candidates overlapping aligned pointer runs.</li>
+<li>Carry forward the 41.8% full weighted audit from 0.6.514; 0.6.515–0.6.519 remain unscored and the 50% target remains unmet.</li>
+</ul><p>The Apple Silicon artifact is built and published by GitHub Actions after release checks pass.</p><p><a href="whats-new.html">What's New</a> · <a href="releases.html">Release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.519">GitHub release</a></p></main></body></html>

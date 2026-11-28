@@ -1,3 +1,17 @@
+# Lens 0.6.519 — Fourier
+
+- Link debugger stop and behavior events to their exact zero-based instruction-trace step and show the one-based step in the UI.
+- Highlight runtime events inline beside trace instructions, with severity color and explicit severity text.
+- Wrap event badges in narrow debugger panes; tooltips retain the full event message and mapped event addresses remain clickable.
+- Give runtime events stable IDs and include those IDs on matching trace JSON records for direct correlation.
+- Carry the same event IDs through trace JSON, copied event JSON, event TSV, and the debugger event panel.
+- Add column names to copied runtime-event TSV to make the expanded handoff self-describing.
+- Match generic `system` process calls exactly so unrelated API names such as `GetSystemTime` are not mislabeled.
+- Scan each shifted pointer-table alignment once, avoiding repeated quadratic rescans of long pointer runs.
+- Skip shifted table records that overlap an already discovered aligned pointer run.
+- Keep the last complete weighted parity audit at 41.8% from 0.6.514; builds 0.6.515–0.6.519 remain unscored, and 50% is not verified or met.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.518 — Fourier
 
 - Step over watched behavior API calls to capture their ABI return register after the debugger reaches the validated next instruction; unexpected stops cancel the pending capture.
