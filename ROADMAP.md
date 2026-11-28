@@ -294,6 +294,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Unreleased after 0.6.518: unaligned pointer-table discovery scans each shifted alignment once, avoiding quadratic rescans and excessive overlapping table records on long pointer runs.
 - Unreleased after 0.6.518: trace JSON instruction records now carry runtime-event IDs, with matching IDs on event objects for direct step correlation.
 - Unreleased after 0.6.518: inline trace badges identify event severity in text as well as color for easier scanning.
+- Unreleased after 0.6.518: process triage matches generic `system` calls exactly, avoiding false process-execution labels on unrelated APIs.
 - PE PDB ingestion now imports validated global data symbols into Lens's existing data-name path alongside function and public symbols.
 - Add WinINet open/connect/request/send/read/option/close and URL download prototypes; classify their call sites as network behavior so static clues can arm runtime review.
 - Windows Credential Manager write/delete APIs now join read/enumeration calls in static credential-store clues and dynamic event categories, with typed credential and target arguments.
