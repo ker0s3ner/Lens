@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.523 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.523 — Fourier</h1><p class="lead">Broader VEX/AVX pseudocode and ordered runtime behavior highlighting.</p><ul>
+<li>Lift VEX scalar single/double add, subtract, multiply, and divide from both source operands.</li>
+<li>Preserve scalar VEX min/max expressions and float/double local types.</li>
+<li>Retain the merge source for three-operand VEX MOVSS/MOVSD as named intrinsics; keep two-operand moves readable.</li>
+<li>Lift VEX scalar float/integer conversions, including forms with a merge source.</li>
+<li>Lift VEX scalar ordered and unordered comparisons and square roots.</li>
+<li>Lift AVX packed single/double AND, AND-NOT, OR, and XOR from both source operands.</li>
+<li>Model AND-NOT operand order and infer accurate XMM/YMM/ZMM declarations.</li>
+<li>Correlate observed memory-write calls followed within 256 trace instructions by remote-thread/APC-control calls.</li>
+<li>Highlight each ordered sequence in the debugger with direct navigation to its final call site.</li>
+<li>Export sequence kind, APIs, addresses, and trace steps as heuristic evidence in dynamic-trace JSON.</li>
+<li>Carry forward the last full weighted audit, 41.8% at 0.6.514; builds 0.6.515–0.6.523 remain unscored.</li>
+</ul><p>Candidate regression and golden-analysis gates passed on GitHub. Release artifact pending. No local app build or installation was performed.</p><p><a href="whats-new.html">What's New</a> · <a href="releases.html">Release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases">GitHub releases</a></p></main></body></html>

@@ -1,3 +1,20 @@
+# Lens 0.6.523 — Fourier
+
+- Lift VEX scalar single- and double-precision add, subtract, multiply, and divide from both source operands.
+- Preserve scalar VEX minimum and maximum behavior with `fmin`/`fmax` expressions and float/double local types.
+- Preserve the merge source for three-operand VEX `MOVSS` and `MOVSD` as explicit intrinsics; keep two-operand memory/register moves readable.
+- Lift VEX scalar float/integer conversions, including instructions with a merge source, without reusing the old destination value.
+- Lift VEX scalar ordered and unordered comparisons into the existing condition-flag path.
+- Lift VEX scalar square roots through `sqrt` and infer the matching scalar register types.
+- Lift AVX packed single/double `AND`, `AND-NOT`, `OR`, and `XOR` using both source operands.
+- Model AVX `AND-NOT` as `(~source1) & source2`.
+- Infer XMM/YMM/ZMM declaration widths for AVX bitwise values instead of labeling YMM/ZMM values as 128-bit vectors.
+- Correlate observed memory-write API calls followed within 256 trace instructions by remote-thread/APC-control API calls.
+- Highlight matching ordered call sequences in the debugger and navigate directly to the final call site.
+- Export sequence kind, APIs, addresses, and trace steps as explicitly heuristic evidence in dynamic-trace JSON.
+- Carry forward the last complete weighted parity audit, 41.8% from 0.6.514. Builds 0.6.515–0.6.523 remain unscored; 50% remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.522 — Fourier
 
 - Cache treemap prefix areas and bounds per greedy row so large function maps avoid repeatedly rescanning candidates.

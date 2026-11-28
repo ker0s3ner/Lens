@@ -1,6 +1,8 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Release update: **Lens 0.6.522 — Fourier** improves treemap scaling and corrects cross-architecture unsigned pseudocode, RV64 word semantics, and non-destructive VEX arithmetic inputs. GitHub Actions passed unit tests, the analysis smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `237eaca6a61f9ebd727b401ea55047c4d9a3a0c71e4ed1ea1cb7f4c4f1c68b00`. The last full weighted audit remains 41.8% at 0.6.514; 0.6.515–0.6.522 remain unscored and the 50% target remains unverified and unmet.
+Release update: **Lens 0.6.522 — Fourier** improves treemap scaling and corrects cross-architecture unsigned pseudocode, RV64 word semantics, and non-destructive VEX arithmetic inputs. GitHub Actions passed unit tests, the analysis smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `237eaca6a61f9ebd727b401ea55047c4d9a3a0c71e4ed1ea1cb7f4c4f1c68b00`. The last full weighted audit remains 41.8% at 0.6.514; 0.6.515–0.6.523 remain unscored and the 50% target remains unverified and unmet.
+
+Release candidate **0.6.523 — Fourier**: expands VEX scalar and AVX bitwise pseudocode and adds ordered runtime memory-write/thread-control sequence highlighting. The candidate regression and golden-analysis gates passed on GitHub; the release package has not yet been published. The published build remains 0.6.522.
 
 Unreleased on `main`: VEX scalar arithmetic, moves, conversions, comparisons, square roots, and AVX bitwise operations preserve their non-destructive source operands. Dynamic trace review highlights an ordered memory-write followed by remote-thread/API call sequence within a bounded trace window; this is heuristic call-site evidence, not confirmation that either operation succeeded.
 

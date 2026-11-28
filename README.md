@@ -2,15 +2,15 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest GitHub build: **0.6.522 — Fourier**. It improves treemap responsiveness and corrects unsigned and RV64 word pseudocode semantics, including non-destructive VEX arithmetic. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.522 release page](docs/release-0.6.522.html), or the [complete GitHub Pages release archive](docs/releases.html).
+Latest published GitHub build: **0.6.522 — Fourier**. It improves treemap responsiveness and corrects unsigned and RV64 word pseudocode semantics, including non-destructive VEX arithmetic. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.522 release page](docs/release-0.6.522.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
 Release 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
 
-Unreleased on `main`: additional VEX scalar arithmetic, moves, conversions, comparisons, square roots, and AVX bitwise operations use the proper source operands; runtime trace review now highlights ordered memory-write and remote-thread/API call sequences as heuristic evidence.
+Release candidate: **0.6.523 — Fourier** packages additional VEX scalar arithmetic, moves, conversions, comparisons, square roots, AVX bitwise operations, and ordered runtime behavior-sequence highlighting. Its GitHub regression gates passed; the release artifact is not published yet. The latest published version remains 0.6.522.
 
 ## IDA Pro parity status
 
-The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.522 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
+The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.523 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
 
 ## What it can do
 
@@ -147,7 +147,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - The same export includes deduplicated flagged function names so downstream review tools can present actionable context without reparsing records.
 - Dynamic-trace JSON includes per-signal observation counts for prioritizing repeated behavior categories.
 - Dynamic-trace JSON also includes hit-weighted signal counts, separating breadth from repeated execution intensity.
-- Unreleased on `main`: VEX scalar and AVX bitwise operations preserve non-destructive source operands; ordered memory-write followed by remote-thread/API call sequences are highlighted in the trace panel and exported as heuristic evidence, not proof of successful behavior.
+- 0.6.523 candidate: VEX scalar arithmetic, moves, conversions, comparisons, square roots, and AVX bitwise operations preserve non-destructive source operands; bounded ordered memory-write followed by remote-thread/API call sequences are highlighted and exported as heuristic evidence, not proof of successful behavior.
 - Structured dynamic-trace JSON now carries a bounded list of LLDB stop/exit events alongside instruction records.
 - 0.6.519: JSON trace records now list stable IDs for runtime events at that step; trace JSON, copied event JSON, event TSV, and the event panel all carry the same IDs. Inline trace badges show severity as text as well as color.
 - 0.6.519: process triage recognizes the generic `system` API by exact name, preventing unrelated API names such as `GetSystemTime` from being mislabeled as process execution.
