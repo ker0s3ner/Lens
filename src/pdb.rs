@@ -294,7 +294,13 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
                 if data.global {
                     if let Some(rva) = data.offset.to_rva(map) {
                         let name = data.name.to_string().into_owned();
-                        let ty = types.get(&data.type_index).cloned().unwrap_or_default();
+                        // CodeView primitive types are encoded directly in the
+                        // index and therefore do not appear in the TPI map.
+                        let ty = if data.type_index.0 < 0x1000 {
+                            type_name(data.type_index, types)
+                        } else {
+                            types.get(&data.type_index).cloned().unwrap_or_default()
+                        };
                         if !name.is_empty() { data_out.push((rva.0, name, ty)); }
                     }
                 }
