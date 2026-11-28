@@ -1,3 +1,21 @@
+# Lens 0.6.526 — Fourier
+
+- Attach the native macOS debugger to an already running process.
+- Run ptrace attach and control operations in an isolated helper so target-specific attach faults do not take down Lens.
+- Pause and resume attached targets asynchronously.
+- Single-step attached targets in batches of 1, 10, 100, or 1,000 instructions without blocking the UI.
+- Forward stop signals when resuming or stepping, while suppressing debugger-generated stop and trap signals.
+- Detach from a live target and let it continue without Lens.
+- Keep explicit target termination separate from detach.
+- Show attached PID, stop events, step progress, exit status, and helper failures in the debugger.
+- Apply C-like integer promotions to narrow scalar arithmetic and shifts.
+- Resolve common signed and unsigned conversions for mixed-width arithmetic, division, remainder, bitwise expressions, and conditional values.
+- Preserve compatible scalar types through repeated assignments and merge paths.
+- Keep floating arithmetic typed while rejecting floating-point bitwise, remainder, shift-count, and pointer-offset inferences.
+- Leave pointer/integer mixtures and platform-dependent scalar widths unresolved when conversion rules cannot be established.
+- Carry forward the last complete weighted parity audit, 41.8% from 0.6.514. Builds 0.6.515–0.6.526 remain unscored; 50% remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.525 — Fourier
 
 - Preserve recovered scalar types through addition and subtraction when operands have compatible known types.

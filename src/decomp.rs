@@ -131,6 +131,89 @@ fn is_pointer_type(ty: &str, structs: &[crate::types::StructDef]) -> bool {
         || function_pointer_proto_with_aliases(ty, structs).is_some()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarClass {
+    Integer { bits: u8, signed: bool },
+    Float { bits: u8 },
+}
+
+fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> Option<ScalarClass> {
+    if depth > structs.len() { return None; }
+    let name = unqualified_type(ty)
+        .trim_start_matches("enum ")
+        .trim();
+    if let Some(def) = structs.iter().find(|def| def.name == name) {
+        if def.is_enum { return Some(ScalarClass::Integer { bits: 32, signed: true }); }
+        return def.alias_of.as_deref().and_then(|alias| scalar_class(alias, structs, depth + 1));
+    }
+    let (bits, signed) = match name {
+        "bool" | "_Bool" => (1, false),
+        "char" | "signed char" | "int8_t" | "i8" => (8, true),
+        "unsigned char" | "uint8_t" | "u8" | "BYTE" | "byte" => (8, false),
+        "short" | "short int" | "signed short" | "signed short int" | "int16_t" | "i16" => (16, true),
+        "unsigned short" | "unsigned short int" | "uint16_t" | "u16" | "WORD" => (16, false),
+        "int" | "signed" | "signed int" | "int32_t" | "i32" | "HRESULT" => (32, true),
+        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "DWORD" | "ULONG" => (32, false),
+        "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "i64" => (64, true),
+        "unsigned long long" | "unsigned long long int" | "uint64_t" | "u64" | "QWORD" => (64, false),
+        "float" => return Some(ScalarClass::Float { bits: 32 }),
+        "double" => return Some(ScalarClass::Float { bits: 64 }),
+        _ => return None,
+    };
+    Some(ScalarClass::Integer { bits, signed })
+}
+
+/// Return a safe common scalar spelling for C-like arithmetic and value merges.
+/// The result follows integer promotions/usual conversions for widths we know;
+/// platform-dependent `long` aliases and pointer/integer mixtures stay unknown.
+fn common_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDef]) -> Option<String> {
+    let (left_class, right_class) = (scalar_class(left, structs, 0)?, scalar_class(right, structs, 0)?);
+    let (bits, signed) = match (left_class, right_class) {
+        (ScalarClass::Float { bits: left }, ScalarClass::Float { bits: right }) => {
+            return Some(if left.max(right) >= 64 { "double" } else { "float" }.into());
+        }
+        (ScalarClass::Float { bits }, ScalarClass::Integer { .. })
+        | (ScalarClass::Integer { .. }, ScalarClass::Float { bits }) => {
+            return Some(if bits >= 64 { "double" } else { "float" }.into());
+        }
+        (ScalarClass::Integer { bits: left_bits, signed: left_signed }, ScalarClass::Integer { bits: right_bits, signed: right_signed }) => {
+            let bits = left_bits.max(right_bits);
+            let signed = if left_signed == right_signed { left_signed }
+                else if left_signed && left_bits > right_bits { true }
+                else if right_signed && right_bits > left_bits { true }
+                else { false };
+            if bits < 32 { (32, true) } else { (bits, signed) }
+        }
+    };
+    Some(match (bits, signed) {
+        (8, true) => "int8_t", (8, false) => "uint8_t",
+        (16, true) => "int16_t", (16, false) => "uint16_t",
+        (32, true) => "int32_t", (32, false) => "uint32_t",
+        (64, true) => "int64_t", (64, false) => "uint64_t",
+        _ => return None,
+    }.into())
+}
+
+fn compatible_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDef]) -> Option<String> {
+    if unqualified_type(left) == unqualified_type(right) { return Some(left.to_string()); }
+    let is_enum = |ty: &str| {
+        let name = unqualified_type(ty).trim_start_matches("enum ");
+        structs.iter().any(|def| def.is_enum && def.name == name)
+    };
+    if is_enum(left) || is_enum(right) { return None; }
+    let (left_class, right_class) = (scalar_class(left, structs, 0)?, scalar_class(right, structs, 0)?);
+    (left_class == right_class).then(|| left.to_string())
+        .or_else(|| common_scalar_type(left, right, structs))
+}
+
+fn promote_integer_type(ty: &str, structs: &[crate::types::StructDef]) -> Option<String> {
+    match scalar_class(ty, structs, 0)? {
+        ScalarClass::Integer { bits, .. } if bits < 32 => Some("int32_t".into()),
+        ScalarClass::Integer { .. } => Some(ty.to_string()),
+        ScalarClass::Float { .. } => None,
+    }
+}
+
 fn merge_conditional_type(
     yes: Option<String>,
     no: Option<String>,
@@ -142,6 +225,9 @@ fn merge_conditional_type(
     if let (Some(yes_type), Some(no_type)) = (&yes, &no) {
         if unqualified_type(yes_type) == unqualified_type(no_type) {
             return yes;
+        }
+        if let Some(common) = common_scalar_type(yes_type, no_type, structs) {
+            return Some(common);
         }
     }
     if constant_value(yes_expr) == Some(Ex::Num(0)) {
@@ -204,11 +290,14 @@ fn binary_result_type(
     let left_pointer = left.as_deref().is_some_and(|ty| crate::types::is_pointer_type(ty, structs));
     let right_pointer = right.as_deref().is_some_and(|ty| crate::types::is_pointer_type(ty, structs));
     let integer_offset = |ty: Option<&str>, literal: bool| {
-        literal || ty.is_some_and(|ty| arithmetic_scalar_type(ty, structs, 0))
+        literal || ty.is_some_and(|ty| matches!(scalar_class(ty, structs, 0), Some(ScalarClass::Integer { .. })))
     };
 
     if matches!(op, "+" | "-") {
-        if left_pointer && !right_pointer {
+        if left_pointer
+            && !right_pointer
+            && integer_offset(right.as_deref(), right_is_null)
+        {
             return left;
         }
         if op == "+" && right_pointer && integer_offset(left.as_deref(), left_is_null) {
@@ -221,18 +310,30 @@ fn binary_result_type(
         return None;
     }
     if matches!(op, "<<" | ">>" | ">>>") {
-        return integer_offset(right.as_deref(), right_is_null).then(|| left.unwrap());
+        if !matches!(scalar_class(left_type, structs, 0), Some(ScalarClass::Integer { .. }))
+            || !integer_offset(right.as_deref(), right_is_null) { return None; }
+        return promote_integer_type(left_type, structs);
     }
     if !matches!(op, "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^") {
         return None;
     }
+    if matches!(op, "%" | "&" | "|" | "^") {
+        if !matches!(scalar_class(left_type, structs, 0), Some(ScalarClass::Integer { .. })) {
+            return None;
+        }
+        if right_is_null { return promote_integer_type(left_type, structs); }
+        let right_type = right.as_deref()?;
+        if matches!(scalar_class(right_type, structs, 0), Some(ScalarClass::Integer { .. })) {
+            return common_scalar_type(left_type, right_type, structs);
+        }
+        return None;
+    }
     if right_is_null {
-        return Some(left_type.to_string());
+        return promote_integer_type(left_type, structs).or_else(|| Some(left_type.to_string()));
     }
     let right_type = right.as_deref()?;
-    (arithmetic_scalar_type(right_type, structs, 0)
-        && unqualified_type(left_type) == unqualified_type(right_type))
-    .then(|| left_type.to_string())
+    if !arithmetic_scalar_type(right_type, structs, 0) { return None; }
+    common_scalar_type(left_type, right_type, structs)
 }
 
 fn boolean_result_operator(op: &str) -> bool {
@@ -3954,8 +4055,14 @@ fn decompile_inner(
     for (t, rhs) in &assignments {
         let ty = render_expression_type(rhs, &known_types, structs);
         if let Some(ty) = ty {
-            if let Some(old) = type_candidates.get(t) {
-                if old != &ty { type_conflicts.insert(t.clone()); }
+            if let Some(old) = type_candidates.get(t).cloned() {
+                if old != ty {
+                    if let Some(common) = compatible_scalar_type(&old, &ty, structs) {
+                        type_candidates.insert(t.clone(), common);
+                    } else {
+                        type_conflicts.insert(t.clone());
+                    }
+                }
             } else {
                 type_candidates.insert(t.clone(), ty);
             }
@@ -4209,9 +4316,13 @@ fn infer_render_types_with_seeds(outs: &[BlockOut], mut types: HashMap<String, S
             }
             let ty = render_expression_type(rhs, &types, structs);
             if let Some(ty) = ty {
-                if let Some(previous) = candidates.get(name) {
-                    if previous != &ty {
-                        conflicts.insert(name.clone());
+                if let Some(previous) = candidates.get(name).cloned() {
+                    if previous != ty {
+                        if let Some(common) = compatible_scalar_type(&previous, &ty, structs) {
+                            candidates.insert(name.clone(), common);
+                        } else {
+                            conflicts.insert(name.clone());
+                        }
                     }
                 } else {
                     candidates.insert(name.clone(), ty);

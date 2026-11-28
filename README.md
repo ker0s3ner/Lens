@@ -12,9 +12,11 @@ Release 0.6.524 was built and published by GitHub Actions after the release gate
 
 Release 0.6.525 passed GitHub unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon packaging gates. Artifact SHA-256: `e3395f61f84b96b1b0fc6fafc75f7164d490e42a3f2fc592da798d5708e99f51`. No local build or installation was performed.
 
+Unreleased on `main`: the macOS native debugger can attach to an existing process, pause/resume, single-step, and detach it without terminating the target; its ptrace control runs in an isolated helper. Pseudocode now preserves compatible mixed-width integer types across arithmetic, assignments, and conditional values. GitHub CI is pending; these changes have not been packaged or installed locally.
+
 ## IDA Pro parity status
 
-The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.525 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
+The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.525 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, Linux attach and remote debugging remain LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
 
 ## What it can do
 

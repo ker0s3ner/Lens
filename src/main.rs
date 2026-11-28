@@ -480,6 +480,11 @@ fn cli(args: &[String]) -> bool {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if args.first().is_some_and(|arg| arg == "--lens-native-attach-helper") {
+        let pid = args.get(1).and_then(|value| value.parse::<libc::pid_t>().ok()).unwrap_or(-1);
+        std::process::exit(native_session::run_attach_helper(pid));
+    }
     if cli(&args) {
         return Ok(());
     }

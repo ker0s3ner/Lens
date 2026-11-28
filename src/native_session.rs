@@ -1,16 +1,16 @@
-//! Lifecycle controls for one local child. This module is the child's sole waiter.
+//! Lifecycle controls for a native process session. This module owns waits for traced targets.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use crate::app::LensApp;
 use eframe::egui;
-use std::ffi::OsString;
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ enum State {
     Running,
     Paused,
     Exited(ExitStatus),
+    Detached,
     OwnershipLost,
 }
 
@@ -26,6 +27,12 @@ enum State {
 pub(crate) struct NativeDebugger {
     session: Option<NativeSession>,
     consent_for: Weak<crate::loader::Binary>,
+    #[cfg(target_os = "macos")]
+    attach_pid: String,
+    #[cfg(target_os = "macos")]
+    attach_confirmed: bool,
+    #[cfg(target_os = "macos")]
+    attach_confirmed_pid: String,
     args: String,
     environment: String,
     working_directory: String,
@@ -34,7 +41,13 @@ pub(crate) struct NativeDebugger {
 }
 
 struct NativeSession {
-    child: Child,
+    child: Option<Child>,
+    attach_helper: Option<Child>,
+    attach_commands: Option<SyncSender<String>>,
+    attach_events: Option<Receiver<AttachEvent>>,
+    detach_pending: bool,
+    pid: libc::pid_t,
+    attached: bool,
     program: PathBuf,
     state: State,
     traced: bool,
@@ -50,7 +63,282 @@ struct NativeSession {
     events: VecDeque<String>,
 }
 
-fn capture_output<R: Read + Send + 'static>(mut reader: R, output: Arc<Mutex<String>>, label: &'static str) {
+#[derive(Debug)]
+enum AttachEvent {
+    Stopped(libc::c_int),
+    Exited(i32),
+    Detached,
+    Error(String),
+}
+
+#[cfg(target_os = "macos")]
+fn trace_attach(pid: libc::pid_t) -> io::Result<()> {
+    // SAFETY: the user confirmed attaching to this positive process ID.
+    if unsafe {
+        libc::ptrace(
+            libc::PT_ATTACH,
+            pid,
+            std::ptr::null_mut::<libc::c_char>(),
+            0,
+        )
+    } == -1
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn trace_detach(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: this session owns the attached, stopped PID.
+    if unsafe {
+        libc::ptrace(
+            libc::PTRACE_DETACH,
+            pid,
+            std::ptr::null_mut::<libc::c_void>(),
+            signal as usize as *mut libc::c_void,
+        )
+    } == -1
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_attach_event(line: &str) -> Option<AttachEvent> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(signal) = line.strip_prefix("STOP ") {
+        return signal.parse().ok().map(AttachEvent::Stopped);
+    }
+    if let Some(status) = line.strip_prefix("EXIT ") {
+        return status.parse().ok().map(AttachEvent::Exited);
+    }
+    if line == "DETACHED" {
+        return Some(AttachEvent::Detached);
+    }
+    line.strip_prefix("ERROR ")
+        .map(|error| AttachEvent::Error(error.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
+    use std::io::BufWriter;
+    let stdout = std::io::stdout();
+    let mut output = BufWriter::new(stdout.lock());
+    let send = |output: &mut BufWriter<std::io::StdoutLock<'_>>, message: &str| {
+        use std::io::Write as _;
+        writeln!(output, "{message}").and_then(|()| output.flush())
+    };
+    if pid <= 1 || pid == unsafe { libc::getpid() } {
+        let _ = send(&mut output, "ERROR invalid process ID");
+        return 2;
+    }
+    if let Err(error) = trace_attach(pid) {
+        let _ = send(&mut output, &format!("ERROR {error}"));
+        return 1;
+    }
+    let mut status = 0;
+    loop {
+        // SAFETY: this helper owns the target after PT_ATTACH.
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        if result == pid {
+            break;
+        }
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = send(&mut output, &format!("ERROR {error}"));
+            return 1;
+        }
+    }
+    if libc::WIFSTOPPED(status) {
+        if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
+            return 1;
+        }
+    } else {
+        let _ = send(&mut output, &format!("EXIT {status}"));
+        return 0;
+    }
+
+    // Keep PT_ATTACH and all later ptrace operations in this isolated helper.
+    // A target that rejects tracing can fault this process without taking Lens down.
+    let fd = libc::STDIN_FILENO;
+    // SAFETY: fcntl only reads and updates the helper's stdin descriptor flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        let error = io::Error::last_os_error();
+        let _ = trace_detach(pid, 0);
+        let _ = send(&mut output, &format!("ERROR {error}"));
+        return 1;
+    }
+    let mut command_buffer = String::new();
+    let mut running = false;
+    let mut detach_pending = false;
+    let mut detach_signal = 0;
+    loop {
+        let mut bytes = [0_u8; 256];
+        // SAFETY: bytes is writable for exactly its declared length.
+        let count = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if count > 0 {
+            command_buffer.push_str(&String::from_utf8_lossy(&bytes[..count as usize]));
+            while let Some(newline) = command_buffer.find('\n') {
+                let command = command_buffer.drain(..=newline).collect::<String>();
+                let command = command.trim();
+                let mut parts = command.split_whitespace();
+                let action = parts.next().unwrap_or("");
+                let signal = parts
+                    .next()
+                    .and_then(|value| value.parse::<libc::c_int>().ok())
+                    .unwrap_or(0);
+                match action {
+                    "CONTINUE" => match trace_continue(pid, signal) {
+                        Ok(()) => running = true,
+                        Err(error) => {
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                    },
+                    "STEP" => match trace_step(pid, signal) {
+                        Ok(()) => running = true,
+                        Err(error) => {
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                    },
+                    "PAUSE" => {
+                        if unsafe { libc::kill(pid, libc::SIGSTOP) } == -1 {
+                            let error = io::Error::last_os_error();
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                        running = true;
+                    }
+                    "KILL" => {
+                        if unsafe { libc::kill(pid, libc::SIGKILL) } == -1 {
+                            let error = io::Error::last_os_error();
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                        running = true;
+                    }
+                    "DETACH" => {
+                        if running {
+                            detach_pending = true;
+                            detach_signal = signal;
+                            let _ = unsafe { libc::kill(pid, libc::SIGSTOP) };
+                        } else {
+                            match trace_detach(pid, signal) {
+                                Ok(()) => {
+                                    let _ = send(&mut output, "DETACHED");
+                                    return 0;
+                                }
+                                Err(error) => {
+                                    let _ = send(&mut output, &format!("ERROR {error}"));
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = send(&mut output, "ERROR unknown attach-helper command");
+                    }
+                }
+            }
+        } else if count == 0 {
+            detach_pending = true;
+            if running {
+                let _ = unsafe { libc::kill(pid, libc::SIGSTOP) };
+            } else {
+                match trace_detach(pid, 0) {
+                    Ok(()) => {
+                        let _ = send(&mut output, "DETACHED");
+                        return 0;
+                    }
+                    Err(error) => {
+                        let _ = send(&mut output, &format!("ERROR {error}"));
+                        return 1;
+                    }
+                }
+            }
+        } else {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) {
+                let _ = send(&mut output, &format!("ERROR {error}"));
+                return 1;
+            }
+        }
+
+        if running {
+            let mut status = 0;
+            // SAFETY: poll only the tracee owned by this helper.
+            let result = unsafe {
+                libc::waitpid(
+                    pid,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED,
+                )
+            };
+            if result == pid {
+                if libc::WIFSTOPPED(status) {
+                    running = false;
+                    if detach_pending {
+                        match trace_detach(pid, detach_signal) {
+                            Ok(()) => {
+                                let _ = send(&mut output, "DETACHED");
+                                return 0;
+                            }
+                            Err(error) => {
+                                let _ = send(&mut output, &format!("ERROR {error}"));
+                                return 1;
+                            }
+                        }
+                    }
+                    if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
+                        return 1;
+                    }
+                } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    let _ = send(&mut output, &format!("EXIT {status}"));
+                    return 0;
+                }
+            } else if result == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    let _ = send(&mut output, &format!("ERROR {error}"));
+                    return 1;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn trace_detach(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: this session owns the attached, stopped PID.
+    if unsafe {
+        libc::ptrace(
+            libc::PT_DETACH,
+            pid,
+            std::ptr::null_mut::<libc::c_char>(),
+            signal,
+        )
+    } == -1
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn capture_output<R: Read + Send + 'static>(
+    mut reader: R,
+    output: Arc<Mutex<String>>,
+    label: &'static str,
+) {
     const MAX_OUTPUT_BYTES: usize = 64 * 1024;
     const TRUNCATED: &str = "[earlier output omitted]\n";
     std::thread::spawn(move || {
@@ -61,7 +349,9 @@ fn capture_output<R: Read + Send + 'static>(mut reader: R, output: Arc<Mutex<Str
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
-            let mut output = output.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut output = output
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if first_chunk {
                 output.push_str(label);
                 output.push('\n');
@@ -69,8 +359,14 @@ fn capture_output<R: Read + Send + 'static>(mut reader: R, output: Arc<Mutex<Str
             }
             output.push_str(&String::from_utf8_lossy(&buffer[..count]));
             if output.len() > MAX_OUTPUT_BYTES {
-                let excess = output.len().saturating_sub(MAX_OUTPUT_BYTES - TRUNCATED.len());
-                let boundary = output.char_indices().find(|(index, _)| *index >= excess).map(|(index, _)| index).unwrap_or(output.len());
+                let excess = output
+                    .len()
+                    .saturating_sub(MAX_OUTPUT_BYTES - TRUNCATED.len());
+                let boundary = output
+                    .char_indices()
+                    .find(|(index, _)| *index >= excess)
+                    .map(|(index, _)| index)
+                    .unwrap_or(output.len());
                 output.drain(..boundary);
                 if !output.starts_with(TRUNCATED) {
                     output.insert_str(0, TRUNCATED);
@@ -167,7 +463,8 @@ fn trace_step(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 impl NativeSession {
     fn record_event(&mut self, event: String) {
         self.event_sequence = self.event_sequence.saturating_add(1);
-        self.events.push_back(format!("#{} {event}", self.event_sequence));
+        self.events
+            .push_back(format!("#{} {event}", self.event_sequence));
         if self.events.len() > 128 {
             self.events.pop_front();
         }
@@ -257,8 +554,15 @@ impl NativeSession {
             let errors = Arc::clone(&input_error);
             std::thread::spawn(move || {
                 while let Ok(line) = rx.recv() {
-                    if let Err(error) = input.write_all(line.as_bytes()).and_then(|()| input.write_all(b"\n")).and_then(|()| input.flush()) {
-                        *errors.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+                    if let Err(error) = input
+                        .write_all(line.as_bytes())
+                        .and_then(|()| input.write_all(b"\n"))
+                        .and_then(|()| input.flush())
+                    {
+                        *errors
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(error.to_string());
                         break;
                     }
                 }
@@ -273,7 +577,13 @@ impl NativeSession {
             capture_output(stderr, Arc::clone(&output), "[stderr]");
         }
         let mut session = Self {
-            child,
+            pid: child.id() as libc::pid_t,
+            child: Some(child),
+            attach_helper: None,
+            attach_commands: None,
+            attach_events: None,
+            detach_pending: false,
+            attached: false,
             program,
             state: State::Running,
             traced: start_paused,
@@ -288,9 +598,141 @@ impl NativeSession {
             event_sequence: 0,
             events: VecDeque::new(),
         };
-        session.record_event(format!("Started process {}", session.child.id()));
+        session.record_event(format!("Started process {}", session.pid));
         if start_paused {
             session.wait_for_initial_stop()?;
+        }
+        Ok(session)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn attach(pid: libc::pid_t) -> io::Result<Self> {
+        if pid <= 1 || pid == unsafe { libc::getpid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "enter a positive process ID other than Lens itself",
+            ));
+        }
+        let executable = std::env::current_exe()?;
+        let mut helper = Command::new(executable)
+            .arg("--lens-native-attach-helper")
+            .arg(pid.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let helper_input = helper
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("attach helper stdin was unavailable"))?;
+        let helper_output = helper
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("attach helper stdout was unavailable"))?;
+        let output = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = helper.stderr.take() {
+            capture_output(stderr, Arc::clone(&output), "[attach helper]");
+        }
+        let mut reader = BufReader::new(helper_output);
+        let mut initial = String::new();
+        if reader.read_line(&mut initial)? == 0 {
+            let status = helper
+                .wait()
+                .ok()
+                .and_then(|status| status.code())
+                .unwrap_or(-1);
+            return Err(io::Error::other(format!("isolated attach helper exited before attaching (status {status}); target may deny tracing or macOS may prohibit access")));
+        }
+        let initial = match parse_attach_event(&initial) {
+            Some(event) => event,
+            None => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "attach helper returned an invalid initial status",
+                ));
+            }
+        };
+        let (state, stop_signal) = match initial {
+            AttachEvent::Stopped(signal) => (State::Paused, Some(signal)),
+            AttachEvent::Exited(status) => (State::Exited(ExitStatus::from_raw(status)), None),
+            AttachEvent::Error(error) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(io::Error::other(error));
+            }
+            AttachEvent::Detached => {
+                let _ = helper.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "attach helper detached before the session started",
+                ));
+            }
+        };
+        let (commands, command_rx) = mpsc::sync_channel::<String>(32);
+        let (event_tx, events) = mpsc::channel::<AttachEvent>();
+        std::thread::spawn(move || {
+            let mut input = helper_input;
+            while let Ok(command) = command_rx.recv() {
+                if input
+                    .write_all(command.as_bytes())
+                    .and_then(|()| input.write_all(b"\n"))
+                    .and_then(|()| input.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if let Some(event) = parse_attach_event(&line) {
+                            if event_tx.send(event).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = event_tx.send(AttachEvent::Error(error.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+        let mut session = Self {
+            child: None,
+            attach_helper: Some(helper),
+            attach_commands: Some(commands),
+            attach_events: Some(events),
+            detach_pending: false,
+            pid,
+            attached: true,
+            program: PathBuf::from(format!("<attached process {pid}>")),
+            state,
+            traced: true,
+            output,
+            input_tx: None,
+            input_error: Arc::new(Mutex::new(None)),
+            stop_reason: None,
+            stop_signal,
+            step_remaining: 0,
+            step_target: 0,
+            step_completed: 0,
+            event_sequence: 0,
+            events: VecDeque::new(),
+        };
+        session.record_event(format!("Attached to process {pid}"));
+        if let Some(signal) = stop_signal {
+            session.record_stop(signal);
+        } else if let State::Exited(status) = session.state {
+            session.record_exit(status.into_raw());
         }
         Ok(session)
     }
@@ -299,13 +741,67 @@ impl NativeSession {
         matches!(self.state, State::Running | State::Paused)
     }
 
+    fn detach(&mut self) -> io::Result<()> {
+        self.poll()?;
+        if !self.attached || !self.live() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "detach is only available for a live attached process",
+            ));
+        }
+        if self.attach_commands.is_some() {
+            self.detach_pending = true;
+            let signal = self.stop_signal.filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP)).unwrap_or(0);
+            self.send_attach_command(&format!("DETACH {signal}"))?;
+            self.record_event(
+                "Detach requested; waiting for the tracer helper to release the target".into(),
+            );
+            return Ok(());
+        }
+        if self.state != State::Paused {
+            self.signal(libc::SIGSTOP)?;
+            let mut status = 0;
+            loop {
+                // SAFETY: wait only for the PID already owned by this ptrace session.
+                let result = unsafe { libc::waitpid(self.pid, &mut status, libc::WUNTRACED) };
+                if result == self.pid {
+                    if libc::WIFSTOPPED(status) {
+                        self.record_stop(libc::WSTOPSIG(status));
+                        break;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "process exited before it could be detached",
+                    ));
+                }
+                if result == -1 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let signal = self
+            .stop_signal
+            .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
+            .unwrap_or(0);
+        trace_detach(self.pid, signal)?;
+        self.traced = false;
+        self.state = State::Detached;
+        self.step_remaining = 0;
+        self.step_target = 0;
+        self.step_completed = 0;
+        self.record_event("Detached; target process continues without Lens".into());
+        Ok(())
+    }
+
     fn wait_for_initial_stop(&mut self) -> io::Result<()> {
         let mut status = 0;
         loop {
             // SAFETY: this session owns the spawned child and a writable status word.
-            let result = unsafe {
-                libc::waitpid(self.child.id() as libc::pid_t, &mut status, libc::WUNTRACED)
-            };
+            let result = unsafe { libc::waitpid(self.pid, &mut status, libc::WUNTRACED) };
             if result > 0 {
                 if libc::WIFSTOPPED(status) {
                     let signal = libc::WSTOPSIG(status);
@@ -313,7 +809,7 @@ impl NativeSession {
                         self.step_completed = self.step_completed.saturating_add(1);
                         self.step_remaining -= 1;
                         if self.step_remaining > 0 {
-                            match trace_step(self.child.id() as libc::pid_t, 0) {
+                            match trace_step(self.pid, 0) {
                                 Ok(()) => {
                                     self.stop_signal = None;
                                     self.state = State::Running;
@@ -337,7 +833,9 @@ impl NativeSession {
                         self.step_target = 0;
                         self.step_completed = 0;
                         self.record_stop(signal);
-                        self.record_event(format!("Completed {completed} of {target} requested single steps"));
+                        self.record_event(format!(
+                            "Completed {completed} of {target} requested single steps"
+                        ));
                     } else {
                         let completed = self.step_completed;
                         let target = self.step_target;
@@ -371,12 +869,76 @@ impl NativeSession {
         if !self.live() {
             return Ok(());
         }
+        if self.attached {
+            let mut stopped = None;
+            let mut exited = None;
+            let mut detached = false;
+            let mut helper_error = None;
+            if let Some(events) = &self.attach_events {
+                loop {
+                    match events.try_recv() {
+                        Ok(AttachEvent::Stopped(signal)) => stopped = Some(signal),
+                        Ok(AttachEvent::Exited(status)) => exited = Some(status),
+                        Ok(AttachEvent::Detached) => detached = true,
+                        Ok(AttachEvent::Error(error)) => helper_error = Some(error),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            }
+            if let Some(status) = exited {
+                self.state = State::Exited(ExitStatus::from_raw(status));
+                self.record_exit(status);
+                return Ok(());
+            }
+            if detached {
+                self.state = State::Detached;
+                self.traced = false;
+                self.detach_pending = false;
+                self.record_event("Detached; target process continues without Lens".into());
+                return Ok(());
+            }
+            if let Some(error) = helper_error {
+                self.state = State::OwnershipLost;
+                self.record_event(format!("Native attach helper stopped: {error}"));
+                return Err(io::Error::other(error));
+            }
+            if let Some(signal) = stopped {
+                if self.step_remaining > 0 && signal == libc::SIGTRAP {
+                    self.step_completed += 1;
+                    self.step_remaining -= 1;
+                    if self.step_remaining > 0 {
+                        self.send_attach_command("STEP")?;
+                        return Ok(());
+                    }
+                    self.record_event(format!(
+                        "Completed {} of {} requested single steps",
+                        self.step_completed, self.step_target
+                    ));
+                    self.step_remaining = 0;
+                    self.step_target = 0;
+                    self.step_completed = 0;
+                } else if self.step_remaining > 0 {
+                    self.record_event(format!(
+                        "Step sequence interrupted by signal {signal} after {} of {} steps",
+                        self.step_completed, self.step_target
+                    ));
+                    self.step_remaining = 0;
+                    self.step_target = 0;
+                    self.step_completed = 0;
+                }
+                self.record_stop(signal);
+                if self.detach_pending {
+                    self.send_attach_command("DETACH")?;
+                }
+            }
+            return Ok(());
+        }
         let flags = libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED;
         let mut status = 0;
         loop {
             // SAFETY: a positive PID from spawn and a writable status word.
-            let result =
-                unsafe { libc::waitpid(self.child.id() as libc::pid_t, &mut status, flags) };
+            let result = unsafe { libc::waitpid(self.pid, &mut status, flags) };
             if result == 0 {
                 return Ok(());
             }
@@ -409,9 +971,22 @@ impl NativeSession {
         if !self.live() {
             return Ok(());
         }
+        if self.attached {
+            return self.send_attach_command(match signal {
+                libc::SIGSTOP => "PAUSE",
+                libc::SIGKILL => "KILL",
+                libc::SIGCONT => "CONTINUE",
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "signal is unsupported for attached native sessions",
+                    ))
+                }
+            });
+        }
         // SAFETY: only this session reaps the child. Even if it exits after poll,
         // its positive PID stays reserved until we collect its exit status.
-        if unsafe { libc::kill(self.child.id() as libc::pid_t, signal) } == 0 {
+        if unsafe { libc::kill(self.pid, signal) } == 0 {
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -433,9 +1008,22 @@ impl NativeSession {
         if !self.live() {
             return Ok(());
         }
+        if self.attached {
+            let signal = self
+                .stop_signal
+                .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
+                .unwrap_or(0);
+            self.send_attach_command(&format!("CONTINUE {signal}"))?;
+            self.stop_signal = None;
+            self.state = State::Running;
+            return Ok(());
+        }
         if self.traced && self.state == State::Paused {
-            let signal = self.stop_signal.filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP)).unwrap_or(0);
-            trace_continue(self.child.id() as libc::pid_t, signal)?;
+            let signal = self
+                .stop_signal
+                .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
+                .unwrap_or(0);
+            trace_continue(self.pid, signal)?;
             self.stop_signal = None;
             self.state = State::Running;
             Ok(())
@@ -447,13 +1035,35 @@ impl NativeSession {
     fn step(&mut self, count: u32) -> io::Result<()> {
         self.poll()?;
         if !self.live() || !self.traced || self.state != State::Paused {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "single-step requires a paused native trace session"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "single-step requires a paused native trace session",
+            ));
         }
         if !(1..=1000).contains(&count) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "single-step count must be between 1 and 1000"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "single-step count must be between 1 and 1000",
+            ));
         }
-        let signal = self.stop_signal.filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP)).unwrap_or(0);
-        if let Err(error) = trace_step(self.child.id() as libc::pid_t, signal) {
+        if self.attached {
+            self.step_remaining = count;
+            self.step_target = count;
+            self.step_completed = 0;
+            let signal = self
+                .stop_signal
+                .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
+                .unwrap_or(0);
+            self.send_attach_command(&format!("STEP {signal}"))?;
+            self.stop_signal = None;
+            self.state = State::Running;
+            return Ok(());
+        }
+        let signal = self
+            .stop_signal
+            .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
+            .unwrap_or(0);
+        if let Err(error) = trace_step(self.pid, signal) {
             self.step_remaining = 0;
             self.step_target = 0;
             self.step_completed = 0;
@@ -471,15 +1081,46 @@ impl NativeSession {
         self.signal(libc::SIGKILL)
     }
 
+    fn send_attach_command(&self, command: &str) -> io::Result<()> {
+        self.attach_commands
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "attach helper is unavailable")
+            })?
+            .try_send(command.to_string())
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "attach helper command queue is full",
+                ),
+                mpsc::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "attach helper has exited")
+                }
+            })
+    }
+
     fn send_line(&self, line: &str) -> io::Result<()> {
         if line.len() > 4096 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "input line exceeds the 4 KiB limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "input line exceeds the 4 KiB limit",
+            ));
         }
-        let sender = self.input_tx.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "child stdin is closed"))?;
-        sender.try_send(line.to_string()).map_err(|error| match error {
-            TrySendError::Full(_) => io::Error::new(io::ErrorKind::WouldBlock, "child input queue is full; wait for the child to read before sending more"),
-            TrySendError::Disconnected(_) => io::Error::new(io::ErrorKind::BrokenPipe, "child stdin is closed"),
-        })
+        let sender = self
+            .input_tx
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "child stdin is closed"))?;
+        sender
+            .try_send(line.to_string())
+            .map_err(|error| match error {
+                TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "child input queue is full; wait for the child to read before sending more",
+                ),
+                TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "child stdin is closed")
+                }
+            })
     }
 
     fn close_input(&mut self) {
@@ -558,9 +1199,21 @@ fn parse_environment(input: &str) -> Result<Vec<(OsString, Option<OsString>)>, &
 
 impl Drop for NativeSession {
     fn drop(&mut self) {
-        // SIGKILL also works on a paused child. Wait only if we still own it.
+        if self.attached {
+            if self.live() {
+                let _ = self.send_attach_command("DETACH");
+            }
+            self.attach_commands.take();
+            if let Some(mut helper) = self.attach_helper.take() {
+                let _ = helper.wait();
+            }
+            return;
+        }
+        // SIGKILL also works on a paused child. Wait only if this session spawned it.
         if self.terminate().is_ok() && self.live() {
-            let _ = self.child.wait();
+            if let Some(child) = &mut self.child {
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -571,6 +1224,47 @@ impl LensApp {
         if self.dbg.is_some() {
             self.native_debugger.consent_for = Weak::new();
             return false;
+        }
+        #[cfg(target_os = "macos")]
+        if self.native_debugger.session.is_none() {
+            let mut confirmed = self.native_debugger.attach_confirmed;
+            let attach = ui.collapsing("Attach native debugger", |ui| {
+                ui.label("Stop and trace an existing process. Detaching resumes it; the attach action requires macOS permission for the target.");
+                ui.horizontal(|ui| {
+                    ui.label("Process ID");
+                    ui.text_edit_singleline(&mut self.native_debugger.attach_pid);
+                });
+                if self.native_debugger.attach_pid != self.native_debugger.attach_confirmed_pid {
+                    confirmed = false;
+                }
+                ui.checkbox(&mut confirmed, "I understand, attach to this process");
+                if confirmed {
+                    self.native_debugger.attach_confirmed_pid = self.native_debugger.attach_pid.clone();
+                }
+                ui.add_enabled(confirmed, egui::Button::new("Attach to process")).clicked()
+            });
+            self.native_debugger.attach_confirmed = confirmed;
+            if confirmed && attach.body_returned == Some(true) {
+                self.native_debugger.attach_confirmed = false;
+                let result = self
+                    .native_debugger
+                    .attach_pid
+                    .trim()
+                    .parse::<libc::pid_t>()
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "process ID must be a positive integer",
+                        )
+                    })
+                    .and_then(NativeSession::attach);
+                match result {
+                    Ok(session) => self.native_debugger.session = Some(session),
+                    Err(error) => {
+                        self.modal_message("Couldn't attach native debugger", error.to_string())
+                    }
+                }
+            }
         }
         let Some(session) = &mut self.native_debugger.session else {
             let Some(bin) = self.loaded().map(|loaded| Arc::clone(&loaded.bin)) else {
@@ -601,7 +1295,11 @@ impl LensApp {
                 ui.add_enabled(confirmed, egui::Button::new("Launch local child"))
                     .clicked()
             });
-            self.native_debugger.consent_for = if confirmed { current } else { Weak::new() };
+            self.native_debugger.consent_for = if confirmed {
+                current.clone()
+            } else {
+                Weak::new()
+            };
             if confirmed && launch.body_returned == Some(true) {
                 self.native_debugger.consent_for = Weak::new();
                 let args = parse_arguments(&self.native_debugger.args);
@@ -611,7 +1309,8 @@ impl LensApp {
                         Path::new(&bin.path),
                         &args,
                         &environment,
-                        (!self.native_debugger.working_directory.is_empty()).then(|| Path::new(&self.native_debugger.working_directory)),
+                        (!self.native_debugger.working_directory.is_empty())
+                            .then(|| Path::new(&self.native_debugger.working_directory)),
                         self.native_debugger.start_paused,
                     ) {
                         Ok(session) => self.native_debugger.session = Some(session),
@@ -629,12 +1328,21 @@ impl LensApp {
 
         let mut result = session.poll();
         ui.horizontal(|ui| {
-            ui.label(format!("Local child · PID {} · {}", session.child.id(), session.program.display()));
+            ui.label(format!(
+                "{} · PID {} · {}",
+                if session.attached {
+                    "Attached process"
+                } else {
+                    "Local child"
+                },
+                session.pid,
+                session.program.display()
+            ));
             if ui.small_button("Copy PID").clicked() {
-                ui.ctx().copy_text(session.child.id().to_string());
+                ui.ctx().copy_text(session.pid.to_string());
             }
         });
-        if session.live() {
+        if session.live() && !session.attached {
             ui.horizontal(|ui| {
                 ui.label("Child input");
                 ui.text_edit_singleline(&mut self.native_debugger.input_line)
@@ -648,10 +1356,19 @@ impl LensApp {
                 }
             });
         }
-        if let Some(error) = session.input_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+        if let Some(error) = session
+            .input_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
             ui.label(format!("Child input error: {error}"));
         }
-        let output = session.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        let output = session
+            .output
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         if !output.is_empty() {
             ui.horizontal(|ui| {
                 ui.label("Child output (last 64 KiB)");
@@ -659,28 +1376,50 @@ impl LensApp {
                     ui.ctx().copy_text(output.clone());
                 }
                 if ui.small_button("Clear").clicked() {
-                    session.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+                    session
+                        .output
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clear();
                 }
             });
-            egui::ScrollArea::vertical().id_salt("native-child-output").max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
-                ui.monospace(output);
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("native-child-output")
+                .max_height(120.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.monospace(output);
+                });
         }
         if !session.events.is_empty() {
             ui.horizontal(|ui| {
-                ui.label(format!("Process events ({} retained)", session.events.len()));
+                ui.label(format!(
+                    "Process events ({} retained)",
+                    session.events.len()
+                ));
                 if ui.small_button("Copy events").clicked() {
-                    ui.ctx().copy_text(session.events.iter().cloned().collect::<Vec<_>>().join("\n"));
+                    ui.ctx().copy_text(
+                        session
+                            .events
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
                 }
                 if ui.small_button("Clear events").clicked() {
                     session.events.clear();
                 }
             });
-            egui::ScrollArea::vertical().id_salt("native-process-events").max_height(72.0).stick_to_bottom(true).show(ui, |ui| {
-                for event in session.events.iter().rev().take(8).rev() {
-                    ui.monospace(event);
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("native-process-events")
+                .max_height(72.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for event in session.events.iter().rev().take(8).rev() {
+                        ui.monospace(event);
+                    }
+                });
         }
         let mut restart = false;
         let mut dismiss = false;
@@ -709,7 +1448,10 @@ impl LensApp {
                     if !paused && ui.button("Pause").clicked() {
                         result = session.pause();
                     }
-                    if ui.button("Terminate child").clicked() {
+                    if session.attached && ui.button("Detach").clicked() {
+                        result = session.detach();
+                    }
+                    if ui.button(if session.attached { "Terminate process" } else { "Terminate child" }).clicked() {
                         result = session.terminate();
                     }
                 });
@@ -717,10 +1459,19 @@ impl LensApp {
             }
             State::Exited(status) => {
                 ui.label(format!("Exited ({status})"));
-                restart = ui.button("Restart with same configuration").clicked();
+                if session.child.is_some() {
+                    restart = ui.button("Restart with same configuration").clicked();
+                }
+            }
+            State::Detached => {
+                ui.label("Detached; the target continues without Lens.");
             }
             State::OwnershipLost => {
-                ui.label("Child status unavailable.");
+                ui.label(if session.attached {
+                    "Attach helper status unavailable."
+                } else {
+                    "Child status unavailable."
+                });
             }
         }
         if let Err(error) = result {
@@ -769,7 +1520,14 @@ mod tests {
     use std::time::Instant;
 
     fn sleeper() -> NativeSession {
-        NativeSession::launch(Path::new("/bin/sleep"), &[OsString::from("60")], &[], None, false).unwrap()
+        NativeSession::launch(
+            Path::new("/bin/sleep"),
+            &[OsString::from("60")],
+            &[],
+            None,
+            false,
+        )
+        .unwrap()
     }
 
     fn await_state(session: &mut NativeSession, expected: State) {
@@ -801,7 +1559,8 @@ mod tests {
     #[test]
     fn preserves_natural_exit_across_late_controls() {
         let args = [OsString::from("-c"), OsString::from("exit 7")];
-        let mut child = NativeSession::launch(Path::new("/bin/sh"), &args, &[], None, false).unwrap();
+        let mut child =
+            NativeSession::launch(Path::new("/bin/sh"), &args, &[], None, false).unwrap();
         let status = State::Exited(ExitStatus::from_raw(7 << 8));
         await_state(&mut child, status);
         child.pause().unwrap();
@@ -816,7 +1575,7 @@ mod tests {
         let mut child = sleeper();
         child.pause().unwrap();
         await_state(&mut child, State::Paused);
-        let pid = child.child.id() as libc::pid_t;
+        let pid = child.pid;
         drop(child);
         // SAFETY: query just the former child's PID, without blocking or sending a signal.
         let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
