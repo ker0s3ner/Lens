@@ -628,6 +628,7 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Data removal", &["DeleteFile", "RemoveDirectory", "SHFileOperation", "unlink", "unlinkat", "remove", "rmdir", "truncate", "ftruncate", "SetEndOfFile"]),
     ("Processes", &["CreateProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "posix_spawn", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess"]),
     ("Process enumeration", &["CreateToolhelp32Snapshot", "Process32First", "Process32Next", "Module32First", "Module32Next", "EnumProcesses", "EnumProcessModules", "GetModuleBaseName", "GetModuleFileNameEx"]),
+    ("System information queries", &["NtQuerySystemInformation", "ZwQuerySystemInformation"]),
     ("Process control", &["TerminateProcess", "task_terminate", "NtSuspendProcess", "ZwSuspendProcess", "NtResumeProcess", "ZwResumeProcess", "kill", "killpg", "tgkill", "pidfd_send_signal"]),
     ("File downloads", &["URLDownloadToFile", "URLDownloadToCacheFile", "InternetReadFile", "WinHttpReadData", "URLSessionDownloadTask"]),
     ("Registry & settings", &["RegOpenKey", "RegSetValue", "RegQueryValue", "RegGetValue", "RegEnumKey", "RegEnumValue", "RegCreateKey", "RegDeleteKey", "NSUserDefaults", "CFPreferences", "GetPrivateProfile"]),

@@ -295,6 +295,8 @@ fn behavior_api_category(api: &str) -> &'static str {
     let api = api.trim_start_matches("__imp_").trim_start_matches("imp_");
     if ["isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess", "ntsetinformationthread", "outputdebugstring", "ptrace", "sysctl"].iter().any(|name| api.contains(name)) {
         "anti-debugging"
+    } else if ["ntquerysysteminformation", "zwquerysysteminformation"].iter().any(|name| api.contains(name)) {
+        "system-information"
     } else if ["regopen", "regcreate", "regset", "regquery", "reggetvalue", "regdelete", "regenum", "ntopenkey", "ntsetvalue", "ntqueryvalue", "ntdeletekey", "ntdeletevalue", "ntenumeratekey", "ntenumeratevalue"].iter().any(|name| api.contains(name)) {
         "registry"
     } else if ["createservice", "changeserviceconfig", "startservice", "deleteservice", "ntloaddriver", "zwloaddriver", "registertaskdefinition", "smappserviceregister", "lssharedfilelistinsertitemurl"].iter().any(|name| api.contains(name)) {
@@ -1631,7 +1633,7 @@ impl LensApp {
                             .selected_text(if ui_state.event_category_filter.is_empty() { "All behavior categories" } else { ui_state.event_category_filter.as_str() })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut ui_state.event_category_filter, String::new(), "All behavior categories");
-                                for category in ["process", "filesystem", "registry", "persistence", "memory", "network", "process-injection", "anti-debugging", "sandbox", "credentials", "cryptography", "behavior-callsite", "fault", "signal", "breakpoint", "memory-watch", "process-exit", "stop"] {
+                                for category in ["process", "system-information", "filesystem", "registry", "persistence", "memory", "network", "process-injection", "anti-debugging", "sandbox", "credentials", "cryptography", "behavior-callsite", "fault", "signal", "breakpoint", "memory-watch", "process-exit", "stop"] {
                                     ui.selectable_value(&mut ui_state.event_category_filter, category.to_string(), category);
                                 }
                             });
