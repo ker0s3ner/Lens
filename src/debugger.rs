@@ -1643,7 +1643,7 @@ impl LensApp {
                             let call_result = event.return_value.as_deref().map(|value| format!(" · return {value}{}", event.return_outcome.as_deref().map(|outcome| format!(" ({outcome})")).unwrap_or_default()))
                                 .or_else(|| event.api_stepped_over.then(|| " · stepped over".to_string())).unwrap_or_default();
                             let trace_step = event.trace_step.map(|step| format!(" · trace step {}", step.saturating_add(1))).unwrap_or_default();
-                            let label = format!("{} · {}{}{}{}{}{}{} · {}", severity.to_ascii_uppercase(), category, event.address.map(|address| format!(" · {address:016X}")).unwrap_or_default(), trace_step, function, api, signals, call_result, event.message);
+                            let label = format!("event {} · {} · {}{}{}{}{}{}{} · {}", event.id, severity.to_ascii_uppercase(), category, event.address.map(|address| format!(" · {address:016X}")).unwrap_or_default(), trace_step, function, api, signals, call_result, event.message);
                             let color = match severity { "high" => p.edge_not, "medium" => p.comment, _ => p.muted };
                             if let Some(address) = event.address.filter(|address| bin.as_ref().is_some_and(|binary| binary.is_mapped(*address))) {
                                 if ui.add(egui::Button::new(RichText::new(label).small().color(color))).clicked() { goto = Some(address); }

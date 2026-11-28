@@ -144,7 +144,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - Dynamic-trace JSON includes per-signal observation counts for prioritizing repeated behavior categories.
 - Dynamic-trace JSON also includes hit-weighted signal counts, separating breadth from repeated execution intensity.
 - Structured dynamic-trace JSON now carries a bounded list of LLDB stop/exit events alongside instruction records.
-- Unreleased after 0.6.518: JSON trace records now list stable IDs for runtime events at that step; trace JSON, copied event JSON, and event TSV all carry the same IDs. Inline trace badges show severity as text as well as color.
+- Unreleased after 0.6.518: JSON trace records now list stable IDs for runtime events at that step; trace JSON, copied event JSON, event TSV, and the event panel all carry the same IDs. Inline trace badges show severity as text as well as color.
 - Unreleased after 0.6.518: process triage recognizes the generic `system` API by exact name, preventing unrelated API names such as `GetSystemTime` from being mislabeled as process execution.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.

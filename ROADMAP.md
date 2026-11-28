@@ -293,6 +293,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Unreleased after 0.6.518: runtime events now appear inline beside their exact instruction-trace step, with severity-based color, API/category labels, message tooltips, and click-through to mapped event addresses.
 - Unreleased after 0.6.518: unaligned pointer-table discovery scans each shifted alignment once, avoiding quadratic rescans and excessive overlapping table records on long pointer runs.
 - Unreleased after 0.6.518: trace records, copied event JSON, and event TSV share stable runtime-event IDs for direct cross-export correlation.
+- Unreleased after 0.6.518: the runtime-event panel shows each stable ID, matching the trace and clipboard exports.
 - Unreleased after 0.6.518: inline trace badges identify event severity in text as well as color for easier scanning.
 - Unreleased after 0.6.518: process triage matches generic `system` calls exactly, avoiding false process-execution labels on unrelated APIs.
 - PE PDB ingestion now imports validated global data symbols into Lens's existing data-name path alongside function and public symbols.
