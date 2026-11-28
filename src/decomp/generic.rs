@@ -1763,10 +1763,17 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             set(dc, st, 0, value);
         }
         (Fam::A64 | Fam::A32, "sdiv")
-        | (Fam::Rv, "div" | "divw" | "rem" | "remw")
+        | (Fam::Rv, "div" | "rem")
         | (Fam::Ppc, "divw" | "divd" | "modsw" | "modsd") => {
             let operator = if matches!(base_mn, "rem" | "remw" | "modsw" | "modsd") { "%" } else { "/" };
             arith(dc, st, operator, false)
+        }
+        (Fam::Rv, "divw" | "remw") if ops.len() >= 3 => {
+            let left = Ex::Cast("int32_t", Box::new(dc.g_val(st, o(1), None)));
+            let right = Ex::Cast("int32_t", Box::new(dc.g_val(st, o(2), None)));
+            let operator = if base_mn == "remw" { "%" } else { "/" };
+            let result = Ex::Cast("int32_t", Box::new(bin(operator, left, right)));
+            set(dc, st, 0, result);
         }
         (Fam::M68k, "divu" | "divs") => arith(dc, st, "/", true),
         (Fam::A64 | Fam::A32, "and") | (Fam::Rv | Fam::Mips, "and" | "andi") | (Fam::Ppc, "and" | "andi." | "andis.") | (Fam::M68k, "and") => arith(dc, st, "&", fm == Fam::M68k),
