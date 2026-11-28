@@ -4,7 +4,7 @@ Lens is a Rust and egui desktop workbench for inspecting executable files, follo
 
 Latest GitHub build: **0.6.521 — Fourier**. The release compacts unexplored large-file listings and expands structured switch output and Windows process/thread malware triage. Read What's New in the app, the [0.6.521 release page](docs/release-0.6.521.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
-Unreleased: the Map view's treemap layout avoids repeated aggregate scans when arranging large function sets. RISC-V and MIPS pseudocode now preserves unsigned branch, less-than, min/max, division, and remainder semantics with explicitly typed operands; AArch64 lane-wise min/max operations remain visible as explicit intrinsics. These changes are not a new release.
+Unreleased: the Map view's treemap layout avoids repeated aggregate scans when arranging large function sets. Cross-architecture pseudocode now preserves unsigned arithmetic and comparison semantics with typed operands; RV64 word shifts/division/remainder explicitly sign-extend their 32-bit results. AArch64 lane-wise min/max operations remain visible as intrinsics. These changes are not a new release.
 
 ## IDA Pro parity status
 

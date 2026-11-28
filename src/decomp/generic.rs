@@ -172,7 +172,7 @@ fn compare_operator(mn: &str) -> &'static str {
 }
 
 fn unsigned_operands(width: u8, left: Ex, right: Ex) -> (Ex, Ex) {
-    let ty = if width <= 4 { "uint32_t" } else { "uint64_t" };
+    let ty = match width { 0 | 1 => "uint8_t", 2 => "uint16_t", 3 | 4 => "uint32_t", _ => "uint64_t" };
     (Ex::Cast(ty, Box::new(left)), Ex::Cast(ty, Box::new(right)))
 }
 
@@ -1930,8 +1930,37 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let helper = match base_mn { "ror" => "ror", "roxl" => "rol_with_extend", "roxr" => "ror_with_extend", _ => "rol" };
             set(dc, st, 1, Ex::Call(Box::new(var(helper)), vec![value, amount]));
         }
-        (Fam::A64, "lsl" | "lslv") | (Fam::A32, "lsl") | (Fam::Rv, "sll" | "slli" | "sllw" | "slliw") | (Fam::Mips, "sll" | "sllv" | "dsll") | (Fam::Ppc, "slw" | "slwi" | "sld") | (Fam::M68k, "lsl" | "asl") => arith(dc, st, "<<", fm == Fam::M68k),
-        (Fam::A64, "lsr" | "lsrv") | (Fam::A32, "lsr") | (Fam::Rv, "srl" | "srli" | "srlw" | "srliw") | (Fam::Mips, "srl" | "srlv" | "dsrl") | (Fam::Ppc, "srw" | "srwi" | "srd") | (Fam::M68k, "lsr") => arith(dc, st, ">>", fm == Fam::M68k),
+        (Fam::Rv, "sll" | "slli" | "sllw" | "slliw") if ops.len() >= 3 => {
+            let word_result = matches!(base_mn, "sllw" | "slliw");
+            let width = if word_result { 4 } else { reg(0).map(|register| register.w).unwrap_or(8) };
+            let (value, amount) = unsigned_operands(width, dc.g_val(st, o(1), None), dc.g_val(st, o(2), None));
+            let amount = bin("&", amount, Ex::Num(i64::from(width * 8 - 1)));
+            let result = bin("<<", value, amount);
+            let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else { result };
+            set(dc, st, 0, result);
+        }
+        (Fam::A64, "lsl" | "lslv") | (Fam::A32, "lsl") | (Fam::Mips, "sll" | "sllv" | "dsll") | (Fam::Ppc, "slw" | "slwi" | "sld") | (Fam::M68k, "lsl" | "asl") => arith(dc, st, "<<", fm == Fam::M68k),
+        (Fam::A64, "lsr" | "lsrv") | (Fam::A32, "lsr") | (Fam::Rv, "srl" | "srli" | "srlw" | "srliw") | (Fam::Mips, "srl" | "srlv" | "dsrl") | (Fam::Ppc, "srw" | "srwi" | "srd") | (Fam::M68k, "lsr") => {
+            let word_result = fm == Fam::Rv && matches!(base_mn, "srlw" | "srliw");
+            let (value, amount, dst) = if fm == Fam::M68k && ops.len() >= 2 {
+                (m68k_value(dc, st, 1), m68k_value(dc, st, 0), 1)
+            } else if ops.len() >= 3 {
+                (dc.g_val(st, o(1), None), shifted(dc, st, 2), 0)
+            } else {
+                (dc.g_val(st, o(0), None), shifted(dc, st, 1), 0)
+            };
+            let width = if fm == Fam::M68k { m68k_size() } else if word_result { 4 } else { reg(0).map(|register| register.w).unwrap_or(8) };
+            let (value, amount) = unsigned_operands(width, value, amount);
+            let amount = if fm == Fam::Rv { bin("&", amount, Ex::Num(i64::from(width * 8 - 1))) } else { amount };
+            let result = bin(">>", value, amount);
+            let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else { result };
+            if fm == Fam::M68k {
+                st.flags = Flags::Op(result.clone());
+                if let Some((memory, _)) = parse_mem(fm, ops, dst) {
+                    dc.g_store(st, result, None, &memory, width, addr);
+                } else { set(dc, st, dst, result); }
+            } else { set(dc, st, dst, result); }
+        }
         (Fam::A64, "asr" | "asrv") | (Fam::A32, "asr") | (Fam::Rv, "sra" | "srai" | "sraw" | "sraiw") | (Fam::Mips, "sra" | "srav") | (Fam::Ppc, "sraw" | "srawi" | "srad") | (Fam::M68k, "asr") => {
             let (a, b, dst) = if fm == Fam::M68k && ops.len() >= 2 {
                 (dc.g_val(st, o(1), None), dc.g_val(st, o(0), None), 1)
