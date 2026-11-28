@@ -156,9 +156,10 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - Unreleased after 0.6.520: keep unexplored byte spans as compact listing ranges and materialize 32-byte display rows only when the UI requests them; CLI JSON reports display-row count separately.
 - Unreleased after 0.6.520: listing/value search walks compact analysis records and skips non-searchable byte rows instead of scanning every virtual display row.
 - Unreleased after 0.6.520: structure jump-table switches whose case blocks all return, without requiring a shared continuation block.
-- Unreleased after 0.6.520: add typed Windows process/module enumeration APIs and a dedicated process-enumeration triage category; watched BOOL results and snapshot handles retain API-specific outcome labels.
+- Unreleased after 0.6.520: add typed Windows process/thread/module enumeration and thread-control APIs with dedicated triage categories; watched BOOL results, snapshot/thread handles, and suspend counts retain API-specific outcome labels.
 - Unreleased after 0.6.520: decode Toolhelp snapshot flags, OpenProcess access rights, remote memory allocation/protection flags, and remote-thread creation flags in triage arguments.
 - Unreleased after 0.6.520: flag native Windows system-information queries separately and symbolize process, module, handle, and process-debug information classes in runtime arguments.
+- Unreleased after 0.6.520: decode OpenThread access masks and show SuspendThread/ResumeThread previous suspend counts or their failure sentinel.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.
 - Recent debug events can be copied as a compact runtime handoff.

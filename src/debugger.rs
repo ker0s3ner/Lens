@@ -311,7 +311,7 @@ fn behavior_api_category(api: &str) -> &'static str {
         "sandbox"
     } else if ["credread", "credwrite", "creddelete", "credenumerate", "lsaretrieveprivatedata", "secitemcopymatching", "seckeychainfindgenericpassword", "pam_get_authtok", "getpass"].iter().any(|name| api.contains(name)) {
         "credentials"
-    } else if ["createtoolhelp32snapshot", "process32first", "process32next", "module32first", "module32next", "enumprocesses", "enumprocessmodules", "getmodulebasename", "getmodulefilenameex"].iter().any(|name| api.contains(name)) {
+    } else if ["createtoolhelp32snapshot", "process32first", "process32next", "thread32first", "thread32next", "module32first", "module32next", "enumprocesses", "enumprocessmodules", "getmodulebasename", "getmodulefilenameex", "openthread", "suspendthread", "resumethread", "getthreadcontext", "getthreadid", "getprocessid"].iter().any(|name| api.contains(name)) {
         "process"
     } else if ["bcrypt", "ncrypt", "crypt", "evp_", "aes_", "rsa_", "sha256", "md5", "cc_sha", "cc_md5", "cccrypt", "seckey", "secrandom", "mbedtls", "sodium_", "gcry_"].iter().any(|name| api.contains(name)) {
         "cryptography"
@@ -400,6 +400,13 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         .or_else(|| value.parse::<i64>().ok().map(|value| value as u64))?;
     let signed = if numeric <= u32::MAX as u64 { (numeric as u32 as i32) as i64 } else { numeric as i64 };
     let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
+    if matches!(name.as_str(), "suspendthread" | "resumethread") {
+        return Some(if signed == -1 {
+            "reported thread control failure (DWORD -1)".into()
+        } else {
+            format!("reported previous suspend count: {numeric}")
+        });
+    }
     let outcome = if name.starts_with("reg") && !name.starts_with("register") {
         if numeric == 0 { "reported success (status 0)" } else { "reported error (nonzero status)" }
     } else if name.starts_with("nt") || name.starts_with("zw") {
@@ -424,9 +431,9 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         if signed < 0 { "reported I/O failure (-1 or errno)" } else { "reported I/O byte count" }
     } else if matches!(name.as_str(), "close" | "mprotect" | "munmap" | "ftruncate" | "unlink" | "unlinkat" | "rename" | "renameat" | "renameat2" | "chmod" | "fchmod" | "mkdir" | "mkdirat" | "rmdir" | "kill" | "ptrace" | "seccomp" | "prctl" | "pledge" | "unveil") {
         if signed == 0 { "reported success (status 0)" } else { "reported failure (-1 or errno)" }
-    } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject" | "enumprocesses" | "enumprocessmodules" | "enumprocessmodulesex" | "process32firsta" | "process32firstw" | "process32nexta" | "process32nextw" | "module32firsta" | "module32firstw" | "module32nexta" | "module32nextw") {
+    } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject" | "enumprocesses" | "enumprocessmodules" | "enumprocessmodulesex" | "process32firsta" | "process32firstw" | "process32nexta" | "process32nextw" | "thread32first" | "thread32next" | "module32firsta" | "module32firstw" | "module32nexta" | "module32nextw" | "getthreadcontext") {
         if numeric == 0 { "reported false (API failure)" } else { "reported true" }
-    } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "createtoolhelp32snapshot" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew") {
+    } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "openthread" | "createtoolhelp32snapshot" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew") {
         if numeric == 0 || numeric == u32::MAX as u64 || numeric == u64::MAX { "reported null/invalid handle" } else { "reported non-null handle" }
     } else {
         return None;
