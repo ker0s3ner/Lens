@@ -290,6 +290,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve collaboration and interchange; IDC/Ghidra script and JSON/map exports and partial IDC/Ghidra import already exist, but richer database import remains.
 
 ## Done so far (toward parity)
+- Unreleased after 0.6.518: runtime events now appear inline beside their exact instruction-trace step, with severity-based color, API/category labels, message tooltips, and click-through to mapped event addresses.
 - PE PDB ingestion now imports validated global data symbols into Lens's existing data-name path alongside function and public symbols.
 - Add WinINet open/connect/request/send/read/option/close and URL download prototypes; classify their call sites as network behavior so static clues can arm runtime review.
 - Windows Credential Manager write/delete APIs now join read/enumeration calls in static credential-store clues and dynamic event categories, with typed credential and target arguments.

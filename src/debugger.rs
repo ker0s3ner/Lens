@@ -1511,8 +1511,30 @@ impl LensApp {
                         ui.label(RichText::new(format!("{} instructions", d.trace.len())).small().color(p.muted));
                     });
                     ScrollArea::vertical().id_salt("dbg_trace").max_height(90.0).show(ui, |ui| {
-                        for address in d.trace.iter().rev().take(16) {
-                            if ui.small_button(format!("{address:016X}")).clicked() { goto = Some(*address); }
+                        let first_step = d.trace_total_steps.saturating_sub(d.trace.len() as u64);
+                        for (offset, address) in d.trace.iter().enumerate().rev().take(16) {
+                            let step = first_step.saturating_add(offset as u64);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("{:06}", step.saturating_add(1))).monospace().small().color(p.faint));
+                                if ui.small_button(format!("{address:016X}")).clicked() { goto = Some(*address); }
+                                for event in d.dynamic_events.iter().filter(|event| event.trace_step == Some(step)) {
+                                    let annotation = event.address.and_then(|event_address| runtime_event_lookup.get(&event_address));
+                                    let severity = effective_event_severity(event, &runtime_event_lookup);
+                                    let color = match severity { "high" => p.edge_not, "medium" => p.comment, _ => p.muted };
+                                    let category = runtime_event_category(event, annotation);
+                                    let api = annotation.and_then(|annotation| annotation.api.as_deref());
+                                    let event_label = api.map(|api| format!("{category}: {api}"))
+                                        .unwrap_or_else(|| format!("{category}: {}", event.message));
+                                    let event_label = if event_label.chars().count() > 54 {
+                                        format!("{}…", event_label.chars().take(53).collect::<String>())
+                                    } else { event_label };
+                                    let response = ui.add(egui::Label::new(RichText::new(event_label).small().color(color)).sense(egui::Sense::click()));
+                                    if let Some(address) = event.address.filter(|address| bin.as_ref().is_some_and(|binary| binary.is_mapped(*address))) {
+                                        if response.clicked() { goto = Some(address); }
+                                    }
+                                    response.on_hover_text(&event.message);
+                                }
+                            });
                         }
                     });
                     if !dynamic_trace.is_empty() {
