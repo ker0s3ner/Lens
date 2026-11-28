@@ -5,11 +5,12 @@ use crate::app::LensApp;
 use eframe::egui;
 use std::ffi::OsString;
 use std::collections::VecDeque;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ pub(crate) struct NativeDebugger {
     args: String,
     environment: String,
     working_directory: String,
+    input_line: String,
     start_paused: bool,
 }
 
@@ -37,6 +39,8 @@ struct NativeSession {
     state: State,
     traced: bool,
     output: Arc<Mutex<String>>,
+    input_tx: Option<SyncSender<String>>,
+    input_error: Arc<Mutex<Option<String>>>,
     stop_reason: Option<String>,
     stop_signal: Option<libc::c_int>,
     step_remaining: u32,
@@ -173,6 +177,7 @@ impl NativeSession {
         self.step_remaining = 0;
         self.step_target = 0;
         self.step_completed = 0;
+        self.input_tx = None;
         let status = ExitStatus::from_raw(status);
         let event = if let Some(code) = status.code() {
             format!("Process exited with code {code}")
@@ -232,7 +237,7 @@ impl NativeSession {
             }
         }
         command
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(directory) = working_directory {
@@ -246,6 +251,20 @@ impl NativeSession {
             }
         }
         let mut child = command.spawn()?;
+        let input_error = Arc::new(Mutex::new(None));
+        let input_tx = child.stdin.take().map(|mut input| {
+            let (tx, rx) = mpsc::sync_channel::<String>(32);
+            let errors = Arc::clone(&input_error);
+            std::thread::spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    if let Err(error) = input.write_all(line.as_bytes()).and_then(|()| input.write_all(b"\n")).and_then(|()| input.flush()) {
+                        *errors.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+                        break;
+                    }
+                }
+            });
+            tx
+        });
         let output = Arc::new(Mutex::new(String::new()));
         if let Some(stdout) = child.stdout.take() {
             capture_output(stdout, Arc::clone(&output), "[stdout]");
@@ -259,6 +278,8 @@ impl NativeSession {
             state: State::Running,
             traced: start_paused,
             output,
+            input_tx,
+            input_error,
             stop_reason: None,
             stop_signal: None,
             step_remaining: 0,
@@ -449,6 +470,23 @@ impl NativeSession {
     fn terminate(&mut self) -> io::Result<()> {
         self.signal(libc::SIGKILL)
     }
+
+    fn send_line(&self, line: &str) -> io::Result<()> {
+        if line.len() > 4096 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "input line exceeds the 4 KiB limit"));
+        }
+        let sender = self.input_tx.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "child stdin is closed"))?;
+        sender.try_send(line.to_string()).map_err(|error| match error {
+            TrySendError::Full(_) => io::Error::new(io::ErrorKind::WouldBlock, "child input queue is full; wait for the child to read before sending more"),
+            TrySendError::Disconnected(_) => io::Error::new(io::ErrorKind::BrokenPipe, "child stdin is closed"),
+        })
+    }
+
+    fn close_input(&mut self) {
+        if self.input_tx.take().is_some() {
+            self.record_event("Closed child stdin".into());
+        }
+    }
 }
 
 fn parse_arguments(input: &str) -> Result<Vec<OsString>, &'static str> {
@@ -596,6 +634,23 @@ impl LensApp {
                 ui.ctx().copy_text(session.child.id().to_string());
             }
         });
+        if session.live() {
+            ui.horizontal(|ui| {
+                ui.label("Child input");
+                ui.text_edit_singleline(&mut self.native_debugger.input_line)
+                    .on_hover_text("Send one line to the child process stdin. Input is queued off the UI thread.");
+                if ui.add_enabled(session.input_tx.is_some(), egui::Button::new("Send line")).clicked() {
+                    result = session.send_line(&self.native_debugger.input_line);
+                    if result.is_ok() { self.native_debugger.input_line.clear(); }
+                }
+                if ui.add_enabled(session.input_tx.is_some(), egui::Button::new("Close stdin")).clicked() {
+                    session.close_input();
+                }
+            });
+        }
+        if let Some(error) = session.input_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            ui.label(format!("Child input error: {error}"));
+        }
         let output = session.output.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         if !output.is_empty() {
             ui.horizontal(|ui| {
