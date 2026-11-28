@@ -2,9 +2,9 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Next GitHub release candidate: **0.6.522 — Fourier**. It improves treemap responsiveness and corrects unsigned and RV64 word pseudocode semantics, including non-destructive VEX arithmetic. The candidate has not been published yet. The latest published build remains [0.6.521](docs/release-0.6.521.html); read the [complete GitHub Pages release archive](docs/releases.html).
+Latest GitHub build: **0.6.522 — Fourier**. It improves treemap responsiveness and corrects unsigned and RV64 word pseudocode semantics, including non-destructive VEX arithmetic. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.522 release page](docs/release-0.6.522.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
-Release candidate 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
+Release 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
 
 ## IDA Pro parity status
 
