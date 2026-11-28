@@ -394,13 +394,13 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .or_else(|| value.parse::<u64>().ok())?;
     let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
-    let outcome = if name.starts_with("reg") {
+    let outcome = if name.starts_with("reg") && !name.starts_with("register") {
         if numeric == 0 { "reported success (status 0)" } else { "reported error (nonzero status)" }
     } else if name.starts_with("nt") || name.starts_with("zw") {
         if numeric & (1u64 << 31) == 0 { "reported NT success status" } else { "reported NT failure status" }
     } else if matches!(name.as_str(), "urldownloadtofilew" | "urlopentostreamw") {
         if numeric < 0x8000_0000 { "reported HRESULT success" } else { "reported HRESULT failure" }
-    } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle") {
+    } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerclassa" | "registerclassw" | "registerclassexa" | "registerclassexw" | "registerhotkey" | "registerwaitforsingleobject" | "registerservicectrlhandlera" | "registerservicectrlhandlerw" | "registerservicectrlhandlerexa" | "registerservicectrlhandlerexw") {
         if numeric == 0 { "reported false (API failure)" } else { "reported true" }
     } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew") {
         if numeric == 0 || numeric == u32::MAX as u64 || numeric == u64::MAX { "reported null/invalid handle" } else { "reported non-null handle" }

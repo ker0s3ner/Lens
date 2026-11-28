@@ -150,6 +150,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - Unreleased after 0.6.519: scripts can query PDB global data types with `type_at()` and inspect imported CodeView layouts with `types()`; CLI analysis JSON emits a `pdb_global_data_types` record list.
 - Unreleased after 0.6.519: imported PDB scalar and pointer globals seed data-width and pointer classification, so the Data list and generated names use recovered widths.
 - Unreleased after 0.6.519: PDB global types seed pseudocode type inference, allowing local assignments and dereferences to inherit global pointer and record types.
+- Unreleased after 0.6.519: dynamic return summaries distinguish Registry `Reg*` status APIs from similarly named `Register*` BOOL APIs, avoiding false success/failure labels.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.
 - Recent debug events can be copied as a compact runtime handoff.

@@ -296,6 +296,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Unreleased after 0.6.519: expose imported PDB global types and debug layouts through the script snapshot and CLI JSON handoff.
 - Unreleased after 0.6.519: feed recovered PDB scalar and pointer global types into automatic data-width and pointer classification.
 - Unreleased after 0.6.519: seed decompiler type propagation from PDB global symbols so dependent local values and dereferences can retain known types.
+- Unreleased after 0.6.519: distinguish Windows Registry status returns from `Register*` BOOL returns in dynamic event summaries.
 - 0.6.519: runtime events now appear inline beside their exact instruction-trace step, with severity-based color, API/category labels, message tooltips, and click-through to mapped event addresses.
 - 0.6.519: unaligned pointer-table discovery scans each shifted alignment once, avoiding quadratic rescans and excessive overlapping table records on long pointer runs.
 - 0.6.519: trace records, copied event JSON, and event TSV share stable runtime-event IDs for direct cross-export correlation.
