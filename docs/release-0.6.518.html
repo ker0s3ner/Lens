@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.518 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">Lens release</p><h1>0.6.518 — Fourier</h1><p class="lead">More useful live API results, broader Windows behavior triage, and PDB data names.</p><ul>
+<li>Step over watched behavior APIs and capture ABI return values only after the debugger reaches the validated next instruction.</li>
+<li>Label recognized BOOL, registry status, NT status, HRESULT, and handle results while preserving raw values; unknown conventions remain uninterpreted.</li>
+<li>Include API call state and return interpretation in debugger events and JSON/TSV handoffs.</li>
+<li>Add typed Windows registry close, enumeration, and value retrieval prototypes.</li>
+<li>Add service control, status, configuration, and native driver-loading prototypes.</li>
+<li>Cover Credential Manager read/write/delete/free calls in typed interfaces and behavior triage.</li>
+<li>Correlate credential-store and network capability clues for analyst review.</li>
+<li>Add typed WinINet request, transfer, option, handle, and URL download interfaces; classify watched calls as network behavior.</li>
+<li>Import validated global data names from PDB global and module symbol streams into the existing data analysis path.</li>
+<li>Carry forward the last complete weighted audit, 41.8% at 0.6.514. Builds 0.6.515–0.6.518 remain unscored; the 50% target remains unmet.</li>
+</ul><p>The Apple Silicon artifact is built and published by GitHub Actions after release checks pass.</p><p><a href="whats-new.html">What's New</a> · <a href="releases.html">Release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.518">GitHub release</a></p></main></body></html>

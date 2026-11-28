@@ -1,3 +1,19 @@
+# Lens 0.6.518 — Fourier
+
+- Step over watched behavior API calls to capture their ABI return register after the debugger reaches the validated next instruction; unexpected stops cancel the pending capture.
+- Show conservative result hints for recognized Windows BOOL, registry status, NT status, HRESULT, and handle-returning APIs while retaining raw values.
+- Include API call state and return outcome in the debugger event list and JSON/TSV handoffs; unknown return conventions stay uninterpreted.
+- Add typed prototypes for Windows registry close, enumeration, and value retrieval APIs.
+- Add typed service control/status/configuration APIs plus native NT/Zw driver-loading calls.
+- Expand Credential Manager prototypes to read, write, delete, and free credentials.
+- Include credential-store writes and deletions in static behavior clues and runtime credential event categories.
+- Correlate credential-store and network capability clues for defensive review.
+- Add typed WinINet open, connect, request, send, read, option, close, and URL download interfaces.
+- Classify WinINet request and download call sites as network behavior for filtering and runtime watchpoint review.
+- Import validated global PDB data symbols from both global and module streams into the existing data-name analysis path.
+- Preserve the 41.8% full weighted audit from 0.6.514 as a carried-forward result; 0.6.515–0.6.518 still need a fresh category audit, and the 50% target remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.517 — Fourier
 
 - Recover fixed arrays of PDB structs, unions, enums, pointers, and nested arrays using validated element sizes.
