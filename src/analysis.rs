@@ -1181,7 +1181,24 @@ fn data_prefix(size: u8) -> &'static str {
 }
 
 fn pdb_scalar_data_code(ty: &str, pointer_width: u8) -> Option<u8> {
-    let ty = ty.trim();
+    let mut ty = ty.trim();
+    loop {
+        if let Some(rest) = ["const ", "volatile ", "restrict "]
+            .iter()
+            .find_map(|qualifier| ty.strip_prefix(qualifier))
+        {
+            ty = rest.trim_start();
+            continue;
+        }
+        if let Some(qualifier) = [" const", " volatile", " restrict"]
+            .iter()
+            .find(|qualifier| ty.ends_with(**qualifier))
+        {
+            ty = ty[..ty.len() - qualifier.len()].trim_end();
+            continue;
+        }
+        break;
+    }
     if ty.ends_with('*') {
         return Some(pointer_width | 0x80);
     }
