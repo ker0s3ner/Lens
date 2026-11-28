@@ -1620,26 +1620,37 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         }
         flush(&mut run_start, &mut run, &mut pointer_tables, &mut vtables, s.start);
 
-        // Packed tables may begin between native-word boundaries. Discover only
-        // complete runs of the native stride so isolated unaligned pointers do
-        // not become tables.
-        for start in 1..s.data.len() {
-            if start % w == 0 || start > s.data.len().saturating_sub(2 * w) { continue; }
+        // Packed tables may begin between native-word boundaries. Scan each
+        // shifted alignment once; restarting a forward scan at every byte in
+        // a long pointer run made this pass quadratic and emitted overlapping
+        // duplicate tables.
+        let last = s.data.len().saturating_sub(w);
+        for residue in 1..w {
+            if residue > last.saturating_sub(w) { continue; }
+            let mut run_start = None;
             let mut entries = Vec::new();
-            let mut pos = start;
-            while pos <= s.data.len().saturating_sub(w) {
+            let mut flush_unaligned = |start: &mut Option<usize>, entries: &mut Vec<u64>| {
+                if entries.len() >= 2 {
+                    if let Some(addr) = start.and_then(|offset| s.start.checked_add(offset as u64)) {
+                        pointer_tables.entry(addr).or_insert_with(|| entries.clone());
+                        if entries.iter().all(|value| bin.is_exec(*value)) {
+                            vtables.entry(addr).or_insert_with(|| entries.clone());
+                        }
+                    }
+                }
+                *start = None;
+                entries.clear();
+            };
+            for pos in (residue..=last).step_by(w) {
                 let value = s.data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
-                if value == 0 || !bin.is_mapped(value) { break; }
-                entries.push(value);
-                pos += w;
-            }
-            if entries.len() >= 2 {
-                let Some(addr) = s.start.checked_add(start as u64) else { continue };
-                pointer_tables.entry(addr).or_insert_with(|| entries.clone());
-                if entries.iter().all(|value| bin.is_exec(*value)) {
-                    vtables.entry(addr).or_insert(entries);
+                if value != 0 && bin.is_mapped(value) {
+                    if run_start.is_none() { run_start = Some(pos); }
+                    entries.push(value);
+                } else {
+                    flush_unaligned(&mut run_start, &mut entries);
                 }
             }
+            flush_unaligned(&mut run_start, &mut entries);
         }
 
         // Itanium C++ vtables normally begin with two non-function metadata
