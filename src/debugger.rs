@@ -1461,6 +1461,12 @@ impl LensApp {
                                 let mut hits = std::collections::HashMap::<u64, usize>::new();
                                 for address in &d.trace { *hits.entry(*address).or_default() += 1; }
                                 let first_step = d.trace_total_steps.saturating_sub(d.trace.len() as u64);
+                                let mut runtime_event_ids = HashMap::<u64, Vec<u64>>::new();
+                                for event in &d.dynamic_events {
+                                    if let Some(step) = event.trace_step {
+                                        runtime_event_ids.entry(step).or_default().push(event.id);
+                                    }
+                                }
                                 let records = d.trace.iter().enumerate().map(|(offset, address)| {
                                     let step = first_step.saturating_add(offset as u64);
                                     let resolved = dynamic_lookup.get(address);
@@ -1471,6 +1477,7 @@ impl LensApp {
                                         "function": resolved.map(|(name, _)| name),
                                         "heuristic_signal": resolved.map(|(_, signals)| !signals.is_empty()).unwrap_or(false),
                                         "heuristic_signals": resolved.map(|(_, signals)| signals.clone()).unwrap_or_default(),
+                                        "runtime_event_ids": runtime_event_ids.get(&step).cloned().unwrap_or_default(),
                                     })
                                 }).collect::<Vec<_>>();
                                 let unique_addresses = hits.len();
@@ -1491,7 +1498,7 @@ impl LensApp {
                                 let observed_calls = runtime_calls.iter().map(|(step, from, to, caller, callee, signals)| serde_json::json!({"step": step, "from": from, "to": to, "caller": caller, "callee": callee, "heuristic_signals": signals})).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
-                                    serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "trace_step": event.trace_step, "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
+                                    serde_json::json!({"id": event.id, "category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "trace_step": event.trace_step, "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
                                 }).collect::<Vec<_>>();
                                 let event_counts = ["high", "medium", "info"].into_iter().map(|severity| (severity, d.dynamic_events.iter().filter(|event| {
                                     effective_event_severity(event, &runtime_event_lookup) == severity
