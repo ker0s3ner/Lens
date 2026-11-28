@@ -2,13 +2,13 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest GitHub build: **0.6.523 — Fourier**. The next GitHub-only build, 0.6.524 — Fourier, adds counted native-debugger stepping and interactive child stdin. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.523 release page](docs/release-0.6.523.html), or the [complete GitHub Pages release archive](docs/releases.html).
+Latest GitHub build: **0.6.524 — Fourier**. It adds counted asynchronous native-debugger stepping and bounded interactive child stdin. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.524 release page](docs/release-0.6.524.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
 Release 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
 
 Release 0.6.523 adds VEX scalar arithmetic, moves, conversions, comparisons, square roots, AVX bitwise operations, and ordered runtime behavior-sequence highlighting across more than ten concrete app changes. GitHub Actions passed the release gates and published the Apple Silicon artifact. No local app build or installation was performed.
 
-Candidate 0.6.524 changes on `main`: counted native-child stepping with asynchronous progress and interruption events, plus bounded interactive stdin with explicit EOF and surfaced write errors. The release is pending GitHub CI and has not been built or installed locally.
+Release 0.6.524 was built and published by GitHub Actions after the release gates passed. Apple Silicon artifact SHA-256: `8766eb6eddf4d6eca0e99fab05e922e566ebc2664e5b496a4d1869106536f4fe`. No local app build or installation was performed.
 
 ## IDA Pro parity status
 
