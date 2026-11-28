@@ -257,25 +257,23 @@ impl LensApp {
                     vec![lq.clone()]
                 };
                 if !needles.is_empty() {
-                    let n = l.an.line_count();
-                    let mut scanned = 0;
-                    for i in 0..n {
-                        scanned = i;
+                    let record_count = l.an.lines.len();
+                    for i in 0..record_count {
                         if i % 2048 == 0 && start.elapsed() > Duration::from_millis(2500) {
                             note = format!("Stopped after {:.1}s — only part of the program was searched. Be more specific.", start.elapsed().as_secs_f32());
                             break;
                         }
-                        let t = crate::app::line_text(l, i);
+                        let line = l.an.lines[i];
+                        if !matches!(line.kind, crate::analysis::LineKind::Insn | crate::analysis::LineKind::FuncStart | crate::analysis::LineKind::Label | crate::analysis::LineKind::Ptr | crate::analysis::LineKind::Data | crate::analysis::LineKind::Str) { continue; }
+                        let t = crate::app::line_text_for(l, line);
                         if t.is_empty() { continue; }
                         let tl = t.to_lowercase();
                         let hit = if mode == SearchMode::Value { needles.iter().take(2).any(|x| tl.contains(x.as_str())) || tl.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == needles[2]) } else { tl.contains(&needles[0]) };
                         if hit {
-                            let Some(line) = l.an.line_at(i) else { continue };
                             res.push((line.addr, t.trim().to_string()));
                             if scope == SearchScope::Program && res.len() >= CAP { break; }
                         }
                     }
-                    let _ = scanned;
                 }
             }
         }

@@ -1558,6 +1558,11 @@ pub fn follow_target(l: &Loaded, addr: u64, line: usize) -> Option<u64> {
 /// Plain text of a listing line (for find).
 pub fn line_text(l: &mut Loaded, i: usize) -> String {
     let Some(ln) = l.an.line_at(i) else { return String::new() };
+    line_text_for(l, ln)
+}
+
+/// Text used by listing search for an already materialized analysis record.
+pub fn line_text_for(l: &mut Loaded, ln: crate::analysis::Line) -> String {
     match ln.kind {
         LineKind::Insn => {
             let mut s = l

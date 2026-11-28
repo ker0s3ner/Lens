@@ -240,7 +240,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 
 ## Phase 1 - Reliability (first, everything else depends on it)
 - Expand the existing 200-program system-binary run into a repeatable corpus covering ELF, PE, Mach-O, stripped files, dylibs, and Go/Rust/Swift; fix crashes and incorrect results found by it.
-- Performance on 100 MB+ files: GitHub Actions analyzed a 104,865,792-byte synthetic ELF with a 100 MiB file-backed segment and 128 MiB of virtual zero-fill in 3.373 s at 212.80 MiB peak RSS (120-second and 384-MiB limits). The earlier 0.6.505 run measured 134,225,920 bytes in 2.520 s at 267.77 MiB. Lens avoids per-segment zero-fill allocations and reads virtual zeros lazily. Unreleased after 0.6.520, unexplored bytes now use compact ranges with virtual 32-byte display rows; background analysis exists, while incremental analysis/rendering and broad real-binary benchmarks remain open. Call and caller adjacency plus switch destinations are indexed once during analysis; graph expansion uses bounded indexes and retains its visible-neighbor caps, crossing edges, and truncation notices.
+- Performance on 100 MB+ files: GitHub Actions analyzed a 104,865,792-byte synthetic ELF with a 100 MiB file-backed segment and 128 MiB of virtual zero-fill in 3.373 s at 212.80 MiB peak RSS (120-second and 384-MiB limits). The earlier 0.6.505 run measured 134,225,920 bytes in 2.520 s at 267.77 MiB. Lens avoids per-segment zero-fill allocations and reads virtual zeros lazily. Unreleased after 0.6.520, unexplored bytes now use compact ranges with virtual 32-byte display rows; listing/value search also skips virtual byte rows and scans compact records. Background analysis exists, while incremental analysis/rendering and broad real-binary benchmarks remain open. Call and caller adjacency plus switch destinations are indexed once during analysis; graph expansion uses bounded indexes and retains its visible-neighbor caps, crossing edges, and truncation notices.
 - Add a repeatable regression suite with golden outputs for disassembly and pseudocode; the repository has targeted unit tests, but not this corpus-level suite.
 
 ## Phase 2 - Analysis depth
@@ -295,6 +295,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 
 ## Done so far (toward parity)
 - Unreleased after 0.6.520: store unexplored byte ranges compactly and materialize their 32-byte listing rows on demand; expose the virtual display-row count separately in analysis JSON.
+- Unreleased after 0.6.520: search listing text and values directly from compact analysis records, avoiding a scan over virtual rows that contain no searchable text.
 - Unreleased after 0.6.520: recover simple MSVC PE vftable class names using validated x86 absolute-VA or x64 image-relative RTTI structures.
 - 0.6.520: import PDB global data type spellings alongside names; surface them in the Data list and address comments, use direct struct/union fields for listing names, and add pointer-member xrefs from validated layouts.
 - 0.6.520: expose imported PDB global types and debug layouts through the script snapshot and CLI JSON handoff.
