@@ -20,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 
 const DONE: &str = "@@LENS_PROMPT@@";
-type BehaviorCallSite = (u64, String, Vec<String>);
+type BehaviorCallSite = (u64, u64, String, Vec<String>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunState {
@@ -43,6 +43,8 @@ pub struct DynamicEvent {
     /// Stack words captured before a watched API call, in ascending address order.
     pub stack_words: Vec<String>,
     pub string_arguments: Vec<(String, String)>,
+    /// Return-register value captured after the analyst steps over a watched API call.
+    pub return_value: Option<String>,
 }
 
 impl DynamicEvent {
@@ -62,7 +64,7 @@ impl DynamicEvent {
         } else {
             ("stop", "info")
         };
-        Self { id, category: category.into(), severity: severity.into(), address: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new() }
+        Self { id, category: category.into(), severity: severity.into(), address: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), return_value: None }
     }
 }
 
@@ -111,6 +113,8 @@ pub struct Dbg {
     pub dynamic_events: Vec<DynamicEvent>,
     next_event_id: u64,
     behavior_site_apis: HashMap<u64, String>,
+    behavior_site_returns: HashMap<u64, u64>,
+    pending_api_return: Option<(u64, u64)>,
     argument_registers: Vec<String>,
     capture_string_arguments: bool,
     pub trace_enabled: bool,
@@ -340,6 +344,11 @@ fn runtime_event_category<'a>(event: &'a DynamicEvent, annotation: Option<&'a Ru
         .map(|annotation| annotation.category.as_str()).unwrap_or(event.category.as_str())
 }
 
+fn api_call_state(event: &DynamicEvent, annotation: Option<&RuntimeEventAnnotation>) -> Option<&'static str> {
+    annotation.filter(|annotation| !annotation.api_signals.is_empty())?;
+    Some(if event.return_value.is_some() { "stepped_over_api_call" } else { "stopped_before_api_call" })
+}
+
 #[derive(Clone)]
 struct RuntimeArgument {
     name: String,
@@ -356,6 +365,20 @@ fn abi_argument_registers(arch: crate::loader::Arch, format: &str) -> &'static [
         crate::loader::Arch::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         crate::loader::Arch::Arm64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         _ => &[],
+    }
+}
+
+fn abi_return_register(arch: crate::loader::Arch) -> Option<&'static str> {
+    match arch {
+        crate::loader::Arch::X16 | crate::loader::Arch::X86 => Some("eax"),
+        crate::loader::Arch::X64 => Some("rax"),
+        crate::loader::Arch::Arm64 => Some("x0"),
+        crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb => Some("r0"),
+        crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64 => Some("a0"),
+        crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64 => Some("v0"),
+        crate::loader::Arch::Ppc32 | crate::loader::Arch::Ppc64 => Some("r3"),
+        crate::loader::Arch::M68k => Some("d0"),
+        crate::loader::Arch::Other => None,
     }
 }
 
@@ -476,17 +499,18 @@ fn behavior_api_call_sites(
     names: &HashMap<u64, (String, NameKind)>,
     signals: &[crate::detect::ThreatSignal],
 ) -> Vec<BehaviorCallSite> {
-    let mut sites = analysis.insns.iter().filter_map(|(address, _instruction)| {
+    let mut sites = analysis.insns.iter().filter_map(|(address, instruction)| {
+        let return_address = address.checked_add(instruction.len as u64)?;
         let api = api_target_at(*address, analysis, names)?;
         let matched = signals.iter().filter(|signal| signal_matches_callee(signal, &api))
             .map(|signal| signal.name.clone()).collect::<Vec<_>>();
         if matched.is_empty() { return None; }
         let severity = signals.iter().filter(|signal| matched.contains(&signal.name)).map(|signal| signal.severity).max().unwrap_or(0);
-        Some((*address, api, matched, severity))
+        Some((*address, return_address, api, matched, severity))
     }).collect::<Vec<_>>();
-    sites.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+    sites.sort_by(|a, b| b.4.cmp(&a.4).then(a.0.cmp(&b.0)));
     sites.truncate(64);
-    sites.into_iter().map(|(address, api, signals, _)| (address, api, signals)).collect()
+    sites.into_iter().map(|(address, return_address, api, signals, _)| (address, return_address, api, signals)).collect()
 }
 
 fn runtime_event_annotations(
@@ -666,7 +690,9 @@ impl Dbg {
             trace: Vec::new(),
             dynamic_events: Vec::new(),
             next_event_id: 0,
-            behavior_site_apis: behavior_sites.iter().map(|(address, api, _)| (*address, api.clone())).collect(),
+            behavior_site_apis: behavior_sites.iter().map(|(address, _, api, _)| (*address, api.clone())).collect(),
+            behavior_site_returns: behavior_sites.iter().map(|(address, return_address, _, _)| (*address, *return_address)).collect(),
+            pending_api_return: None,
             argument_registers: argument_registers.to_vec(),
             capture_string_arguments,
             trace_enabled: false,
@@ -708,6 +734,15 @@ impl Dbg {
         if self.state != RunState::Stopped {
             return;
         }
+        self.pending_api_return = if cmd == "thread step-inst-over" {
+            self.pc.and_then(|address| {
+                let return_address = *self.behavior_site_returns.get(&address)?;
+                let event = self.dynamic_events.iter().rev().find(|event| event.address == Some(address))?;
+                Some((event.id, return_address))
+            })
+        } else {
+            None
+        };
         self.push(Kind::Resume, cmd);
     }
 
@@ -915,6 +950,9 @@ impl Dbg {
             Kind::Pc => {
                 if let Some(pc) = lines.iter().find_map(|l| parse_hex_after(l, "= ")) {
                     self.pc = Some(pc.wrapping_sub(self.slide));
+                    if self.pending_api_return.is_some_and(|(_, expected)| self.pc != Some(expected)) {
+                        self.pending_api_return = None;
+                    }
                     if let Some(event) = self.dynamic_events.iter_mut().rev().find(|event| event.address.is_none()) {
                         event.address = self.pc;
                     }
@@ -957,6 +995,16 @@ impl Dbg {
                     event.registers = self.regs.clone();
                     event.id
                 });
+                if let Some((pending_event_id, expected_pc)) = self.pending_api_return.take() {
+                    if self.pc == Some(expected_pc) {
+                        if let Some(register) = abi_return_register(self.stack_arch) {
+                            let value = self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register)).map(|(_, value)| value.clone());
+                            if let (Some(value), Some(event)) = (value, self.dynamic_events.iter_mut().find(|event| event.id == pending_event_id)) {
+                                event.return_value = Some(value);
+                            }
+                        }
+                    }
+                }
                 if self.capture_string_arguments {
                     if let (Some(event_id), Some(address)) = (event_id, self.pc) {
                         if let Some(api) = self.behavior_site_apis.get(&address).cloned() {
@@ -1079,7 +1127,7 @@ impl LensApp {
             behavior_api_call_sites(&l.an, &l.names, &l.det.threat_signals)
         } else { Vec::new() };
         let mut bps = l.ann.breakpoints.clone();
-        bps.extend(behavior_sites.iter().map(|(address, _, _)| *address));
+        bps.extend(behavior_sites.iter().map(|(address, _, _, _)| *address));
         bps.sort_unstable();
         bps.dedup();
         let conditions = l.ann.bp_conditions.clone();
@@ -1387,7 +1435,7 @@ impl LensApp {
                                 let observed_calls = runtime_calls.iter().map(|(step, from, to, caller, callee, signals)| serde_json::json!({"step": step, "from": from, "to": to, "caller": caller, "callee": callee, "heuristic_signals": signals})).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
-                                    serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": if annotation.is_some_and(|annotation| !annotation.api_signals.is_empty()) { Some("stopped_before_api_call") } else { None::<&str> }, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
+                                    serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "return_value": event.return_value, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
                                 }).collect::<Vec<_>>();
                                 let event_counts = ["high", "medium", "info"].into_iter().map(|severity| (severity, d.dynamic_events.iter().filter(|event| {
                                     effective_event_severity(event, &runtime_event_lookup) == severity
@@ -1483,12 +1531,12 @@ impl LensApp {
                         if ui.small_button("Copy debug events").clicked() { ui.ctx().copy_text(d.dynamic_events.iter().rev().map(|event| {
                             let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                             let arguments = format_runtime_arguments(&runtime_event_arguments(event, annotation, event_arch, &event_format));
-                            format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.message)
+                            format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.message)
                         }).collect::<Vec<_>>().join("\n")); }
                         if ui.small_button("Copy events JSON").clicked() {
                             let value = d.dynamic_events.iter().map(|event| {
                                 let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
-                                serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": if annotation.is_some_and(|annotation| !annotation.api_signals.is_empty()) { Some("stopped_before_api_call") } else { None::<&str> }, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
+                                serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "return_value": event.return_value, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
                             }).collect::<Vec<_>>();
                             ui.ctx().copy_text(serde_json::to_string_pretty(&value).unwrap_or_default());
                         }
@@ -1504,7 +1552,8 @@ impl LensApp {
                             let signals = annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| format!(" · {}", annotation.signals.join(", "))).unwrap_or_default();
                             let category = runtime_event_category(event, annotation);
                             let severity = effective_event_severity(event, &runtime_event_lookup);
-                            let label = format!("{} · {}{}{}{}{} · {}", severity.to_ascii_uppercase(), category, event.address.map(|address| format!(" · {address:016X}")).unwrap_or_default(), function, api, signals, event.message);
+                            let return_value = event.return_value.as_deref().map(|value| format!(" · return {value}")).unwrap_or_default();
+                            let label = format!("{} · {}{}{}{}{}{} · {}", severity.to_ascii_uppercase(), category, event.address.map(|address| format!(" · {address:016X}")).unwrap_or_default(), function, api, signals, return_value, event.message);
                             let color = match severity { "high" => p.edge_not, "medium" => p.comment, _ => p.muted };
                             if let Some(address) = event.address.filter(|address| bin.as_ref().is_some_and(|binary| binary.is_mapped(*address))) {
                                 if ui.add(egui::Button::new(RichText::new(label).small().color(color))).clicked() { goto = Some(address); }
@@ -1514,6 +1563,10 @@ impl LensApp {
                             let arguments = runtime_event_arguments(event, annotation, event_arch, &event_format);
                             if !arguments.is_empty() {
                                 ui.label(RichText::new(format!("   Args: {}", format_runtime_arguments(&arguments))).small().monospace().color(p.muted));
+                            }
+                            if event.return_value.is_none() && api_call_state(event, annotation) == Some("stopped_before_api_call")
+                                && event.address == d.pc && d.state == RunState::Stopped {
+                                ui.label(RichText::new("   Step over the call to capture its return register.").small().color(p.faint));
                             }
                         }
                     }
