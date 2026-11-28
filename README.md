@@ -153,6 +153,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - 0.6.520: dynamic summaries distinguish Registry status calls, registration atoms/handles, and BOOL APIs by their return conventions.
 - 0.6.520: dynamic return summaries recognize Unix descriptor, `mmap`, allocation, process-creation, I/O byte-count, and zero-status conventions after step-over.
 - Unreleased after 0.6.520: name simple MSVC PE vftables from structurally validated Complete Object Locators and type descriptors; unsupported decorated type names remain unnamed.
+- Unreleased after 0.6.520: keep unexplored byte spans as compact listing ranges and materialize 32-byte display rows only when the UI requests them; CLI JSON reports display-row count separately.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.
 - Recent debug events can be copied as a compact runtime handoff.

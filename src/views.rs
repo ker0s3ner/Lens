@@ -166,7 +166,7 @@ impl LensApp {
         let acts = &mut self.actions;
         let font = FontId::monospace(crate::custom::font_size());
         ui.spacing_mut().item_spacing.y = 0.0;
-        let n = l.an.lines.len();
+        let n = l.an.line_count();
         let mut sa = ScrollArea::both().auto_shrink(false).id_salt("listing");
         if let Some(li) = nav.scroll_to.take() {
             sa = sa.vertical_scroll_offset((li as f32 - 8.0).max(0.0) * crate::custom::row_h());
@@ -177,7 +177,7 @@ impl LensApp {
         sa.show_rows(ui, crate::custom::row_h(), n, |ui, range| {
             nav.visible = (range.start, range.end);
             for i in range {
-                let ln = l.an.lines[i];
+                let Some(ln) = l.an.line_at(i) else { continue };
                 let byte_row_width = if ln.kind == LineKind::Bytes {
                     let hex_chars = (ln.len as f32 * 3.0 - 1.0).max(0.0);
                     x_code + (21.0 + 4.0 + hex_chars + ln.len as f32) * cw + 24.0

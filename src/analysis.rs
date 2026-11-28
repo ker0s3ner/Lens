@@ -179,7 +179,10 @@ pub struct Analysis {
     pub string_at: HashMap<u64, usize>,
     pub names: HashMap<u64, (String, NameKind)>,
     pub import_slot: HashMap<u64, usize>,
+    /// Compact records; unexplored byte ranges are expanded only for visible rows.
     pub lines: Vec<Line>,
+    /// Prefix sums mapping compact records to virtual display-row indexes.
+    line_prefix: Vec<usize>,
     pub data_size: HashMap<u64, u8>,
     pub stats: String,
     /// Recovered jump tables: address of the indirect jump -> its case targets.
@@ -2061,6 +2064,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         names,
         import_slot,
         lines: vec![],
+        line_prefix: vec![],
         data_size,
         stats: String::new(),
         switches,
@@ -2072,6 +2076,16 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         pointer_tables,
     };
     a.lines = build_lines(bin, &a);
+    a.line_prefix.reserve(a.lines.len() + 1);
+    a.line_prefix.push(0);
+    for line in &a.lines {
+        let rows = if line.kind == LineKind::Bytes {
+            let first = 32 - line.addr % 32;
+            if line.len as u64 <= first { 1 } else { 1 + ((line.len as u64 - first).div_ceil(32) as usize) }
+        } else { 1 };
+        let next = a.line_prefix.last().copied().unwrap_or(0).saturating_add(rows);
+        a.line_prefix.push(next);
+    }
     a.stats = format!(
         "{} functions, {} instructions, {} strings, {} imports",
         a.functions.len(),
@@ -2220,11 +2234,9 @@ fn build_lines(bin: &Binary, a: &Analysis) -> Vec<Line> {
                 continue;
             }
             let mut p = addr;
+            let chunk_limit = (u32::MAX as u64 / 32) * 32;
             while p < run_end {
-                // Keep unknown-byte listing rows compact on large images: each
-                // row represents a naturally aligned 32-byte window instead of
-                // creating one line for every 16 bytes across the whole segment.
-                let n = (32 - (p % 32)).min(run_end - p);
+                let n = (run_end - p).min(chunk_limit);
                 lines.push(Line { addr: p, kind: LineKind::Bytes, len: n as u32 });
                 p += n;
             }
@@ -2236,6 +2248,28 @@ fn build_lines(bin: &Binary, a: &Analysis) -> Vec<Line> {
 }
 
 impl Analysis {
+    pub fn line_count(&self) -> usize {
+        self.line_prefix.last().copied().unwrap_or(0)
+    }
+
+    /// Return one display row from the compact listing records.
+    pub fn line_at(&self, index: usize) -> Option<Line> {
+        let record = self.line_prefix.partition_point(|prefix| *prefix <= index).checked_sub(1)?;
+        let mut line = *self.lines.get(record)?;
+        if line.kind == LineKind::Bytes {
+            let row = index.checked_sub(*self.line_prefix.get(record)?)?;
+            let first = 32 - line.addr % 32;
+            let offset = if row == 0 { 0 } else {
+                first.checked_add(u64::try_from(row - 1).ok()?.checked_mul(32)?)?
+            };
+            if offset >= line.len as u64 { return None; }
+            let width = if row == 0 { first } else { 32 };
+            line.addr = line.addr.checked_add(offset)?;
+            line.len = (line.len as u64 - offset).min(width) as u32;
+        }
+        Some(line)
+    }
+
     pub fn function_containing(&self, a: u64) -> Option<&Function> {
         if let Some(f) = self.functions.get(&a) {
             return Some(f);
@@ -2256,8 +2290,16 @@ impl Analysis {
         while i < self.lines.len() && self.lines[i].addr == addr {
             match self.lines[i].kind {
                 LineKind::FuncStart | LineKind::Label | LineKind::Insn | LineKind::Str | LineKind::Ptr | LineKind::Data
-                | LineKind::Bytes | LineKind::Zeros => return i,
+                | LineKind::Bytes | LineKind::Zeros => return self.line_prefix[i],
                 _ => i += 1,
+            }
+        }
+        if let Some(i) = idx.checked_sub(1) {
+            if let Some(line) = self.lines.get(i).filter(|line| line.kind == LineKind::Bytes && addr < line.addr.saturating_add(line.len as u64)) {
+                let delta = addr.saturating_sub(line.addr);
+                let first = 32 - line.addr % 32;
+                let row = if delta < first { 0 } else { 1 + ((delta - first) / 32) as usize };
+                return self.line_prefix[i].saturating_add(row);
             }
         }
         // Inside an item: the previous content line.
@@ -2265,7 +2307,7 @@ impl Analysis {
         while j > 0 {
             let l = &self.lines[j];
             if l.addr <= addr && !matches!(l.kind, LineKind::Blank | LineKind::FuncEnd | LineKind::FuncSep) {
-                return j;
+                return self.line_prefix[j];
             }
             j -= 1;
         }

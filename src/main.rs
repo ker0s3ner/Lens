@@ -217,6 +217,8 @@ fn cli(args: &[String]) -> bool {
             "entry_point": det.main.as_ref().map(|(a, _)| *a).or(bin.entry),
             "functions": an.functions.len(),
             "instructions": an.insns.len(),
+            "listing_display_rows": an.line_count(),
+            "listing_records_compact": true,
             "basic_blocks": an.functions.values().map(|f| f.blocks.len()).sum::<usize>(),
             "noreturn_functions": an.functions.values().filter(|f| f.noreturn).count(),
             "forwarding_thunks": an.functions.values().filter(|f| f.thunk_target.is_some()).count(),

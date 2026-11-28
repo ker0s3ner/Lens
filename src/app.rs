@@ -1119,7 +1119,8 @@ impl LensApp {
         }
         let start = self.nav.cursor_line + 1;
         let State::Ready(l) = &mut self.state else { return };
-        let n = l.an.lines.len();
+        let n = l.an.line_count();
+        if n == 0 { return; }
         let mut found = None;
         for k in 0..n.min(3_000_000) {
             let i = (start + k) % n;
@@ -1130,7 +1131,8 @@ impl LensApp {
         }
         match found {
             Some(i) => {
-                let a = l.an.lines[i].addr;
+                let Some(line) = l.an.line_at(i) else { return };
+                let a = line.addr;
                 self.nav.cursor = a;
                 self.nav.cursor_line = i;
                 self.nav.scroll_to = Some(i);
@@ -1253,16 +1255,17 @@ impl LensApp {
             }
             return;
         }
-        let n = l.an.lines.len() as i64;
+        let n = l.an.line_count() as i64;
         if n == 0 {
             return;
         }
         let mut i = (self.nav.cursor_line as i64 + delta).clamp(0, n - 1);
-        while i > 0 && i < n - 1 && matches!(l.an.lines[i as usize].kind, LineKind::Blank | LineKind::FuncSep) {
+        while i > 0 && i < n - 1 && l.an.line_at(i as usize).is_some_and(|line| matches!(line.kind, LineKind::Blank | LineKind::FuncSep)) {
             i += delta.signum();
         }
         let i = i.clamp(0, n - 1) as usize;
-        let a = l.an.lines[i].addr;
+        let Some(line) = l.an.line_at(i) else { return };
+        let a = line.addr;
         self.nav.cursor_line = i;
         self.nav.cursor = a;
         self.nav.hex_scroll = true;
@@ -1416,7 +1419,7 @@ impl Loaded {
     }
 
     pub fn item_len(&self, line: usize) -> u64 {
-        self.an.lines.get(line).map(|l| l.len.max(1) as u64).unwrap_or(1)
+        self.an.line_at(line).map(|l| l.len.max(1) as u64).unwrap_or(1)
     }
 }
 
@@ -1541,7 +1544,7 @@ pub fn build_names(an: &Analysis, ann: &Annotations, det: &Detection, bin: &Bina
 }
 
 pub fn follow_target(l: &Loaded, addr: u64, line: usize) -> Option<u64> {
-    let ln = l.an.lines.get(line)?;
+    let ln = l.an.line_at(line)?;
     match ln.kind {
         LineKind::Insn => {
             let i = l.an.insns.get(&addr)?;
@@ -1554,7 +1557,7 @@ pub fn follow_target(l: &Loaded, addr: u64, line: usize) -> Option<u64> {
 
 /// Plain text of a listing line (for find).
 pub fn line_text(l: &mut Loaded, i: usize) -> String {
-    let ln = l.an.lines[i];
+    let Some(ln) = l.an.line_at(i) else { return String::new() };
     match ln.kind {
         LineKind::Insn => {
             let mut s = l
