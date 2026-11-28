@@ -46,6 +46,8 @@ pub struct DynamicEvent {
     pub api_stepped_over: bool,
     /// Return-register value captured after the analyst steps over a watched API call.
     pub return_value: Option<String>,
+    /// Conservative interpretation of an API's documented return convention.
+    pub return_outcome: Option<String>,
 }
 
 impl DynamicEvent {
@@ -65,7 +67,7 @@ impl DynamicEvent {
         } else {
             ("stop", "info")
         };
-        Self { id, category: category.into(), severity: severity.into(), address: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), api_stepped_over: false, return_value: None }
+        Self { id, category: category.into(), severity: severity.into(), address: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), api_stepped_over: false, return_value: None, return_outcome: None }
     }
 }
 
@@ -115,7 +117,7 @@ pub struct Dbg {
     next_event_id: u64,
     behavior_site_apis: HashMap<u64, String>,
     behavior_site_returns: HashMap<u64, u64>,
-    pending_api_return: Option<(u64, u64, Option<&'static str>)>,
+    pending_api_return: Option<(u64, u64, Option<&'static str>, String)>,
     argument_registers: Vec<String>,
     capture_string_arguments: bool,
     pub trace_enabled: bool,
@@ -381,6 +383,28 @@ fn abi_return_register(arch: crate::loader::Arch) -> Option<&'static str> {
         crate::loader::Arch::M68k => Some("d0"),
         crate::loader::Arch::Other => None,
     }
+}
+
+fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
+    let value = raw_value.trim().trim_start_matches('$');
+    let numeric = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .or_else(|| value.parse::<u64>().ok())?;
+    let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
+    let outcome = if name.starts_with("reg") {
+        if numeric == 0 { "reported success (status 0)" } else { "reported error (nonzero status)" }
+    } else if name.starts_with("nt") || name.starts_with("zw") {
+        if numeric & (1u64 << 31) == 0 { "reported NT success status" } else { "reported NT failure status" }
+    } else if matches!(name.as_str(), "urldownloadtofilew" | "urlopentostreamw") {
+        if numeric < 0x8000_0000 { "reported HRESULT success" } else { "reported HRESULT failure" }
+    } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle") {
+        if numeric == 0 { "reported false (API failure)" } else { "reported true" }
+    } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew") {
+        if numeric == 0 || numeric == u32::MAX as u64 || numeric == u64::MAX { "reported null/invalid handle" } else { "reported non-null handle" }
+    } else {
+        return None;
+    };
+    Some(outcome.to_string())
 }
 
 fn narrow_string_pointer(ty: &str) -> bool {
@@ -742,7 +766,7 @@ impl Dbg {
                 let register = crate::protos::find(api).filter(|prototype| prototype.ret.trim() != "void")
                     .and_then(|_| abi_return_register(self.stack_arch));
                 let event = self.dynamic_events.iter().rev().find(|event| event.address == Some(address))?;
-                Some((event.id, return_address, register))
+                Some((event.id, return_address, register, api.clone()))
             })
         } else {
             None
@@ -954,7 +978,7 @@ impl Dbg {
             Kind::Pc => {
                 if let Some(pc) = lines.iter().find_map(|l| parse_hex_after(l, "= ")) {
                     self.pc = Some(pc.wrapping_sub(self.slide));
-                    if self.pending_api_return.is_some_and(|(_, expected, _)| self.pc != Some(expected)) {
+                    if self.pending_api_return.as_ref().is_some_and(|(_, expected, _, _)| self.pc != Some(*expected)) {
                         self.pending_api_return = None;
                     }
                     if let Some(event) = self.dynamic_events.iter_mut().rev().find(|event| event.address.is_none()) {
@@ -999,14 +1023,15 @@ impl Dbg {
                     event.registers = self.regs.clone();
                     event.id
                 });
-                if let Some((pending_event_id, expected_pc, register)) = self.pending_api_return.take() {
+                if let Some((pending_event_id, expected_pc, register, api)) = self.pending_api_return.take() {
                     if self.pc == Some(expected_pc) {
                         if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == pending_event_id) {
                             event.api_stepped_over = true;
                             if let Some(register) = register {
                                 let value = self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register)).map(|(_, value)| value.clone());
                                 if let Some(value) = value {
-                                event.return_value = Some(value);
+                                    event.return_outcome = api_return_outcome(&api, &value);
+                                    event.return_value = Some(value);
                                 }
                             }
                         }
@@ -1442,7 +1467,7 @@ impl LensApp {
                                 let observed_calls = runtime_calls.iter().map(|(step, from, to, caller, callee, signals)| serde_json::json!({"step": step, "from": from, "to": to, "caller": caller, "callee": callee, "heuristic_signals": signals})).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
-                                    serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "return_value": event.return_value, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
+                                    serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
                                 }).collect::<Vec<_>>();
                                 let event_counts = ["high", "medium", "info"].into_iter().map(|severity| (severity, d.dynamic_events.iter().filter(|event| {
                                     effective_event_severity(event, &runtime_event_lookup) == severity
@@ -1538,12 +1563,12 @@ impl LensApp {
                         if ui.small_button("Copy debug events").clicked() { ui.ctx().copy_text(d.dynamic_events.iter().rev().map(|event| {
                             let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                             let arguments = format_runtime_arguments(&runtime_event_arguments(event, annotation, event_arch, &event_format));
-                            format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.message)
+                            format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.return_outcome.as_deref().unwrap_or(""), event.message)
                         }).collect::<Vec<_>>().join("\n")); }
                         if ui.small_button("Copy events JSON").clicked() {
                             let value = d.dynamic_events.iter().map(|event| {
                                 let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
-                                serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "return_value": event.return_value, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
+                                serde_json::json!({"category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
                             }).collect::<Vec<_>>();
                             ui.ctx().copy_text(serde_json::to_string_pretty(&value).unwrap_or_default());
                         }
@@ -1559,7 +1584,7 @@ impl LensApp {
                             let signals = annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| format!(" · {}", annotation.signals.join(", "))).unwrap_or_default();
                             let category = runtime_event_category(event, annotation);
                             let severity = effective_event_severity(event, &runtime_event_lookup);
-                            let call_result = event.return_value.as_deref().map(|value| format!(" · return {value}"))
+                            let call_result = event.return_value.as_deref().map(|value| format!(" · return {value}{}", event.return_outcome.as_deref().map(|outcome| format!(" ({outcome})")).unwrap_or_default()))
                                 .or_else(|| event.api_stepped_over.then(|| " · stepped over".to_string())).unwrap_or_default();
                             let label = format!("{} · {}{}{}{}{}{} · {}", severity.to_ascii_uppercase(), category, event.address.map(|address| format!(" · {address:016X}")).unwrap_or_default(), function, api, signals, call_result, event.message);
                             let color = match severity { "high" => p.edge_not, "medium" => p.comment, _ => p.muted };
