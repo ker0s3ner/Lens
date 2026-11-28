@@ -1,3 +1,20 @@
+# Lens 0.6.524 — Fourier
+
+- Add native debugger controls for stepping 1, 10, 100, or 1,000 instructions.
+- Run counted steps asynchronously across UI frames so long step requests do not freeze the debugger window.
+- Show completed and requested step counts while a batch is running.
+- Record a completion event when a counted step request finishes.
+- Cancel the remaining batch and record the stopping signal when execution is interrupted.
+- Validate step counts and reject requests outside the supported 1–1,000 range.
+- Add a child-input field and Send line action for interactive native programs.
+- Deliver stdin writes on a background thread instead of blocking debugger rendering.
+- Bound the pending input queue to 32 lines and report queue saturation.
+- Reject input lines longer than 4 KiB before queuing them.
+- Add Close stdin to send EOF to programs waiting for input completion.
+- Surface asynchronous stdin write errors in the debugger UI.
+- Carry forward the last complete weighted parity audit, 41.8% from 0.6.514. Builds 0.6.515–0.6.524 remain unscored; 50% remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.523 — Fourier
 
 - Lift VEX scalar single- and double-precision add, subtract, multiply, and divide from both source operands.
