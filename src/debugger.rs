@@ -43,6 +43,7 @@ pub struct DynamicEvent {
     /// Stack words captured before a watched API call, in ascending address order.
     pub stack_words: Vec<String>,
     pub string_arguments: Vec<(String, String)>,
+    pub api_stepped_over: bool,
     /// Return-register value captured after the analyst steps over a watched API call.
     pub return_value: Option<String>,
 }
@@ -64,7 +65,7 @@ impl DynamicEvent {
         } else {
             ("stop", "info")
         };
-        Self { id, category: category.into(), severity: severity.into(), address: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), return_value: None }
+        Self { id, category: category.into(), severity: severity.into(), address: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), api_stepped_over: false, return_value: None }
     }
 }
 
@@ -114,7 +115,7 @@ pub struct Dbg {
     next_event_id: u64,
     behavior_site_apis: HashMap<u64, String>,
     behavior_site_returns: HashMap<u64, u64>,
-    pending_api_return: Option<(u64, u64)>,
+    pending_api_return: Option<(u64, u64, Option<&'static str>)>,
     argument_registers: Vec<String>,
     capture_string_arguments: bool,
     pub trace_enabled: bool,
@@ -346,7 +347,7 @@ fn runtime_event_category<'a>(event: &'a DynamicEvent, annotation: Option<&'a Ru
 
 fn api_call_state(event: &DynamicEvent, annotation: Option<&RuntimeEventAnnotation>) -> Option<&'static str> {
     annotation.filter(|annotation| !annotation.api_signals.is_empty())?;
-    Some(if event.return_value.is_some() { "stepped_over_api_call" } else { "stopped_before_api_call" })
+    Some(if event.api_stepped_over { "stepped_over_api_call" } else { "stopped_before_api_call" })
 }
 
 #[derive(Clone)]
@@ -737,8 +738,11 @@ impl Dbg {
         self.pending_api_return = if cmd == "thread step-inst-over" {
             self.pc.and_then(|address| {
                 let return_address = *self.behavior_site_returns.get(&address)?;
+                let api = self.behavior_site_apis.get(&address)?;
+                let register = crate::protos::find(api).filter(|prototype| prototype.ret.trim() != "void")
+                    .and_then(|_| abi_return_register(self.stack_arch));
                 let event = self.dynamic_events.iter().rev().find(|event| event.address == Some(address))?;
-                Some((event.id, return_address))
+                Some((event.id, return_address, register))
             })
         } else {
             None
@@ -950,7 +954,7 @@ impl Dbg {
             Kind::Pc => {
                 if let Some(pc) = lines.iter().find_map(|l| parse_hex_after(l, "= ")) {
                     self.pc = Some(pc.wrapping_sub(self.slide));
-                    if self.pending_api_return.is_some_and(|(_, expected)| self.pc != Some(expected)) {
+                    if self.pending_api_return.is_some_and(|(_, expected, _)| self.pc != Some(expected)) {
                         self.pending_api_return = None;
                     }
                     if let Some(event) = self.dynamic_events.iter_mut().rev().find(|event| event.address.is_none()) {
@@ -995,12 +999,15 @@ impl Dbg {
                     event.registers = self.regs.clone();
                     event.id
                 });
-                if let Some((pending_event_id, expected_pc)) = self.pending_api_return.take() {
+                if let Some((pending_event_id, expected_pc, register)) = self.pending_api_return.take() {
                     if self.pc == Some(expected_pc) {
-                        if let Some(register) = abi_return_register(self.stack_arch) {
-                            let value = self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register)).map(|(_, value)| value.clone());
-                            if let (Some(value), Some(event)) = (value, self.dynamic_events.iter_mut().find(|event| event.id == pending_event_id)) {
+                        if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == pending_event_id) {
+                            event.api_stepped_over = true;
+                            if let Some(register) = register {
+                                let value = self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register)).map(|(_, value)| value.clone());
+                                if let Some(value) = value {
                                 event.return_value = Some(value);
+                                }
                             }
                         }
                     }
@@ -1552,8 +1559,9 @@ impl LensApp {
                             let signals = annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| format!(" · {}", annotation.signals.join(", "))).unwrap_or_default();
                             let category = runtime_event_category(event, annotation);
                             let severity = effective_event_severity(event, &runtime_event_lookup);
-                            let return_value = event.return_value.as_deref().map(|value| format!(" · return {value}")).unwrap_or_default();
-                            let label = format!("{} · {}{}{}{}{}{} · {}", severity.to_ascii_uppercase(), category, event.address.map(|address| format!(" · {address:016X}")).unwrap_or_default(), function, api, signals, return_value, event.message);
+                            let call_result = event.return_value.as_deref().map(|value| format!(" · return {value}"))
+                                .or_else(|| event.api_stepped_over.then(|| " · stepped over".to_string())).unwrap_or_default();
+                            let label = format!("{} · {}{}{}{}{}{} · {}", severity.to_ascii_uppercase(), category, event.address.map(|address| format!(" · {address:016X}")).unwrap_or_default(), function, api, signals, call_result, event.message);
                             let color = match severity { "high" => p.edge_not, "medium" => p.comment, _ => p.muted };
                             if let Some(address) = event.address.filter(|address| bin.as_ref().is_some_and(|binary| binary.is_mapped(*address))) {
                                 if ui.add(egui::Button::new(RichText::new(label).small().color(color))).clicked() { goto = Some(address); }
@@ -1564,7 +1572,7 @@ impl LensApp {
                             if !arguments.is_empty() {
                                 ui.label(RichText::new(format!("   Args: {}", format_runtime_arguments(&arguments))).small().monospace().color(p.muted));
                             }
-                            if event.return_value.is_none() && api_call_state(event, annotation) == Some("stopped_before_api_call")
+                            if !event.api_stepped_over && api_call_state(event, annotation) == Some("stopped_before_api_call")
                                 && event.address == d.pc && d.state == RunState::Stopped {
                                 ui.label(RichText::new("   Step over the call to capture its return register.").small().color(p.faint));
                             }
