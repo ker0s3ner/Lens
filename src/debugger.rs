@@ -1530,8 +1530,8 @@ impl LensApp {
                                     let color = match severity { "high" => p.edge_not, "medium" => p.comment, _ => p.muted };
                                     let category = runtime_event_category(event, annotation);
                                     let api = annotation.and_then(|annotation| annotation.api.as_deref());
-                                    let event_label = api.map(|api| format!("{category}: {api}"))
-                                        .unwrap_or_else(|| format!("{category}: {}", event.message));
+                                    let event_label = api.map(|api| format!("{} · {category}: {api}", severity.to_ascii_uppercase()))
+                                        .unwrap_or_else(|| format!("{} · {category}: {}", severity.to_ascii_uppercase(), event.message));
                                     let event_label = if event_label.chars().count() > 54 {
                                         format!("{}…", event_label.chars().take(53).collect::<String>())
                                     } else { event_label };

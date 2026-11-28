@@ -144,7 +144,7 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - Dynamic-trace JSON includes per-signal observation counts for prioritizing repeated behavior categories.
 - Dynamic-trace JSON also includes hit-weighted signal counts, separating breadth from repeated execution intensity.
 - Structured dynamic-trace JSON now carries a bounded list of LLDB stop/exit events alongside instruction records.
-- Unreleased after 0.6.518: JSON trace records now list stable IDs for runtime events at that step; the matching event objects carry those IDs for direct joins.
+- Unreleased after 0.6.518: JSON trace records now list stable IDs for runtime events at that step; the matching event objects carry those IDs for direct joins. Inline trace badges show severity as text as well as color.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.
 - Recent debug events can be copied as a compact runtime handoff.
