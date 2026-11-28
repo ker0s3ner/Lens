@@ -4,6 +4,8 @@ Lens is a Rust and egui desktop workbench for inspecting executable files, follo
 
 Latest GitHub build: **0.6.521 — Fourier**. The release compacts unexplored large-file listings and expands structured switch output and Windows process/thread malware triage. Read What's New in the app, the [0.6.521 release page](docs/release-0.6.521.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
+Unreleased: the Map view's treemap layout avoids repeated aggregate scans when arranging large function sets. This is an incremental responsiveness improvement and is not a new release.
+
 ## IDA Pro parity status
 
 The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.521 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.

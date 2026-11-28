@@ -1265,16 +1265,31 @@ fn squarify(items: &[(usize, f64)], rect: Rect) -> Vec<(usize, Rect)> {
     let mut out = vec![];
     let mut rest = items;
     let mut r = rect;
-    let worst = |row: &[(usize, f64)], side: f64| -> f64 {
-        let s: f64 = row.iter().map(|x| x.1).sum();
-        let mx = row.iter().map(|x| x.1).fold(0.0, f64::max);
-        let mn = row.iter().map(|x| x.1).fold(f64::MAX, f64::min);
-        ((side * side * mx) / (s * s)).max((s * s) / (side * side * mn))
-    };
     while !rest.is_empty() {
         let side = (r.width().min(r.height()) as f64).max(1.0);
+        // The greedy row check evaluates progressively longer prefixes. Cache
+        // their aggregates once per row so large function maps don't rescan
+        // the same prefixes quadratically while laying out up to 8,000 items.
+        let mut sums = Vec::with_capacity(rest.len());
+        let mut maxima = Vec::with_capacity(rest.len());
+        let mut minima = Vec::with_capacity(rest.len());
+        let (mut sum, mut maximum, mut minimum) = (0.0f64, 0.0f64, f64::MAX);
+        for (_, area) in rest {
+            sum += *area;
+            maximum = maximum.max(*area);
+            minimum = minimum.min(*area);
+            sums.push(sum);
+            maxima.push(maximum);
+            minima.push(minimum);
+        }
+        let worst = |count: usize| -> f64 {
+            let s = sums[count - 1];
+            let mx = maxima[count - 1];
+            let mn = minima[count - 1];
+            ((side * side * mx) / (s * s)).max((s * s) / (side * side * mn))
+        };
         let mut n = 1;
-        while n < rest.len() && worst(&rest[..n + 1], side) <= worst(&rest[..n], side) {
+        while n < rest.len() && worst(n + 1) <= worst(n) {
             n += 1;
         }
         let row = &rest[..n];
@@ -1303,7 +1318,6 @@ fn squarify(items: &[(usize, f64)], rect: Rect) -> Vec<(usize, Rect)> {
             break;
         }
     }
-    let _ = HashSet::<u8>::new();
     out
 }
 
