@@ -39,6 +39,9 @@ struct NativeSession {
     output: Arc<Mutex<String>>,
     stop_reason: Option<String>,
     stop_signal: Option<libc::c_int>,
+    step_remaining: u32,
+    step_target: u32,
+    step_completed: u32,
     event_sequence: u64,
     events: VecDeque<String>,
 }
@@ -167,6 +170,9 @@ impl NativeSession {
     }
 
     fn record_exit(&mut self, status: i32) {
+        self.step_remaining = 0;
+        self.step_target = 0;
+        self.step_completed = 0;
         let status = ExitStatus::from_raw(status);
         let event = if let Some(code) = status.code() {
             format!("Process exited with code {code}")
@@ -255,6 +261,9 @@ impl NativeSession {
             output,
             stop_reason: None,
             stop_signal: None,
+            step_remaining: 0,
+            step_target: 0,
+            step_completed: 0,
             event_sequence: 0,
             events: VecDeque::new(),
         };
@@ -278,7 +287,48 @@ impl NativeSession {
             };
             if result > 0 {
                 if libc::WIFSTOPPED(status) {
-                    self.record_stop(libc::WSTOPSIG(status));
+                    let signal = libc::WSTOPSIG(status);
+                    if self.step_remaining > 0 && signal == libc::SIGTRAP {
+                        self.step_completed = self.step_completed.saturating_add(1);
+                        self.step_remaining -= 1;
+                        if self.step_remaining > 0 {
+                            match trace_step(self.child.id() as libc::pid_t, 0) {
+                                Ok(()) => {
+                                    self.stop_signal = None;
+                                    self.state = State::Running;
+                                    return Ok(());
+                                }
+                                Err(error) => {
+                                    let completed = self.step_completed;
+                                    let target = self.step_target;
+                                    self.step_remaining = 0;
+                                    self.step_target = 0;
+                                    self.step_completed = 0;
+                                    self.record_stop(signal);
+                                    self.record_event(format!("Step sequence stopped after {completed} of {target} steps: {error}"));
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        let completed = self.step_completed;
+                        let target = self.step_target;
+                        self.step_remaining = 0;
+                        self.step_target = 0;
+                        self.step_completed = 0;
+                        self.record_stop(signal);
+                        self.record_event(format!("Completed {completed} of {target} requested single steps"));
+                    } else {
+                        let completed = self.step_completed;
+                        let target = self.step_target;
+                        let interrupted = self.step_remaining > 0;
+                        self.step_remaining = 0;
+                        self.step_target = 0;
+                        self.step_completed = 0;
+                        self.record_stop(signal);
+                        if interrupted {
+                            self.record_event(format!("Step sequence interrupted by signal {signal} after {completed} of {target} steps"));
+                        }
+                    }
                     return Ok(());
                 }
                 if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
@@ -373,13 +423,24 @@ impl NativeSession {
         }
     }
 
-    fn step(&mut self) -> io::Result<()> {
+    fn step(&mut self, count: u32) -> io::Result<()> {
         self.poll()?;
         if !self.live() || !self.traced || self.state != State::Paused {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "single-step requires a paused native trace session"));
         }
+        if !(1..=1000).contains(&count) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "single-step count must be between 1 and 1000"));
+        }
         let signal = self.stop_signal.filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP)).unwrap_or(0);
-        trace_step(self.child.id() as libc::pid_t, signal)?;
+        if let Err(error) = trace_step(self.child.id() as libc::pid_t, signal) {
+            self.step_remaining = 0;
+            self.step_target = 0;
+            self.step_completed = 0;
+            return Err(error);
+        }
+        self.step_remaining = count;
+        self.step_target = count;
+        self.step_completed = 0;
         self.stop_signal = None;
         self.state = State::Running;
         Ok(())
@@ -576,8 +637,16 @@ impl LensApp {
                 }
                 ui.horizontal(|ui| {
                     ui.label(if paused { "Paused" } else { "Running" });
-                    if paused && session.traced && ui.button("Step instruction").clicked() {
-                        result = session.step();
+                    if paused && session.traced {
+                        for count in [1, 10, 100, 1000] {
+                            let label = if count == 1 { "Step 1".to_string() } else { format!("Step {count}") };
+                            if ui.button(label).on_hover_text(format!("Execute up to {count} single-instruction steps without blocking the debugger UI.")).clicked() {
+                                result = session.step(count);
+                            }
+                        }
+                    }
+                    if session.step_remaining > 0 {
+                        ui.label(format!("Stepping {}/{}", session.step_completed, session.step_target));
                     }
                     if paused && ui.button("Resume").clicked() {
                         result = session.resume();
