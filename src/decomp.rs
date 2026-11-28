@@ -2471,7 +2471,9 @@ impl<'a> Dc<'a> {
                 // destination, while operands 1 and 2 are the actual inputs.
                 // Reusing the legacy two-operand path would read the previous
                 // destination value and silently drop the final source.
-                Mnemonic::Vaddps | Mnemonic::Vaddpd | Mnemonic::Vsubps | Mnemonic::Vsubpd
+                Mnemonic::Vaddss | Mnemonic::Vaddsd | Mnemonic::Vsubss | Mnemonic::Vsubsd
+                | Mnemonic::Vmulss | Mnemonic::Vmulsd | Mnemonic::Vdivss | Mnemonic::Vdivsd
+                | Mnemonic::Vaddps | Mnemonic::Vaddpd | Mnemonic::Vsubps | Mnemonic::Vsubpd
                 | Mnemonic::Vmulps | Mnemonic::Vmulpd | Mnemonic::Vdivps | Mnemonic::Vdivpd
                 | Mnemonic::Vminss | Mnemonic::Vminsd | Mnemonic::Vminps | Mnemonic::Vminpd
                 | Mnemonic::Vmaxss | Mnemonic::Vmaxsd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd
@@ -2479,9 +2481,9 @@ impl<'a> Dc<'a> {
                     let a = self.read_op(&mut st, ins, 1);
                     let b = self.read_op(&mut st, ins, 2);
                     let r = match m {
-                        Mnemonic::Vaddps | Mnemonic::Vaddpd => bin("+", a, b),
-                        Mnemonic::Vsubps | Mnemonic::Vsubpd => bin("-", a, b),
-                        Mnemonic::Vmulps | Mnemonic::Vmulpd => bin("*", a, b),
+                        Mnemonic::Vaddss | Mnemonic::Vaddsd | Mnemonic::Vaddps | Mnemonic::Vaddpd => bin("+", a, b),
+                        Mnemonic::Vsubss | Mnemonic::Vsubsd | Mnemonic::Vsubps | Mnemonic::Vsubpd => bin("-", a, b),
+                        Mnemonic::Vmulss | Mnemonic::Vmulsd | Mnemonic::Vmulps | Mnemonic::Vmulpd => bin("*", a, b),
                         Mnemonic::Vminss | Mnemonic::Vminsd | Mnemonic::Vminps | Mnemonic::Vminpd => Ex::Call(Box::new(var("fmin")), vec![a, b]),
                         Mnemonic::Vmaxss | Mnemonic::Vmaxsd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd => Ex::Call(Box::new(var("fmax")), vec![a, b]),
                         _ => bin("/", a, b),
@@ -3882,9 +3884,11 @@ fn decompile_inner(
             let Some((ins, _)) = decode_at(bin, *addr) else { continue };
             let ty = match ins.mnemonic() {
                 Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss
-                | Mnemonic::Movss | Mnemonic::Cvtsi2ss | Mnemonic::Cvtss2sd => "float",
+                | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss
+                | Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Cvtsi2ss | Mnemonic::Cvtss2sd => "float",
                 Mnemonic::Addsd | Mnemonic::Subsd | Mnemonic::Mulsd | Mnemonic::Divsd
-                | Mnemonic::Movsd | Mnemonic::Cvtsi2sd | Mnemonic::Cvtsd2ss => "double",
+                | Mnemonic::Vaddsd | Mnemonic::Vsubsd | Mnemonic::Vmulsd | Mnemonic::Vdivsd
+                | Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Cvtsi2sd | Mnemonic::Cvtsd2ss => "double",
                 Mnemonic::Addps | Mnemonic::Subps | Mnemonic::Mulps | Mnemonic::Divps
                 | Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Paddd | Mnemonic::Psubd => "__m128",
                 Mnemonic::Vaddps | Mnemonic::Vsubps | Mnemonic::Vmulps | Mnemonic::Vdivps
