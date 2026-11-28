@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest GitHub build: **0.6.524 — Fourier**. It adds counted asynchronous native-debugger stepping and bounded interactive child stdin. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.524 release page](docs/release-0.6.524.html), or the [complete GitHub Pages release archive](docs/releases.html).
+Latest published GitHub build: **0.6.524 — Fourier**. Candidate 0.6.525 on `main` improves decompiler type recovery for arithmetic, pointers, and comparison results. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.524 release page](docs/release-0.6.524.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
 Release 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
 
@@ -10,9 +10,11 @@ Release 0.6.523 adds VEX scalar arithmetic, moves, conversions, comparisons, squ
 
 Release 0.6.524 was built and published by GitHub Actions after the release gates passed. Apple Silicon artifact SHA-256: `8766eb6eddf4d6eca0e99fab05e922e566ebc2664e5b496a4d1869106536f4fe`. No local app build or installation was performed.
 
+Candidate 0.6.525 changes are on `main`; GitHub CI is pending. It has not been packaged or installed locally.
+
 ## IDA Pro parity status
 
-The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.523 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
+The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.524 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
 
 ## What it can do
 

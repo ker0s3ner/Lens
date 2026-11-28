@@ -1,3 +1,21 @@
+# Lens 0.6.525 — Fourier
+
+- Preserve recovered scalar types through addition and subtraction when operands have compatible known types.
+- Preserve scalar types through multiplication, division, and remainder instead of dropping the type after the first operation.
+- Carry types through bitwise AND, OR, and XOR expressions.
+- Keep the left operand type through signed and unsigned shift expressions when the shift count is known integral.
+- Resolve scalar typedef chains before deciding whether an expression can safely inherit a type.
+- Recognize common fixed-width, C, Windows, and character scalar spellings during expression type propagation.
+- Preserve pointer types through addition and subtraction by an integer offset.
+- Recover pointer type for commuted integer-plus-pointer expressions.
+- Propagate scalar types through unary plus, minus, and bitwise complement.
+- Infer integer result types for comparisons, equality checks, and logical operators.
+- Infer integer results for logical-not expressions and use those results for local and return type recovery.
+- Preserve equivalent types across conditional branches when only const, volatile, or restrict qualifiers differ.
+- Leave mixed-width scalar arithmetic untyped when the usual conversion cannot be resolved safely.
+- Carry forward the last complete weighted parity audit, 41.8% from 0.6.514. Builds 0.6.515–0.6.525 remain unscored; 50% remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.524 — Fourier
 
 - Add native debugger controls for stepping 1, 10, 100, or 1,000 instructions.
