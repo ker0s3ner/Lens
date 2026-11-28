@@ -1,3 +1,21 @@
+# Lens 0.6.521 — Fourier
+
+- Recover simple MSVC PE vftable class names from validated x86 absolute-VA and x64 image-relative RTTI records.
+- Store unexplored listing bytes as compact ranges instead of allocating one analysis line for every display row.
+- Materialize naturally aligned 32-byte byte rows only when the listing UI requests them.
+- Report virtual listing display-row counts separately from compact physical listing records in CLI JSON.
+- Search listing text and values over compact records and skip virtual rows that contain no searchable text.
+- Structure jump-table switches when every case returns, even without a shared continuation block.
+- Add typed Toolhelp and PSAPI process, thread, and module enumeration interfaces.
+- Add typed Windows thread-open, suspend, resume, context, and ID query interfaces.
+- Flag process/thread/module enumeration and native system-information queries as separate static and dynamic triage categories.
+- Symbolize Toolhelp snapshot combinations, OpenProcess/OpenThread access rights, remote memory protections, and remote-thread flags.
+- Decode native system, process, and virtual-memory information classes in runtime arguments.
+- Describe enumeration BOOL results, snapshot/thread handle results, and SuspendThread/ResumeThread prior suspend counts while preserving raw values.
+- Record the 100 MiB file-backed plus 128 MiB virtual-zero benchmark at 3.576 seconds and 212.82 MiB peak RSS on GitHub Actions.
+- Carry forward the last complete weighted parity audit, 41.8% from 0.6.514. Builds 0.6.515–0.6.521 remain unscored; 50% remains unmet.
+- GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.
+
 # Lens 0.6.520 — Fourier
 
 - Import global PDB data names and declared type spellings from both global and module symbol streams.

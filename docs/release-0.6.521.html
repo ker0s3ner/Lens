@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.521 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">Lens release</p><h1>0.6.521 — Fourier</h1><p class="lead">Compact large-file listings, structured switches, and expanded Windows behavior triage.</p><ul>
+<li>Recover simple MSVC PE vftable names from validated x86 absolute-VA and x64 image-relative RTTI structures.</li>
+<li>Store unexplored byte spans compactly and materialize naturally aligned 32-byte listing rows only when displayed.</li>
+<li>Report virtual listing row counts separately from compact physical records in CLI JSON.</li>
+<li>Search listing and value text over compact analysis records, skipping virtual rows with no searchable text.</li>
+<li>Structure jump-table switches whose standalone cases all return without requiring a shared continuation.</li>
+<li>Add typed Toolhelp and PSAPI process, thread, and module enumeration APIs.</li>
+<li>Add typed Windows thread open, suspend, resume, context, and ID APIs.</li>
+<li>Separate process/thread enumeration and native system-information queries in static and dynamic triage.</li>
+<li>Symbolize Toolhelp snapshot flags, process/thread access masks, remote-memory protections, and remote-thread flags.</li>
+<li>Decode native system, process, and virtual-memory information classes in runtime arguments.</li>
+<li>Interpret enumeration BOOLs, snapshot/thread handles, and suspend counts while retaining raw return values.</li>
+<li>Record the GitHub 100 MiB file-backed plus 128 MiB virtual-zero benchmark: 3.576 seconds, 212.82 MiB peak RSS.</li>
+<li>Carry forward the last full weighted audit, 41.8% at 0.6.514; 0.6.515–0.6.521 remain unscored and the 50% target remains unmet.</li>
+</ul><p>GitHub Actions builds and publishes the Apple Silicon artifact; no local app build or installation was performed.</p><p><a href="whats-new.html">What's New</a> · <a href="releases.html">Release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.521">GitHub release</a></p></main></body></html>

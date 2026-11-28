@@ -2,11 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest GitHub build: **0.6.520 — Fourier**. The release extends PDB global type recovery into data analysis and pseudocode, and adds Windows and Unix API return summaries to dynamic events. Read What's New in the app, the [0.6.520 release page](docs/release-0.6.520.html), or the [complete GitHub Pages release archive](docs/releases.html).
+Latest GitHub build: **0.6.521 — Fourier**. The release compacts unexplored large-file listings and expands structured switch output and Windows process/thread malware triage. Read What's New in the app, the [0.6.521 release page](docs/release-0.6.521.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
 ## IDA Pro parity status
 
-The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.520 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
+The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.521 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, attach/remote debugging remains LLDB-based, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
 
 ## What it can do
 
@@ -152,14 +152,12 @@ The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; 
 - 0.6.520: PDB global types seed pseudocode type inference, allowing local assignments and dereferences to inherit global pointer and record types.
 - 0.6.520: dynamic summaries distinguish Registry status calls, registration atoms/handles, and BOOL APIs by their return conventions.
 - 0.6.520: dynamic return summaries recognize Unix descriptor, `mmap`, allocation, process-creation, I/O byte-count, and zero-status conventions after step-over.
-- Unreleased after 0.6.520: name simple MSVC PE vftables from structurally validated Complete Object Locators and type descriptors; unsupported decorated type names remain unnamed.
-- Unreleased after 0.6.520: keep unexplored byte spans as compact listing ranges and materialize 32-byte display rows only when the UI requests them; CLI JSON reports display-row count separately.
-- Unreleased after 0.6.520: listing/value search walks compact analysis records and skips non-searchable byte rows instead of scanning every virtual display row.
-- Unreleased after 0.6.520: structure jump-table switches whose case blocks all return, without requiring a shared continuation block.
-- Unreleased after 0.6.520: add typed Windows process/thread/module enumeration and thread-control APIs with dedicated triage categories; watched BOOL results, snapshot/thread handles, and suspend counts retain API-specific outcome labels.
-- Unreleased after 0.6.520: decode Toolhelp snapshot flags, OpenProcess access rights, remote memory allocation/protection flags, and remote-thread creation flags in triage arguments.
-- Unreleased after 0.6.520: flag native Windows system-information queries separately and symbolize process, module, handle, and process-debug information classes in runtime arguments.
-- Unreleased after 0.6.520: decode OpenThread access masks and show SuspendThread/ResumeThread previous suspend counts or their failure sentinel.
+- 0.6.521: recover simple MSVC PE vftable class names from validated x86/x64 RTTI structures.
+- 0.6.521: store unexplored bytes as compact listing ranges; materialize aligned rows on demand and expose display-row counts separately in CLI JSON.
+- 0.6.521: search listing/value text over compact records, skipping virtual rows with no searchable text.
+- 0.6.521: structure jump-table switches when all standalone cases return without a shared continuation.
+- 0.6.521: add typed Windows process/thread/module enumeration and thread-control APIs, with static/dynamic triage categories.
+- 0.6.521: symbolize Toolhelp snapshot flags, process/thread access rights, remote memory protections, remote-thread flags, and native information classes; describe BOOL, handle, and suspend-count outcomes.
 - Trace JSON includes explicit event count and capacity fields so consumers can detect bounded-history truncation.
 - The debugger shows the four most recent captured stop/exit events below the trace triage panel.
 - Recent debug events can be copied as a compact runtime handoff.
