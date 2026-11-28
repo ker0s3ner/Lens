@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.517 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">Lens release</p><h1>0.6.517 — Fourier</h1><p class="lead">Deeper debug-type recovery, faster call graphs, and clearer live behavior triage.</p><ul>
+<li>Recover fixed PDB arrays of structs, unions, enums, pointers, and nested arrays using validated element sizes.</li>
+<li>Import DWARF C++ class layouts and known non-virtual base subobjects at their recorded offsets.</li>
+<li>Preserve multidimensional DWARF array order and signed lower bounds, and calculate checked array-member sizes.</li>
+<li>Add 18 typed Windows registry, service-control, and WinHTTP prototypes for decompiler and runtime argument recovery.</li>
+<li>Validate debugger process IDs and local/remote endpoints before starting LLDB.</li>
+<li>Preview bounded Windows UTF-16 runtime arguments from <code>wchar_t*</code>, <code>char16_t*</code>, and <code>uint16_t*</code> pointers.</li>
+<li>Release debugger terminal descriptors automatically when setup or process launch fails.</li>
+<li>Index caller, callee, and switch adjacency during analysis so bounded call-graph expansion avoids rescanning instructions and xrefs.</li>
+<li>Draw visible call-graph curves and arrowheads without allocating temporary point vectors for each edge and frame.</li>
+<li>Infer a function's return type from consistent typed expressions when no prototype exists; pointer returns can include null exit paths.</li>
+<li>Expand the large-file fixture to 100 MiB of file-backed data plus 128 MiB of virtual zero-fill. GitHub measured 3.373 seconds and 212.80 MiB peak RSS on this synthetic fixture.</li>
+<li>Group Windows service start/delete and driver-loading calls as persistence, and include native registry enumeration/deletion in registry events.</li>
+<li>Carry forward the last full weighted audit, 41.8% at 0.6.514. Builds 0.6.515–0.6.517 await a fresh category audit; the 50% target remains unmet.</li>
+</ul><p>Built by GitHub Actions. SHA-256: <code>138f690b75d293e7d283dc6ab90e0d602c83b83688078ba3725b6c77997fdf13</code>. No local app build or installation was performed.</p><p><a href="whats-new.html">What's New</a> · <a href="releases.html">Release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.517">GitHub release</a></p></main></body></html>
