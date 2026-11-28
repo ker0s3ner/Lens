@@ -1514,7 +1514,7 @@ impl LensApp {
                         let first_step = d.trace_total_steps.saturating_sub(d.trace.len() as u64);
                         for (offset, address) in d.trace.iter().enumerate().rev().take(16) {
                             let step = first_step.saturating_add(offset as u64);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(format!("{:06}", step.saturating_add(1))).monospace().small().color(p.faint));
                                 if ui.small_button(format!("{address:016X}")).clicked() { goto = Some(*address); }
                                 for event in d.dynamic_events.iter().filter(|event| event.trace_step == Some(step)) {
