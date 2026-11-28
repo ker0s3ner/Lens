@@ -389,10 +389,17 @@ HANDLE GetProcessHeap(void); BOOL IsDebuggerPresent(void); DWORD WaitForSingleOb
 LONG RegCreateKeyExW(void *key, const uint16_t *subkey, DWORD reserved, const uint16_t *class_name, DWORD options, DWORD access, void *security, void **result, DWORD *disposition);
 LONG RegSetValueExW(void *key, const uint16_t *value, DWORD reserved, DWORD type, const uint8_t *data, DWORD size); LONG RegQueryValueExW(void *key, const uint16_t *value, DWORD *reserved, DWORD *type, uint8_t *data, DWORD *size);
 LONG RegDeleteValueW(void *key, const uint16_t *value); LONG RegDeleteKeyW(void *key, const uint16_t *subkey); LONG RegDeleteTreeW(void *key, const uint16_t *subkey);
+LONG RegCloseKey(void *key); LONG RegEnumKeyExW(void *key, DWORD index, uint16_t *name, DWORD *name_length, DWORD *reserved, uint16_t *class_name, DWORD *class_length, uint64_t *last_write_time);
+LONG RegEnumValueW(void *key, DWORD index, uint16_t *value_name, DWORD *value_name_length, DWORD *reserved, DWORD *type, uint8_t *data, DWORD *data_size);
+LONG RegGetValueW(void *key, LPCWSTR subkey, LPCWSTR value_name, DWORD flags, DWORD *type, void *data, DWORD *data_size);
 void *OpenSCManagerW(const uint16_t *machine, const uint16_t *database, DWORD access);
+void *OpenServiceW(void *manager, const uint16_t *service_name, DWORD access);
 void *CreateServiceW(void *manager, const uint16_t *name, const uint16_t *display_name, DWORD access, DWORD service_type, DWORD start_type, DWORD error_control, const uint16_t *path, const uint16_t *group, DWORD *tag, const uint16_t *dependencies, const uint16_t *account, const uint16_t *password);
 BOOL StartServiceW(void *service, DWORD argc, const uint16_t **argv); BOOL ChangeServiceConfigW(void *service, DWORD service_type, DWORD start_type, DWORD error_control, const uint16_t *path, const uint16_t *group, DWORD *tag, const uint16_t *dependencies, const uint16_t *account, const uint16_t *password, const uint16_t *display_name);
 BOOL DeleteService(void *service); BOOL CloseServiceHandle(void *service);
+BOOL ControlService(void *service, DWORD control, void *status); BOOL QueryServiceConfigW(void *service, void *config, DWORD size, DWORD *needed);
+BOOL QueryServiceStatusEx(void *service, DWORD level, void *status, DWORD size, DWORD *needed); BOOL ChangeServiceConfig2W(void *service, DWORD level, void *info);
+BOOL StartServiceCtrlDispatcherW(const void *service_table); LONG NtLoadDriver(const uint16_t *service_name); LONG ZwLoadDriver(const uint16_t *service_name);
 void *WinHttpOpen(const uint16_t *agent, DWORD access_type, const uint16_t *proxy, const uint16_t *bypass, DWORD flags);
 void *WinHttpConnect(void *session, const uint16_t *server, WORD port, DWORD reserved);
 void *WinHttpOpenRequest(void *connection, const uint16_t *verb, const uint16_t *object, const uint16_t *version, const uint16_t *referrer, const uint16_t **accept_types, DWORD flags);

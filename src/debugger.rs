@@ -290,7 +290,7 @@ fn behavior_api_category(api: &str) -> &'static str {
     let api = api.trim_start_matches("__imp_").trim_start_matches("imp_");
     if ["isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess", "ntsetinformationthread", "outputdebugstring", "ptrace", "sysctl"].iter().any(|name| api.contains(name)) {
         "anti-debugging"
-    } else if ["regopen", "regcreate", "regset", "regquery", "regdelete", "regenum", "ntopenkey", "ntsetvalue", "ntqueryvalue", "ntdeletekey", "ntdeletevalue", "ntenumeratekey", "ntenumeratevalue"].iter().any(|name| api.contains(name)) {
+    } else if ["regopen", "regcreate", "regset", "regquery", "reggetvalue", "regdelete", "regenum", "ntopenkey", "ntsetvalue", "ntqueryvalue", "ntdeletekey", "ntdeletevalue", "ntenumeratekey", "ntenumeratevalue"].iter().any(|name| api.contains(name)) {
         "registry"
     } else if ["createservice", "changeserviceconfig", "startservice", "deleteservice", "ntloaddriver", "zwloaddriver", "registertaskdefinition", "smappserviceregister", "lssharedfilelistinsertitemurl"].iter().any(|name| api.contains(name)) {
         "persistence"
