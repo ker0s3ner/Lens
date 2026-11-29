@@ -49,6 +49,8 @@ pub struct DynamicEvent {
     /// Stack words captured before a watched API call, in ascending address order.
     pub stack_words: Vec<String>,
     pub string_arguments: Vec<(String, String)>,
+    /// Bounded bytes read from buffers passed to selected watched APIs.
+    pub buffer_arguments: Vec<(String, String)>,
     pub api_stepped_over: bool,
     /// Return-register value captured after the analyst steps over a watched API call.
     pub return_value: Option<String>,
@@ -73,7 +75,7 @@ impl DynamicEvent {
         } else {
             ("stop", "info")
         };
-        Self { id, category: category.into(), severity: severity.into(), address: None, trace_step: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), api_stepped_over: false, return_value: None, return_outcome: None }
+        Self { id, category: category.into(), severity: severity.into(), address: None, trace_step: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), buffer_arguments: Vec::new(), api_stepped_over: false, return_value: None, return_outcome: None }
     }
 }
 
@@ -88,6 +90,7 @@ enum Kind {
     Stack,
     Memory,
     StringArgument { event_id: u64, name: String, wide: bool },
+    BufferArgument { event_id: u64, name: String, requested: usize, captured: usize },
     Bt,
     Pc,
     Bp(u64),
@@ -297,15 +300,17 @@ fn stack_argument_location(
     if index < register_count { return None; }
     match (arch, register_count) {
         (crate::loader::Arch::X86, 0) => {
-            let mut offset = 0usize;
+            // At a function-entry breakpoint, ESP still points to the return
+            // address; the first stack argument begins immediately after it.
+            let mut offset = 4usize;
             for (ty, _) in parameters.iter().take(index) {
                 let width = x86_argument_width(ty)?;
                 offset = offset.checked_add((width + 3) & !3)?;
             }
             Some((offset, x86_argument_width(&parameters.get(index)?.0)?))
         }
-        (crate::loader::Arch::X64, 6) => Some(((index - 6) * 8, 8)), // System V caller RSP.
-        (crate::loader::Arch::X64, 4) => Some((index * 8, 8)),      // Windows shadow space.
+        (crate::loader::Arch::X64, 6) => Some((8 + (index - 6) * 8, 8)), // Return address precedes System V stack args.
+        (crate::loader::Arch::X64, 4) => Some((40 + (index - 4) * 8, 8)), // Return address and 32-byte Windows shadow space.
         (crate::loader::Arch::Arm64, 8) => Some(((index - 8) * 8, 8)),
         _ => None,
     }
@@ -658,6 +663,40 @@ fn parse_string_preview(lines: &[String], wide: bool) -> Option<String> {
     }
 }
 
+fn buffer_argument_indices(api: &str) -> Option<(usize, usize)> {
+    let name = api.rsplit(['!', ':']).next().unwrap_or(api)
+        .trim_start_matches('_').to_ascii_lowercase();
+    match name.as_str() {
+        "writefile" | "writefilea" | "writefilew" | "writefileex" | "writefileexa" | "writefileexw"
+        | "internetwritefile" | "winhttpwritedata" => Some((1, 2)),
+        "writeprocessmemory" => Some((2, 3)),
+        "ntwritevirtualmemory" | "zwwritevirtualmemory" => Some((2, 3)),
+        "ntwritefile" | "zwwritefile" => Some((5, 6)),
+        "regsetvalueexa" | "regsetvalueexw" | "regsetvalueex" => Some((5, 6)),
+        "write" | "pwrite" | "pwrite64" | "send" | "sendto" | "ssl_write" | "bio_write" => Some((1, 2)),
+        _ => None,
+    }
+}
+
+fn parse_buffer_preview(lines: &[String], limit: usize) -> Option<String> {
+    let limit = limit.min(64);
+    let mut bytes = Vec::with_capacity(limit);
+    for line in lines {
+        let Some((_, values)) = line.split_once(':') else { continue };
+        for token in values.split_whitespace() {
+            let Some(hex) = token.strip_prefix("0x") else { continue };
+            if hex.is_empty() || hex.len() > 2 { continue; }
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            if bytes.len() == limit { break; }
+        }
+        if bytes.len() == limit { break; }
+    }
+    if bytes.is_empty() { return None; }
+    let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
+    let ascii = bytes.iter().map(|byte| if byte.is_ascii_graphic() || *byte == b' ' { *byte as char } else { '.' }).collect::<String>();
+    Some(format!("captured {} bytes: {hex} |{ascii}|", bytes.len()))
+}
+
 fn runtime_event_arguments(
     event: &DynamicEvent,
     annotation: Option<&RuntimeEventAnnotation>,
@@ -729,6 +768,7 @@ fn runtime_event_json(
         "captured_registers": event.registers,
         "captured_stack_words": event.stack_words,
         "captured_string_arguments": event.string_arguments,
+        "captured_buffer_arguments": event.buffer_arguments,
     })
 }
 
@@ -1504,6 +1544,38 @@ impl Dbg {
         self.queue.push_back(Req { kind, cmd: cmd.to_string() });
     }
 
+    fn queue_buffer_previews(&mut self, event_id: u64, api: &str, allow_stack: bool) {
+        let Some((pointer_index, length_index)) = buffer_argument_indices(api) else { return };
+        let Some(prototype) = crate::protos::find(api) else { return };
+        let event_has_preview = self.dynamic_events.iter().find(|event| event.id == event_id)
+            .is_some_and(|event| !event.buffer_arguments.is_empty());
+        if event_has_preview { return; }
+        let pointer_name = prototype.params.get(pointer_index)
+            .map(|(_, name)| if name.trim().is_empty() { format!("arg{}", pointer_index + 1) } else { name.clone() })
+            .unwrap_or_else(|| format!("arg{}", pointer_index + 1));
+        if self.queue.iter().any(|request| matches!(
+            &request.kind,
+            Kind::BufferArgument { event_id: queued_id, name, .. }
+                if *queued_id == event_id && *name == pointer_name
+        )) { return; }
+
+        let argument_value = |index: usize| -> Option<u64> {
+            if let Some(register) = self.argument_registers.get(index) {
+                return self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register))
+                    .and_then(|(_, value)| parse_register_pointer(value));
+            }
+            if !allow_stack { return None; }
+            let (offset, width) = stack_argument_location(self.stack_arch, self.argument_registers.len(), index, &prototype.params)?;
+            read_stack_argument(&parse_stack_words(&self.stack), offset, width)
+        };
+        let Some(pointer) = argument_value(pointer_index).filter(|pointer| *pointer != 0) else { return };
+        let Some(requested) = argument_value(length_index).and_then(|value| usize::try_from(value).ok()) else { return };
+        if requested == 0 { return; }
+        let captured = requested.min(64);
+        let command = format!("memory read -f x -s 1 -c {captured} 0x{pointer:x}");
+        self.push(Kind::BufferArgument { event_id, name: pointer_name, requested, captured }, &command);
+    }
+
     fn log_console(&mut self, line: String) {
         if self.console.len() >= MAX_DEBUG_CONSOLE_LINES {
             self.console.pop_front();
@@ -1872,6 +1944,7 @@ impl Dbg {
                                     captured += 1;
                                 }
                             }
+                            self.queue_buffer_previews(event_id, &api, false);
                         }
                     }
                 }
@@ -1883,6 +1956,17 @@ impl Dbg {
                             existing.1 = preview;
                         } else {
                             event.string_arguments.push((name, preview));
+                        }
+                    }
+                }
+            }
+            Kind::BufferArgument { event_id, name, requested, captured } => {
+                if let Some(preview) = parse_buffer_preview(&lines, captured) {
+                    if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == event_id) {
+                        if let Some(existing) = event.buffer_arguments.iter_mut().find(|(parameter, _)| parameter == &name) {
+                            existing.1 = preview;
+                        } else {
+                            event.buffer_arguments.push((name, format!("requested {requested} bytes; {preview}")));
                         }
                     }
                 }
@@ -1920,6 +2004,7 @@ impl Dbg {
                                     captured += 1;
                                 }
                             }
+                            self.queue_buffer_previews(event_id, &api, true);
                         }
                     }
                 }
@@ -2201,8 +2286,8 @@ impl LensApp {
                 if ui_state.behavior_watch {
                     let status = if ui_state.hardware_breakpoints { "candidates · turn off hardware mode to arm" } else { "behavior call sites ready · local launch only" };
                     ui.label(RichText::new(format!("{} {status}", behavior_sites_count)).small().color(p.muted));
-                    ui.checkbox(&mut ui_state.behavior_strings, "Preview string arguments (UTF-8 / Windows UTF-16)")
-                        .on_hover_text("When stopped before a watched API, read at most four prototype-marked character pointers: up to 96 bytes for narrow strings or 192 bytes for Windows UTF-16. Pointer contents are read only when this option is enabled.");
+                    ui.checkbox(&mut ui_state.behavior_strings, "Preview string and selected buffer arguments")
+                        .on_hover_text("When stopped before a watched API, read at most four prototype-marked character pointers (96 bytes for narrow strings or 192 bytes for UTF-16), plus up to 64 bytes from WriteFile, WriteProcessMemory, Nt/ZwWrite*, RegSetValueEx*, WinINet/WinHTTP, POSIX write/pwrite/send/sendto, and OpenSSL SSL_write/BIO_write buffers. This records requested input bytes only; it does not prove that the API succeeded. Pointer contents are read only when this option is enabled.");
                 }
                 }
                 Some(d) => {
@@ -2472,9 +2557,9 @@ impl LensApp {
                             let rows = d.dynamic_events.iter().rev().map(|event| {
                                 let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                                 let arguments = format_runtime_arguments(&runtime_event_arguments(event, annotation, event_arch, &event_format));
-                                format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", event.id, annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), event.trace_step.map(|step| step.saturating_add(1).to_string()).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.return_outcome.as_deref().unwrap_or(""), event.message)
+                                format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", event.id, annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), event.trace_step.map(|step| step.saturating_add(1).to_string()).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.return_outcome.as_deref().unwrap_or(""), event.buffer_arguments.iter().map(|(name, preview)| format!("{name}: {preview}")).collect::<Vec<_>>().join("; "), event.message)
                             }).collect::<Vec<_>>().join("\n");
-                            ui.ctx().copy_text(format!("event_id\tseverity\tcategory\taddress\ttrace_step\tfunction\tapi\theuristic_signals\targuments\treturn_value\treturn_outcome\tmessage\n{rows}"));
+                            ui.ctx().copy_text(format!("event_id\tseverity\tcategory\taddress\ttrace_step\tfunction\tapi\theuristic_signals\targuments\treturn_value\treturn_outcome\tbuffer_preview\tmessage\n{rows}"));
                         }
                         if ui.small_button("Copy events JSON").clicked() {
                             let value = d.dynamic_events.iter().map(|event| {
@@ -2509,7 +2594,7 @@ impl LensApp {
                             if !arguments.is_empty() {
                                 ui.label(RichText::new(format!("   Args: {}", format_runtime_arguments(&arguments))).small().monospace().color(p.muted));
                             }
-                            if !event.registers.is_empty() || !event.stack_words.is_empty() || !event.string_arguments.is_empty() {
+                            if !event.registers.is_empty() || !event.stack_words.is_empty() || !event.string_arguments.is_empty() || !event.buffer_arguments.is_empty() {
                                 egui::CollapsingHeader::new("Captured call state")
                                     .id_salt(("runtime_event_state", event.id))
                                     .show(ui, |ui| {
@@ -2522,6 +2607,9 @@ impl LensApp {
                                         }
                                         for (parameter, preview) in &event.string_arguments {
                                             ui.label(RichText::new(format!("{parameter}: \"{preview}\"")).small().monospace().color(p.muted));
+                                        }
+                                        for (parameter, preview) in &event.buffer_arguments {
+                                            ui.label(RichText::new(format!("{parameter} bytes: {preview}")).small().monospace().color(p.muted));
                                         }
                                     });
                             }
