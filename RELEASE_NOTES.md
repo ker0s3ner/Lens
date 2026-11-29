@@ -21,7 +21,7 @@ Cross-platform dynamic triage now connects observed network transfer, file stagi
 - Extend network-write recognition to `sendto`, `sendmsg`, `WSASend`, `WinHttpWriteData`, `InternetWriteFile`, and CoreFoundation stream writes.
 - Keep correlations bounded to a 32-call search window, 256 trace steps, and the existing global sequence cap.
 
-These are analyst-triage heuristics. API order does not prove that calls share a file, socket, or process, and reported return values do not prove system effects. GitHub Actions must pass before publication. No local app build or installation is performed.
+These are analyst-triage heuristics. API order does not prove that calls share a file, socket, or process, and reported return values do not prove system effects. GitHub Actions passed unit tests, smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, artifact upload, and GitHub release publication. Apple Silicon artifact SHA-256: `26b1504b78bd0ddbb719297b17a5746926b9c8d5f9d847a43a103021605b4a4c`. No local app build or installation was performed.
 
 # Lens 0.6.536 — Fourier
 
