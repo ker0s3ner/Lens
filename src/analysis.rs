@@ -1067,8 +1067,16 @@ fn arm32_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
         let count = bound.unwrap_or(256).clamp(2, 1024) as usize;
         let mut out = Vec::new();
         for k in 0..count {
-            let target = at.saturating_add(8).saturating_add((k * 4) as u64);
-            if !bin.is_exec(target) || target.abs_diff(fstart) >= 0x40_0000 || decode_info(bin, target).is_none() { break; }
+            let slot = at.saturating_add(8).saturating_add((k * 4) as u64);
+            if !bin.is_exec(slot) || slot.abs_diff(fstart) >= 0x40_0000 || decode_info(bin, slot).is_none() { break; }
+            // `add pc, pc, index, lsl #2` indexes inline ARM instructions.
+            // Compilers commonly place one unconditional `b case` in each
+            // slot; expose the real case block instead of the trampoline.
+            let target = insns.get(&slot)
+                .filter(|insn| insn.flow == Flow::Jump && insn.target != 0)
+                .map(|insn| insn.target)
+                .filter(|target| bin.is_exec(*target) && target.abs_diff(fstart) < 0x40_0000 && decode_info(bin, *target).is_some())
+                .unwrap_or(slot);
             out.push(target);
         }
         return if out.iter().collect::<HashSet<_>>().len() >= 2 { out } else { vec![] };
