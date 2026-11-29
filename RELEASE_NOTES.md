@@ -1,3 +1,24 @@
+# Lens 0.6.534 — Fourier
+
+- Read the RISC-V floating-point ABI selection from the ELF `e_flags` field.
+- Distinguish soft-float, single-float, double-float, and quad-float ABI declarations.
+- Keep soft-float function arguments and results in the integer ABI registers.
+- Route typed scalar floating-point parameters through the RISC-V `fa0`–`fa7` register bank when the ELF ABI allows their width.
+- Keep `double` arguments in integer registers for the single-float ABI instead of assigning them to too-narrow FPRs.
+- Allocate floating-point and integer argument registers independently in mixed typed parameter lists.
+- Fall back to integer argument registers after the available floating-point argument registers are exhausted.
+- Resolve `f0`–`f31` names back to their physical FPR indices when renaming typed parameters.
+- Render typed hard-float function parameters from their actual integer or floating-point argument registers.
+- Pass known hard-float call arguments to callees in prototype order across both register banks.
+- Map fixed parameters of variadic functions by type and collect trailing variadic values from integer argument registers.
+- Return supported hard-float scalar results through `fa0`.
+- Keep integer call results in `a0` even when the calling function itself returns a floating-point value.
+- Preserve the existing integer-only behavior for non-RISC-V architectures and RISC-V soft-float binaries.
+- Avoid guessing register assignments for typed signatures that exceed currently modeled register capacity.
+
+Homogeneous aggregate classification, stack-passed typed arguments, indirect-call prototype recovery, and compiler-generated hard-float corpus validation remain roadmap work. GitHub Actions release gates must pass before publication. No local app build or installation was performed.
+
+
 # Lens 0.6.533 — Fourier
 
 - Track RISC-V floating-point registers f0–f31 as independent decompiler state rather than dropping their writes.

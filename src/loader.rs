@@ -130,6 +130,8 @@ pub struct Binary {
     /// CPU parts found in a universal (fat) Mach-O, e.g. ["x86_64", "arm64"].
     pub slices: Vec<String>,
     pub big_endian: bool,
+    /// RISC-V ELF EF_RISCV_FLOAT_ABI bits (0=soft, 2=single, 4=double, 6=quad).
+    pub riscv_float_abi: u8,
     /// Name of the part opened from a universal file ("" otherwise).
     pub slice: String,
     /// Where this program starts inside its file (non-zero for one part of a universal Mach-O).
@@ -376,6 +378,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         notes: resolved_note.into_iter().collect(),
         slices: vec![],
         big_endian: false,
+        riscv_float_abi: 0,
         slice: String::new(),
         file_base: 0,
         func_hints: vec![],
@@ -448,6 +451,9 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
     use goblin::elf::header::*;
     use goblin::elf::section_header::*;
     let relocatable = elf.header.e_type == ET_REL;
+    // ELF psABI EF_RISCV_FLOAT_ABI mask: 0 is soft-float, nonzero is a
+    // floating-point register calling convention (single/double/quad).
+    bin.riscv_float_abi = if elf.header.e_machine == EM_RISCV { (elf.header.e_flags & 0x6) as u8 } else { 0 };
     bin.format = format!(
         "ELF{} {}",
         if elf.is_64 { "64" } else { "32" },
@@ -1501,6 +1507,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         notes: vec![format!("Raw code loaded as {}{}.", spec.arch.name(), if spec.big { " (big-endian)" } else { "" })],
         slices: vec![],
         big_endian: spec.big,
+        riscv_float_abi: 0,
         slice: String::new(),
         file_base: 0,
         func_hints: vec![],
