@@ -1,6 +1,6 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.535 — Fourier** adds typed RISC-V scalar stack-argument recovery and direct-call argument collection across integer, floating-point, and stack locations. GitHub Actions passed unit tests, smoke corpus, golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `87060b46b59fbd7cc6b140f7762226e3308115a6b884704e328587b9f0c8ed58`. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.535 have not been re-audited, aggregates and split multi-register values remain incomplete, and the 50% goal remains unmet.
+Published update: **Lens 0.6.536 — Fourier** improves dynamic behavior-sequence evidence and handoff, broadens flat jump-table structuring, and rejects unsupported wide RISC-V scalar argument layouts. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, artifact upload, and release publication. Artifact SHA-256: `57f163ebf0a00fec7b9b3bb5824f2c2474fa20a85beeda00b73c9ad28c25f090`. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.536 have not been re-audited and the 50% goal remains unmet.
 
 ## Published release: 0.6.533 — Fourier
 
@@ -14,13 +14,13 @@ This release reads ELF float-ABI flags and uses typed scalar signatures to map p
 
 This release tracks SP-relative stack writes within a basic block, maps supported typed scalar overflow arguments and incoming parameters to aligned stack locations, and preserves prototype argument order across integer, floating-point, and stack locations for direct calls. Split multi-register values, aggregate flattening, stack setup across basic-block boundaries, and indirect-call prototypes remain unsupported. CI passed the release gates; artifact SHA-256: `87060b46b59fbd7cc6b140f7762226e3308115a6b884704e328587b9f0c8ed58`. No local app build or installation was performed.
 
-## Candidate release: 0.6.536 — Fourier
+## Published release: 0.6.536 — Fourier
 
-The candidate adds call-site endpoints and ordered, clickable stages to dynamic behavior sequences, exposes captured call completion and return outcomes in JSON and debugger tooltips, and adds a tab-separated evidence handoff. It also keeps unrelated CFG blocks visible when structuring flat jump-table switches and refuses unsupported RISC-V scalar arguments wider than XLEN. The 44.2% score is still based on the 0.6.529 audit; this candidate has not been scored or published. GitHub CI and release publication are pending.
+This release adds call-site endpoints and ordered, clickable stages to dynamic behavior sequences, exposes captured call completion and return outcomes in JSON and debugger tooltips, and adds a tab-separated evidence handoff. It also keeps unrelated CFG blocks visible when structuring flat jump-table switches and refuses unsupported RISC-V scalar arguments wider than XLEN. GitHub Actions passed all release gates and published the Apple Silicon asset (SHA-256: `57f163ebf0a00fec7b9b3bb5824f2c2474fa20a85beeda00b73c9ad28c25f090`). The 44.2% score is still based on the 0.6.529 audit; this release has not been scored.
 
 ## Active roadmap focus
 
-The 50% parity target remains unmet. The last weighted estimate, 44.2%, was based on the 0.6.529 source review and has not been re-audited for 0.6.530–0.6.535. Next work should prioritize measurable gains in decompiler/type recovery, reliable debugger behavior, processor semantics, and validation on real large binaries rather than treating the recent release count as parity progress.
+The 50% parity target remains unmet. The last weighted estimate, 44.2%, was based on the 0.6.529 source review and has not been re-audited for 0.6.530–0.6.536. Next work should prioritize measurable gains in decompiler/type recovery, reliable debugger behavior, processor semantics, and validation on real large binaries rather than treating the recent release count as parity progress.
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
@@ -288,7 +288,7 @@ Earlier baseline build: **Lens 0.6.437 — Fourier**. The golden corpus now chec
 
 Latest published build: **0.6.531 — Fourier**. The parity score below is a provisional source review of 0.6.529, not a fresh audit of 0.6.530 or 0.6.531. The 50% target remains unmet.
 
-Status checked against the repository on 2026-11-29. The latest published GitHub build is **0.6.535 — Fourier**. The latest provisional source review (for 0.6.529) estimates coverage at **44.2% weighted** (plausible range: **40–48%**), compared with the last complete scored audit of **41.8% at 0.6.514**. No full re-audit has been completed for 0.6.530–0.6.535. This is a feature-coverage estimate, not an accuracy, reliability, performance, or production-readiness score. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release gates for 0.6.535. The latest Linux large-file gate is from 0.6.529; broad real-binary validation remains open. IDA's official product pages describe 70+ processor families and 15+ decompilers ([IDA Pro](https://hex-rays.com/ida-pro), [decompiler overview](https://hex-rays.com/decompiler)); Lens has six ISA families and substantially uneven decompiler depth. GitHub Actions' latest large-file gate analyzed a 104,865,792-byte synthetic ELF with 100 MiB file-backed data plus 128 MiB virtual zero-fill in 4.727 seconds at 213.40 MiB peak RSS. This synthetic measurement is not a broad real-binary benchmark. Each phase still needs validation against real binaries and targeted regression fixtures.
+Status checked against the repository on 2026-11-29. The latest published GitHub build is **0.6.536 — Fourier**. The latest provisional source review (for 0.6.529) estimates coverage at **44.2% weighted** (plausible range: **40–48%**), compared with the last complete scored audit of **41.8% at 0.6.514**. No full re-audit has been completed for 0.6.530–0.6.536. This is a feature-coverage estimate, not an accuracy, reliability, performance, or production-readiness score. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release gates for 0.6.536. The latest Linux large-file gate is from 0.6.529; broad real-binary validation remains open. IDA's official product pages describe 70+ processor families and 15+ decompilers ([IDA Pro](https://hex-rays.com/ida-pro), [decompiler overview](https://hex-rays.com/decompiler)); Lens has six ISA families and substantially uneven decompiler depth. GitHub Actions' latest large-file gate analyzed a 104,865,792-byte synthetic ELF with 100 MiB file-backed data plus 128 MiB virtual zero-fill in 4.727 seconds at 213.40 MiB peak RSS. This synthetic measurement is not a broad real-binary benchmark. Each phase still needs validation against real binaries and targeted regression fixtures.
 
 ## Published release: 0.6.532 — Fourier
 
@@ -917,7 +917,7 @@ The release gains reflect bounded tail-call/switch recovery, CFG and type-propag
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current work: 0.6.536 contains the decompiler, debugger-evidence, and RISC-V ABI changes described above. The next implementation queue remains open after candidate verification and release.
+Current work: 0.6.536 contains the decompiler, debugger-evidence, and RISC-V ABI changes described above. The next implementation queue remains open after publication of 0.6.536.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 

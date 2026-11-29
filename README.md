@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest GitHub update in progress: **0.6.536 — Fourier**. It adds call-site-level stages and completion evidence to dynamic behavior sequences, broadens flat switch structuring, and rejects unsupported wide RISC-V scalar argument layouts. GitHub Actions must pass before it is published. No local app build or installation is performed. Read [What’s New](RELEASE_NOTES.md), the [latest published release notes](docs/release-0.6.535.html), or the [complete GitHub Pages release archive](docs/releases.html).
+Latest published GitHub build: **0.6.536 — Fourier**. Dynamic behavior sequences now retain call-site addresses and ordered per-stage completion/return evidence, support clickable stages and full TSV export, and preserve the existing JSON endpoint fields. Flat jump-table switches can span unrelated CFG blocks, and unsupported wide RISC-V integer argument layouts are rejected safely. [Read the release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.536) or browse the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `57f163ebf0a00fec7b9b3bb5824f2c2474fa20a85beeda00b73c9ad28c25f090`. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
@@ -27,7 +27,7 @@ The **0.6.531 — Fourier** release adds compressed RISC-V Zcb pseudocode for bi
 
 The **0.6.532 — Fourier** release improves CodeView/PDB type recovery: it reconstructs all dimensions in cumulative array extents, honors strided arrays, rejects malformed extents and undersized strides, preserves unsigned enum values through u64, and imports statically located virtual-base pointers without inventing the runtime-adjusted base offset. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release-upload gates. Artifact SHA-256: `6fa2a43713ae2972fe3abaae7087ee87f9389531317ec1b767bbdac4254de396`. No local app build or installation was performed. The 44.2% provisional IDA Pro estimate remains based on the 0.6.529 source review; 0.6.532 has not been re-audited, and the 50% goal remains unmet.
 
-The **0.6.536 — Fourier** candidate improves dynamic trace handoff with per-stage call-site addresses, clickable API steps, observed completion and return outcomes, and TSV copying; preserves the old sequence endpoint fields in JSON; structures jump-table cases across intervening CFG blocks; and declines unsupported RISC-V wide-integer ABI placements. GitHub Actions must pass before publication. No local app build or installation is performed.
+The **0.6.536 — Fourier** release adds per-stage call-site addresses, clickable API steps, observed completion and return outcomes, and full TSV copying for dynamic behavior sequences; preserves the existing sequence endpoint fields in JSON; structures jump-table cases across intervening CFG blocks; and declines unsupported RISC-V wide-integer ABI placements. GitHub Actions passed all release gates. Apple Silicon artifact SHA-256: `57f163ebf0a00fec7b9b3bb5824f2c2474fa20a85beeda00b73c9ad28c25f090`. No local app build or installation was performed.
 
 The **0.6.533 — Fourier** release adds RISC-V floating-point register tracking, ABI aliases, arithmetic, fused operations, comparisons, conversions, memory operations, and selected Zfa instruction semantics. GitHub Actions passed the release gates. Artifact SHA-256: `2891bb4c2967b52878827a1752ce08815179163324d289fd14e51684ae4fb337`.
 
@@ -37,7 +37,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The last complete provisional score is **44.2% weighted capability coverage**, from a source review of 0.6.529. It has not been re-audited for 0.6.530–0.6.536. This estimates feature coverage, not runtime accuracy or reliability; the earlier plausible range was 40–48%. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
+The last complete provisional score is **44.2% weighted capability coverage**, from a source review of 0.6.529. It has not been re-audited for 0.6.530–0.6.536, including this release. This estimates feature coverage, not runtime accuracy or reliability; the earlier plausible range was 40–48%. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
