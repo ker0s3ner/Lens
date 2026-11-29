@@ -29,7 +29,7 @@ Dense call graphs now render zoomed-out edges and arrowheads from shared meshes,
 - Add a separate static clue when crypto and file-removal APIs coexist.
 - Link the new static crypto/file clues to bounded matching import call sites.
 
-GitHub Actions build pending on draft PR #26. No local build or installation was performed. The last built candidate, 0.6.557, has a source-based estimate of 49.9% weighted IDA Pro capability (approximate 46.4–53.4% uncertainty); 0.6.558 has not been built or scored.
+GitHub Actions run [46310328236](https://github.com/ker0s3ner/Lens/actions/runs/46310328236) passed unit, smoke, golden-analysis, Apple Silicon packaging, and artifact upload; release publication was skipped on the draft PR. No local build or installation was performed. The source-based re-audit estimates 50.1% weighted IDA Pro capability (approximate 46.6–53.6% uncertainty); the 50% feature-coverage target is met provisionally, not as a runtime-equivalence claim.
 
 # Lens 0.6.557 — Fourier
 
