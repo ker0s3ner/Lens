@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Infer a common C scalar return type when return paths produce compatible but differently signed or sized scalars; preserve conservative fallback for enum, pointer, and incompatible results.
 - Carry identical constants through convergent control-flow merges into target-block register definitions, stopping at target-block reassignment barriers.
 - Include final CFG-edge register definitions in expression type inference, so those values contribute to downstream member and cast recovery.
 - Classify Linux `process_vm_writev`, macOS `mach_vm_*`/`task_*_for_pid`, and remote-thread control call sites as process-injection activity; keep cross-process reads in memory inspection.

@@ -4380,10 +4380,15 @@ fn infer_return_type(
         let Term::Ret(value) = &out.term else { continue };
         let Some(value) = value else { return None };
         if let Some(candidate) = render_expression_type(value, types, structs, abi) {
-            if inferred.as_ref().is_some_and(|existing| existing != &candidate) {
-                return None;
+            if let Some(existing) = inferred.take() {
+                if existing != candidate {
+                    inferred = Some(compatible_scalar_type(&existing, &candidate, structs)?);
+                } else {
+                    inferred = Some(existing);
+                }
+            } else {
+                inferred = Some(candidate);
             }
-            inferred = Some(candidate);
         } else if constant_value(value) == Some(Ex::Num(0)) {
             saw_null_return = true;
         } else {
