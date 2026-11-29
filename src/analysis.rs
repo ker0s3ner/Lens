@@ -2675,44 +2675,75 @@ fn covered(insns: &BTreeMap<u64, Insn>, a: u64) -> bool {
 }
 
 fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
+    const MAX_STRING_BYTES: usize = 1 << 20;
     let mut out = vec![];
-    let printable = |b: u8| (0x20..0x7f).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r';
+    let printable = |ch: char| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r');
     for s in bin.segments.iter().filter(|s| !s.exec && s.file_offset.is_some()) {
         let d = &s.data;
-        // 8-bit C strings
+        // NUL-terminated UTF-8 (including ASCII) strings. Decode one scalar at
+        // a time so malformed bytes cannot turn the remaining file into a
+        // lossy, apparently printable string.
         let mut i = 0;
         while i < d.len() {
-            if printable(d[i]) {
-                let st = i;
-                while i < d.len() && printable(d[i]) {
-                    i += 1;
-                }
-                let n = i - st;
-                if n >= min_len && i < d.len() && d[i] == 0 {
-                    let text = String::from_utf8_lossy(&d[st..i]).to_string();
-                    if let Some(addr) = s.start.checked_add(st as u64) {
-                        out.push(StrLit { addr, len: (n + 1) as u32, wide: false, text });
-                    }
+            let st = i;
+            let mut chars = 0usize;
+            let mut text = String::new();
+            let mut too_long = false;
+            while i < d.len() && d[i] != 0 {
+                let width = match d[i] {
+                    0x00..=0x7f => 1,
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => break,
+                };
+                let Some(end) = i.checked_add(width).filter(|end| *end <= d.len()) else { break; };
+                let Ok(scalar) = std::str::from_utf8(&d[i..end]) else { break; };
+                let Some(ch) = scalar.chars().next().filter(|ch| printable(*ch)) else { break; };
+                too_long |= i.saturating_add(width).saturating_sub(st) > MAX_STRING_BYTES;
+                if !too_long { text.push(ch); }
+                chars = chars.saturating_add(1);
+                i = end;
+            }
+            if !too_long && chars >= min_len && i < d.len() && d[i] == 0 {
+                if let (Ok(len), Some(addr)) = (u32::try_from(i - st + 1), s.start.checked_add(st as u64)) {
+                    out.push(StrLit { addr, len, wide: false, text });
                 }
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
-        // UTF-16LE strings
+        // NUL-terminated UTF-16 strings in the target's byte order.
         let mut i = 0;
         while i + 1 < d.len() {
-            if printable(d[i]) && d[i + 1] == 0 {
+            let unit_at = |offset: usize| -> u16 {
+                if bin.big_endian {
+                    u16::from_be_bytes([d[offset], d[offset + 1]])
+                } else {
+                    u16::from_le_bytes([d[offset], d[offset + 1]])
+                }
+            };
+            let first = unit_at(i);
+            if first != 0 {
                 let st = i;
-                while i + 1 < d.len() && printable(d[i]) && d[i + 1] == 0 {
+                let mut units = Vec::new();
+                let mut too_long = false;
+                while i + 1 < d.len() {
+                    let unit = unit_at(i);
+                    if unit == 0 { break; }
+                    too_long |= i.saturating_add(2).saturating_sub(st) > MAX_STRING_BYTES;
+                    if !too_long { units.push(unit); }
                     i += 2;
                 }
-                let n = (i - st) / 2;
-                if n >= min_len && i + 1 < d.len() && d[i] == 0 && d[i + 1] == 0 {
-                    let text: String = d[st..i].chunks(2).map(|c| c[0] as char).collect();
-                    if let Some(addr) = s.start.checked_add(st as u64) {
-                        out.push(StrLit { addr, len: (n * 2 + 2) as u32, wide: true, text });
+                if !too_long && i + 1 < d.len() && unit_at(i) == 0 {
+                    if let Ok(text) = String::from_utf16(&units) {
+                        if text.chars().count() >= min_len && text.chars().all(printable) {
+                            if let (Some(byte_len), Some(addr)) = (units.len().checked_add(1).and_then(|n| n.checked_mul(2)).and_then(|n| u32::try_from(n).ok()), s.start.checked_add(st as u64)) {
+                                out.push(StrLit { addr, len: byte_len, wide: true, text });
+                            }
+                        }
                     }
                 }
-                i += 2;
+                i = i.saturating_add(2);
             } else {
                 i += 2;
             }
