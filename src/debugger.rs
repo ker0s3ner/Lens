@@ -293,7 +293,7 @@ struct RuntimeEventAnnotation {
 fn behavior_api_category(api: &str) -> &'static str {
     let api = api.rsplit(|character| character == '!' || character == ':').next().unwrap_or(api).to_ascii_lowercase();
     let api = api.trim_start_matches("__imp_").trim_start_matches("imp_");
-    if ["isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess", "ntsetinformationthread", "outputdebugstring", "ptrace", "sysctl"].iter().any(|name| api.contains(name)) {
+    if ["isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess", "ntqueryinformationthread", "ntsetinformationthread", "outputdebugstring", "ptrace", "sysctl"].iter().any(|name| api.contains(name)) {
         "anti-debugging"
     } else if ["ntquerysysteminformation", "zwquerysysteminformation"].iter().any(|name| api.contains(name)) {
         "system-information"

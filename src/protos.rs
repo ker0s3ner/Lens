@@ -380,6 +380,7 @@ LONG NtReadVirtualMemory(HANDLE process, const void *addr, void *buf, size_t siz
 LONG NtQueryVirtualMemory(HANDLE process, const void *addr, int info_class, void *info, size_t info_size, size_t *return_size); LONG ZwQueryVirtualMemory(HANDLE process, const void *addr, int info_class, void *info, size_t info_size, size_t *return_size);
 LONG NtQueryInformationProcess(HANDLE process, int info_class, void *info, DWORD info_size, DWORD *return_size); LONG ZwQueryInformationProcess(HANDLE process, int info_class, void *info, DWORD info_size, DWORD *return_size);
 BOOL CheckRemoteDebuggerPresent(HANDLE process, BOOL *debugger_present); LONG NtSetInformationThread(HANDLE thread, int info_class, const void *info, DWORD info_size); LONG ZwSetInformationThread(HANDLE thread, int info_class, const void *info, DWORD info_size);
+LONG NtQueryInformationThread(HANDLE thread, int info_class, void *info, DWORD info_size, DWORD *return_size); LONG ZwQueryInformationThread(HANDLE thread, int info_class, void *info, DWORD info_size, DWORD *return_size);
 void OutputDebugStringA(const char *message); void OutputDebugStringW(const uint16_t *message);
 LONG NtQuerySystemInformation(int info_class, void *info, DWORD info_size, DWORD *return_size); LONG ZwQuerySystemInformation(int info_class, void *info, DWORD info_size, DWORD *return_size);
 LONG NtOpenProcess(HANDLE *process, DWORD access, void *object_attrs, void *client_id); LONG ZwOpenProcess(HANDLE *process, DWORD access, void *object_attrs, void *client_id);
