@@ -694,8 +694,8 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Motorola 68000 instructions decode through Capstone, with basic call, branch and return flow classification.
 - Data pointers from non-executable segments now produce cross-references to any mapped address and use binary endianness when read.
 - Applied pointer fields in the Types window can be followed directly to their mapped targets; xref deduplication now preserves different relationship kinds from the same instruction.
-- Simple integer bitfields (1–64 bits) are parsed into shared storage units and displayed/extracted with target byte order; compiler-specific bitfield ABI variants still need validation.
-- The Types window supports user-defined struct/union/enum/alias declarations, application to addresses, nested field values, enum resolution, and import of supported DWARF layouts with compiler-provided offsets. Nested member names propagate into the listing; bitfields and full C declaration coverage are not supported.
+- Simple integer bitfields (1–64 bits) are parsed into shared storage units, displayed/extracted with target byte order, and labeled with their bit numbering direction; compiler-specific bitfield ABI variants still need validation.
+- The Types window supports user-defined struct/union/enum/alias declarations, application to addresses, nested field values, enum resolution, and import of supported DWARF/PDB layouts with compiler-provided offsets. Nested member names propagate into the listing; full C declaration coverage remains unsupported.
 - Embedded struct/union member names propagate into the listing as dotted paths; bounded fixed arrays of nested records, primitive values and pointer slots expand into indexed fields.
 - Known direct tail jumps now appear as call-graph edges and are counted among the destination function's callers.
 - Calls and jumps through imported function slots are classified as call/jump xrefs, so import caller views and cross-reference lists include them.
