@@ -751,7 +751,13 @@ pub fn apply(bin: &mut Binary) {
         bin.notes.push(format!("Debug info (DWARF): {} functions, {} recoverable type layouts, {} frame-based locals ({} functions named from it).", d.functions.len(), d.parsed_types.len(), d.locals.len(), n));
         bin.debug_protos = d.protos;
         bin.debug_types = d.types;
+        let existing_types = std::mem::take(&mut bin.debug_structs);
         bin.debug_structs = d.parsed_types;
+        for existing in existing_types {
+            if !bin.debug_structs.iter().any(|known| known.name == existing.name) {
+                bin.debug_structs.push(existing);
+            }
+        }
         bin.debug_locals = d.locals;
     }
 }

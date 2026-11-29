@@ -1,6 +1,6 @@
 # Lens 0.6.554 — Fourier
 
-Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. CO-RE relocation and kernel runtime verification remain outside this release.
+Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies named layouts and mapped global-data types. CO-RE relocation and kernel runtime verification remain outside this release.
 
 - Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
 - Add eBPF to the architecture selector and CLI raw-architecture list.
@@ -32,7 +32,21 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Reject unmapped architecture registers and conflicting local names without replacing generated variables.
 - Carry accepted non-x86 DWARF local types into pseudocode declaration and expression type inference.
 - Keep DWARF stack-local recovery restricted to recognized x86 frame-pointer slots.
-- Provisional IDA Pro parity estimate is 48.4% weighted capability coverage; the 50% target remains unmet.
+- Parse bounded base ELF `.BTF` headers, string tables, and supported type records.
+- Import named BTF integer aliases and typedefs into the existing type database.
+- Import supported BTF structure and union member layouts.
+- Preserve validated BTF bitfield storage offsets, widths, and target byte order.
+- Import signed and unsigned BTF enum constants, including representable 64-bit values.
+- Resolve BTF pointers, arrays, qualifiers, typedef chains, and forward declarations conservatively.
+- Read BTF `DATASEC` and `VAR` records for defined global variables.
+- Map BTF global data records only into validated non-executable ELF segments.
+- Reuse recovered global names and types in existing data navigation, analysis, and pseudocode paths.
+- Preserve DWARF layouts on duplicate type names while retaining non-conflicting BTF definitions.
+- Expose imported debug-global types in CLI JSON while retaining the older PDB-named field for compatibility.
+- Bound BTF section size, type count, string access, recursion depth, and all file/address ranges.
+- Keep unsupported BTF kinds and invalid or unmapped records out of imported type data.
+- Leave CO-RE relocations, `.BTF.ext`, split BTF, verifier semantics, and kernel runtime debugging unsupported.
+- Provisional IDA Pro parity estimate is 48.5% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier

@@ -2,6 +2,7 @@
 
 mod analysis;
 mod app;
+mod btf;
 mod code;
 mod consts;
 mod custom;
@@ -384,6 +385,12 @@ fn cli(args: &[String]) -> bool {
                 "size": if *code == analysis::DEF_STRING { serde_json::Value::Null } else { serde_json::json!(code & 0x7f) },
                 "references": an.xrefs_to.get(address).map(|refs| refs.iter().map(|xref| xref.from).collect::<Vec<_>>()).unwrap_or_default(),
             })).collect::<Vec<_>>(),
+            "debug_global_data_types": bin.debug_data_types.iter().map(|(address, ty)| serde_json::json!({
+                "address": address,
+                "name": bin.data_symbols.iter().find(|(symbol_address, _)| symbol_address == address).map(|(_, name)| name),
+                "type": ty,
+            })).collect::<Vec<_>>(),
+            // Kept as an alias for clients written before the generic DWARF/BTF type import.
             "pdb_global_data_types": bin.debug_data_types.iter().map(|(address, ty)| serde_json::json!({
                 "address": address,
                 "name": bin.data_symbols.iter().find(|(symbol_address, _)| symbol_address == address).map(|(_, name)| name),

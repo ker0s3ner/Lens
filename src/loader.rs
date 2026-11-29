@@ -144,7 +144,7 @@ pub struct Binary {
     pub symbols: Vec<(u64, String)>,
     /// Data symbols (address, name).
     pub data_symbols: Vec<(u64, String)>,
-    /// Validated CodeView/PDB global data types (address, C-like type spelling).
+    /// Validated debug-info global data types from CodeView/PDB, DWARF/BTF, and related formats.
     pub debug_data_types: Vec<(u64, String)>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
@@ -690,6 +690,7 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         function_hints.dedup();
         bin.func_hints = function_hints;
     }
+    crate::btf::apply(bin, elf, bytes, &section_bases);
 }
 
 fn read_elf_word(bin: &Binary, addr: u64, width: usize) -> Option<i64> {

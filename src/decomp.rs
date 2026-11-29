@@ -4891,7 +4891,7 @@ fn decompile_inner(
     for (register, ty) in &fp_register_types {
         type_seeds.entry(register.clone()).or_insert_with(|| ty.clone());
     }
-    // PDB globals are expressions in the lifted body too. Seeding their
+    // Debug-info globals are expressions in the lifted body too. Seeding their
     // recovered types lets assignments and dereferences inherit the pointee
     // or record layout instead of falling back to an untyped integer.
     for (address, ty) in &bin.debug_data_types {

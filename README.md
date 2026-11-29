@@ -2,11 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.553 — Fourier**. The next release candidate, **0.6.554 — Fourier**, adds initial eBPF ELF static analysis and imports supported DWARF register-local names and types across the shared generic decompiler's processor families. It does not resolve CO-RE relocations or emulate kernel verification/runtime behavior. See [published GitHub releases](https://github.com/ker0s3ner/Lens/releases), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). Candidate changes have not been built or installed locally.
+Latest published GitHub build: **0.6.553 — Fourier**. The next release candidate, **0.6.554 — Fourier**, adds initial eBPF ELF static analysis, supported ELF `.BTF` type/global-data recovery, and DWARF register-local names and types across the shared generic decompiler's processor families. It does not resolve CO-RE relocations or emulate kernel verification/runtime behavior. See [published GitHub releases](https://github.com/ker0s3ner/Lens/releases), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). Candidate changes have not been built or installed locally.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
-0.6.554 adds initial eBPF ELF static analysis, relocations, CFG edges, and generic register/stack pseudocode. DWARF register-local names and types now map into shared pseudocode across supported non-x86 processors.
+0.6.554 adds initial eBPF ELF static analysis, relocations, CFG edges, and generic register/stack pseudocode. Supported BTF named layouts, aliases, enums, and mapped global data types are imported, while DWARF register-local names and types map into shared pseudocode across supported non-x86 processors.
 
 0.6.553 recovers safe pure-expression values at two-arm CFG merges.
 
@@ -63,7 +63,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The provisional source estimate through release candidate **0.6.554 is 48.4% weighted IDA Pro capability coverage**, with an approximate **44.9–51.9% uncertainty range**. This applies conservative adjustments for supported eBPF ELF static analysis, DWARF register-local recovery across processor families, and safe CFG merge reconstruction. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The provisional source estimate through release candidate **0.6.554 is 48.5% weighted IDA Pro capability coverage**, with an approximate **45.0–52.0% uncertainty range**. This applies conservative adjustments for supported eBPF ELF static analysis, BTF type/global-data recovery, DWARF register-local recovery across processor families, and safe CFG merge reconstruction. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
@@ -77,6 +77,7 @@ The provisional source estimate through release candidate **0.6.554 is 48.4% wei
 - Detect Electron `app.asar` archives and extract their JavaScript resources as source files.
 - Read function-start hints from ELF `.eh_frame`, dynamic `DT_INIT`/`DT_FINI` plus preinit/init/fini arrays, x64 PE `.pdata` (12-byte) and ARM/ARM64 PE `.pdata` (8-byte packed-unwind) records, PE TLS callbacks, and Mach-O `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, and `__unwind_info`. Mach-O embedded data ranges are excluded from code discovery. DWARF can supply function names and prototypes; PE files can import procedure/public symbols and global data names from an adjacent CodeView PDB.
 - Import supported DWARF register-local names/types into pseudocode for AArch64, ARM32/Thumb, RISC-V, MIPS, PowerPC, Motorola 68000, and eBPF. Conflicting or untracked register locations retain generated names; non-x86 stack locals remain unsupported.
+- Import bounded ELF `.BTF` named integer aliases, typedefs, structs/unions, enums, and mapped global-variable types for supported eBPF objects. CO-RE relocations, `.BTF.ext`, split BTF, and kernel runtime analysis remain unsupported.
 
 ### Analyze and navigate
 
@@ -325,6 +326,6 @@ Release versions use `x.y.z`: `x` is a themed major release, `y` is a monthly fe
 - GitHub release automation runs both `cargo test --locked` and the smoke corpus before packaging or publishing a release.
 - Enum-aware decompiler behavior has direct regression coverage for call arguments, returns, conditions, switch cases, and transparent casts.
 - PDB type recovery is intentionally conservative: primitive, pointer, modifier, procedure and argument-list records can contribute prototypes; CodeView enum, struct/union, and simple C++ class/interface records import named members/layouts, including split field-list continuations, supported callback fields, nested record sizes, enum storage widths, bitfield positions/widths, fixed arrays of scalars, pointers, structs, unions, enums, and nested arrays, plus const/volatile qualifiers. PDB array sizing uses the PE target's pointer width and recognizes Windows wide-character element sizes; members extending outside their record are rejected. Inheritance, virtual layouts, and other unsupported records are skipped without exposing partial class types. CodeView procedures marked never-returning terminate both PE control-flow analysis and pseudocode call lifting, with exact-name regression coverage. 0.6.520: PDB global type spellings appear in the Data list and address comments; direct struct/union globals expose validated field names and pointer-member xrefs.
-- eBPF support is limited to static ELF analysis, common instruction lifting, and two ELF relocation forms; CO-RE/BTF type recovery, verifier behavior, and kernel runtime debugging are not implemented. Java, .NET, DEX/APK, WebAssembly, firmware, and the other additional processor families listed in the roadmap remain unsupported as native analysis targets.
+- eBPF support is limited to static ELF analysis, common instruction lifting, two ELF relocation forms, and supported base `.BTF` type/global-data import; CO-RE relocations, `.BTF.ext`, split BTF, verifier behavior, and kernel runtime debugging are not implemented. Java, .NET, DEX/APK, WebAssembly, firmware, and the other additional processor families listed in the roadmap remain unsupported as native analysis targets.
 
 See [ROADMAP.md](ROADMAP.md) for planned work and [MECHANICS.md](MECHANICS.md) for naming and analysis rules.
