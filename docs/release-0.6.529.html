@@ -25,6 +25,7 @@
 <li>Type remote-debugger checks, thread-information controls, and debug-output calls; report debugger-presence results with API-specific context.</li>
 <li>Highlight <code>Nt/ZwQueryInformationThread</code> as anti-debugging behavior and name common information classes, including hide-from-debugger and break-on-termination.</li>
 <li>Type process-image path inspection APIs and distinguish BOOL query results from character-count returns.</li>
+<li>Decode <code>QueryFullProcessImageName</code> flags as Win32 or native device-path requests.</li>
 <li>Recover Thumb <code>TBB</code>/<code>TBH</code> tables when <code>ADR</code> or PC-relative <code>ADD</code>/<code>SUB</code> establishes the table base in a register.</li>
 <li>Resolve table bases loaded from PC-relative Thumb literal-pool entries using target byte order.</li>
 <li>Import CodeView <code>LF_ALIAS</code> and legacy <code>LF_ALIAS_ST</code> typedefs into the Types database, preserving alias names and known storage widths.</li>

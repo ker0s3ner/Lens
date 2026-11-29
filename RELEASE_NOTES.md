@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Symbolize `QueryFullProcessImageName` flags as Win32 or native device-path requests in dynamic call arguments.
 - Add typed `QueryFullProcessImageNameA/W` and `GetProcessImageFileNameA/W` inspection calls, process-event categories, and API-specific BOOL/character-count result summaries.
 - Add typed `Nt/ZwQueryInformationThread` events and symbolize common thread-information classes, including `ThreadHideFromDebugger` and `ThreadBreakOnTermination`.
 - Import PDB function-pointer typedef aliases into the Types database with the alias name in the correct C declarator position.

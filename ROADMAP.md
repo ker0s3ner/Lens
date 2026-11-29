@@ -313,6 +313,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - 0.6.529 candidate: type `CheckRemoteDebuggerPresent`, `Nt/ZwSetInformationThread`, and `OutputDebugStringA/W`; summarize the `IsDebuggerPresent` result and separate remote-check API success from its debugger-presence output.
 - 0.6.529 candidate: type and dynamically flag `Nt/ZwQueryInformationThread`; symbolize common information classes such as `ThreadHideFromDebugger` and `ThreadBreakOnTermination`.
 - 0.6.529 candidate: import typed process-image path APIs and summarize BOOL success separately from returned character counts during runtime review.
+- 0.6.529 candidate: symbolize process-image path format flags as Win32 or native device paths.
 - Watched API events record whether the analyst stepped over the call; when its prototype is non-void, Lens captures the ABI return register only after execution reaches the validated next instruction.
 - Dynamic trace review now correlates adjacent PCs at call instructions to known callees, matches those callees to explainable static behavior signals, and highlights observed caller-to-callee transitions in order for defensive review.
 - 0.6.523: correlate observed memory-write APIs followed within 256 trace instructions by remote-thread/APC-control APIs; highlight both call sites in the debugger and export the sequence with PCs/steps as explicitly heuristic evidence.
