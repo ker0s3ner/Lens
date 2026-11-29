@@ -1456,8 +1456,11 @@ fn merge_safe_expression(e: &Ex) -> bool {
             Ex::Num(_) | Ex::Var(_) => true,
             Ex::Bin(_, a, b) => visit(a, budget) && visit(b, budget),
             Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => visit(a, budget),
-            // Do not duplicate loads, calls, ternaries, or opaque expressions across a merge.
-            Ex::Deref(..) | Ex::Call(..) | Ex::Tern(..) | Ex::Raw(..) => false,
+            Ex::Tern(condition, yes, no) => {
+                visit(condition, budget) && visit(yes, budget) && visit(no, budget)
+            }
+            // Do not duplicate loads, calls, or opaque expressions across a merge.
+            Ex::Deref(..) | Ex::Call(..) | Ex::Raw(..) => false,
         }
     }
     visit(e, &mut 256)
