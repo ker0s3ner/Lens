@@ -644,7 +644,7 @@ mod tests {
             }).unwrap();
             let unit = dwarf.unit(dwarf.units().next().unwrap().unwrap()).unwrap();
             let mut layouts = Vec::new();
-            type_defs(&Ctx { dwarf: &dwarf, little_endian: true }, &unit, &mut Vec::new(), &mut layouts).unwrap();
+            type_defs(&Ctx { dwarf: &dwarf, little_endian: true, long_size: 8, wchar_size: 4 }, &unit, &mut Vec::new(), &mut layouts).unwrap();
             if trailing_op.is_some() {
                 assert!(layouts.is_empty());
             } else {

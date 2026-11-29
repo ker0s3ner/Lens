@@ -842,7 +842,6 @@ fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, 
                 break;
             }
         }
-        let count = bound.unwrap_or(256).clamp(2, 1024) as usize;
         let base_register = raw_ops.split('[').nth(1).and_then(|s| s.split(',').next()).unwrap_or("").trim();
         let mut table = None;
         let mut movt_high = None;
