@@ -1170,6 +1170,13 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             // a comparison ternary mishandles NaNs and signed zeroes.
             set(dc, st, 0, Ex::Call(Box::new(var(base_mn)), vec![left, right]));
         }
+        (Fam::Rv, "fminm" | "fmaxm") if ops.len() >= 3 => {
+            let left = dc.g_val(st, o(1), None);
+            let right = dc.g_val(st, o(2), None);
+            // Zfa minimum/maximum propagate NaN if either input is NaN, unlike
+            // the base minimumNumber/maximumNumber instructions above.
+            set(dc, st, 0, Ex::Call(Box::new(var(base_mn)), vec![left, right]));
+        }
         (Fam::Rv, "fsgnj" | "fsgnjn" | "fsgnjx") if ops.len() >= 3 => {
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);

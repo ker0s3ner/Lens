@@ -1,6 +1,6 @@
 # Lens 0.6.529 — Fourier
 
-- Preserve RISC-V `fmin`/`fmax` as explicit pseudocode calls so NaN inputs and the architectural `-0.0 < +0.0` rule are not lost in a comparison ternary.
+- Preserve RISC-V `fmin`/`fmax` and Zfa `fminm`/`fmaxm` as explicit pseudocode calls, retaining their distinct NaN behavior and the architectural `-0.0 < +0.0` rule instead of approximating them with comparison ternaries.
 - Preserve single- and double-precision PowerPC and RISC-V `fmadd`, `fmsub`, `fnmadd`, and `fnmsub` instructions as fused `fmaf()`/`fma()` expressions in pseudocode, including addend and result negation, instead of implying a separately rounded multiply and add/subtract.
 - Resolve PowerPC <code>bctr</code> tail transfers through bounded <code>lis</code>/<code>addis</code>/<code>addi</code>, <code>ori</code>, and <code>mtctr</code> setup when they yield a known function/import address.
 - Classify RISC-V <code>JALR x0</code> as a jump and resolve bounded <code>AUIPC</code>/<code>LUI</code> plus <code>ADDI</code> register chains for known indirect tail-call targets, applying signed offsets and JALR's low-bit clearing rule.
