@@ -1,3 +1,27 @@
+# Lens 0.6.545 — Fourier
+
+Jump-table switches now structure cases whose bodies span straight-line basic blocks. The decompiler retains case fallthrough and shared exits when their control flow is unambiguous, and leaves branching or overlapping regions in the existing goto form.
+
+- Follow unconditional jumps through consecutive blocks within a case body.
+- Follow explicit fallthrough edges through consecutive blocks within a case body.
+- Emit statements from every recovered block in the original execution order.
+- Keep case labels attached to their original jump-table targets.
+- Structure a case that returns from its final block rather than its entry block.
+- Structure mixed switches where some cases return and others reach a shared continuation.
+- Recognize a shared continuation immediately following a case body.
+- Require all case exits to agree on the same shared continuation.
+- Stop case-body collection at a shared continuation with multiple incoming edges.
+- Preserve fallthrough from a multi-block case into the immediately following case.
+- Add `break` only when a case exits the switch to the shared continuation.
+- Keep return values and return statements on the actual terminal case block.
+- Reject case bodies that overlap or converge into another case's interior.
+- Reject external entries into the middle of a recovered case body.
+- Reject conditional branches inside a case body and preserve the goto fallback.
+- Reject indirect control flow inside a case body and preserve the goto fallback.
+- Reject backward, non-linear intra-case jumps instead of changing their execution order.
+- Keep non-case blocks outside the switch body available to the enclosing CFG walk.
+- Preserve conservative label/goto output whenever case ownership or exit behavior is ambiguous.
+
 # Lens 0.6.544 — Fourier
 
 The decompiler now renders eligible header-tested counting loops as C-style `for` loops. It preserves the original initialization, update order, and conservative control-flow fallbacks when it cannot prove the transformation safe.
