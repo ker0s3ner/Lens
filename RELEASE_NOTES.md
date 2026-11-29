@@ -1,3 +1,24 @@
+# Lens 0.6.541 — Fourier
+
+Pseudocode now recovers typed array subscripts from flattened pointer arithmetic with scaled indexes and constant byte displacements. Recovery supports byte arrays, large known element sizes, and both ascending and descending index expressions while retaining conservative fallbacks for ambiguous offsets.
+
+- Flatten nested pointer addition and subtraction before recognizing an array access.
+- Combine constant byte displacements with checked arithmetic.
+- Recognize `index * stride` when the index appears on either side of multiplication.
+- Recognize power-of-two strides expressed as left shifts.
+- Recover implicit unit-stride indexes for typed byte pointers.
+- Render accesses with positive constant byte bias as adjusted element indexes when aligned.
+- Render accesses with negative constant byte bias as adjusted element indexes when aligned.
+- Recover subtraction-based descending array indexes.
+- Combine mixed addition and subtraction terms into one index and displacement.
+- Support known element strides larger than 255 bytes.
+- Recognize shift-derived strides through 2^31 when they match a known pointee size.
+- Follow pointer typedefs when checking the pointee element size.
+- Require the inferred stride to equal the known element size.
+- Require constant byte displacements to land on element boundaries.
+- Reject multiple pointer bases and multiple variable index terms as ambiguous.
+- Keep unknown, mismatched, and unaligned accesses in the existing dereference form.
+
 # Lens 0.6.540 — Fourier
 
 Decompiler type recovery now follows C integer promotions for unary expressions, handles extended integer and enum ranges, and recognizes common Windows and POSIX scalar aliases throughout annotations, prototypes, layouts, and bitfields.
