@@ -546,10 +546,35 @@ fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, 
         return if out.iter().collect::<HashSet<_>>().len() >= 2 { out } else { vec![] };
     }
     let width = match raw.mnemonic.as_str() { "tbb" => 1usize, "tbh" => 2, _ => return vec![] };
-    let table_base = if raw.ops.to_ascii_lowercase().contains("pc") { at.saturating_add(4) & !3 } else { return vec![] };
     let parse = |s: &str| -> Option<u64> {
         let s = s.trim().trim_start_matches('#');
         s.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| s.parse().ok())
+    };
+    let operands = raw.ops.to_ascii_lowercase();
+    let memory = operands.split('[').nth(1).and_then(|s| s.split(']').next()).unwrap_or("");
+    let base_register = memory.split(',').next().unwrap_or("").trim();
+    let table_base = if base_register == "pc" {
+        at.saturating_add(4) & !3
+    } else {
+        let mut resolved = None;
+        for (&addr, _) in insns.range(..at).rev().take(24) {
+            let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
+            let ops = prev.ops.to_ascii_lowercase().split(", ").map(str::to_owned).collect::<Vec<_>>();
+            if ops.first().is_none_or(|dst| dst.trim() != base_register) { continue; }
+            if prev.mnemonic == "adr" && ops.len() >= 2 {
+                resolved = parse(&ops[1]);
+            } else if matches!(prev.mnemonic.as_str(), "add" | "sub")
+                && ops.len() >= 3 && ops[1].trim() == "pc"
+            {
+                let pc = addr.saturating_add(4) & !3;
+                if let Some(immediate) = parse(&ops[2]) {
+                    resolved = Some(if prev.mnemonic == "sub" { pc.saturating_sub(immediate) } else { pc.saturating_add(immediate) });
+                }
+            }
+            break;
+        }
+        let Some(table) = resolved else { return vec![] };
+        table
     };
     let mut bound = None;
     for (&addr, _) in insns.range(..at).rev().take(20) {

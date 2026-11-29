@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Recover Thumb TBB/TBH tables when the table base is held in a register established by an `ADR` or PC-relative `ADD`/`SUB`.
 - Import CodeView `LF_ALIAS` and legacy `LF_ALIAS_ST` typedefs into the Types database, preserve alias names in PDB lookups, and inherit known target storage widths.
 - Render PDB pointers to procedures as C function-pointer declarators, preserving pointer-valued return types and recognizing those declarations as pointer-sized fields.
 - Render PDB pointers to fixed arrays as C pointer-to-array declarators instead of invalid `T[N] *` spellings; retain pointer-sized field layout.
