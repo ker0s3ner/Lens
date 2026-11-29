@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Resolve PowerPC <code>bctr</code> tail transfers through bounded <code>lis</code>/<code>addis</code>/<code>addi</code>, <code>ori</code>, and <code>mtctr</code> setup when they yield a known function/import address.
 - Classify RISC-V <code>JALR x0</code> as a jump and resolve bounded <code>AUIPC</code>/<code>LUI</code> plus <code>ADDI</code> register chains for known indirect tail-call targets, applying signed offsets and JALR's low-bit clearing rule.
 - Resolve ARM64 indirect tail jumps when a bounded ADR/ADRP plus immediate ADD/SUB chain materializes a known function or import target; record the tail-call xref.
 - Resolve x86/x64 indirect tail jumps whose register target is built by a short MOV/LEA chain in the same basic block; include verified function/import targets in call relationships and xrefs.

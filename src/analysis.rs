@@ -465,6 +465,79 @@ fn resolve_riscv_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64
     None
 }
 
+/// Resolve a PowerPC `bctr` whose CTR value comes from a bounded lis/addi
+/// (or lis/ori) sequence in the same basic block.
+fn resolve_ppc_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&branch_addr, preceding) = block.insns.split_last()?;
+    if crate::multiarch::decode_info(bin, branch_addr)?.flow != Flow::IndirectJump
+        || crate::multiarch::one(bin, branch_addr)?.mnemonic != "bctr"
+    {
+        return None;
+    }
+    let mut wanted: Option<String> = None;
+    let mut offset = 0i64;
+    let mut used_ori = false;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let ops: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        if wanted.is_none() {
+            if instruction.mnemonic == "mtctr" { wanted = Some(ops.first()?.to_string()); }
+            continue;
+        }
+        let target_reg = wanted.as_deref()?.to_string();
+        let Some(destination) = ops.first() else { continue };
+        if *destination != target_reg.as_str() { continue; }
+        match instruction.mnemonic.as_str() {
+            "lis" | "addis" if ops.len() >= 2 => {
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let high = ((word & 0xffff) as u16 as i16 as i64) << 16;
+                if instruction.mnemonic != "lis" && ops[1] != "r0" {
+                    offset = offset.checked_add(high)?;
+                    wanted = Some(ops[1].to_string());
+                    continue;
+                }
+                let base = high as u64;
+                let base = if bin.arch == Arch::Ppc32 { base as u32 as u64 } else { base };
+                return if bin.arch == Arch::Ppc32 {
+                    Some((base as u32).wrapping_add(offset as i32 as u32) as u64)
+                } else {
+                    base.checked_add_signed(offset)
+                };
+            }
+            "addi" if ops.len() >= 3 => {
+                if used_ori { return None; }
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let immediate = (word as u16 as i16) as i64;
+                offset = offset.checked_add(immediate)?;
+                if ops[1] == "r0" {
+                    return if bin.arch == Arch::Ppc32 {
+                        Some((offset as i32 as u32) as u64)
+                    } else {
+                        Some(offset as u64)
+                    };
+                }
+                wanted = Some(ops[1].to_string());
+            }
+            "ori" if ops.len() >= 3 && ops[1] == target_reg.as_str() => {
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let immediate = (word as u16) as i64;
+                if offset & 0xffff != 0 { return None; }
+                offset |= immediate;
+                used_ori = true;
+            }
+            "mr" if ops.len() >= 2 => wanted = Some(ops[1].to_string()),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn itanium_type_name(symbol: &str) -> Option<String> {
     let s = symbol.trim_start_matches('_');
     let mut rest = s.strip_prefix("ZTI")?;
@@ -2114,6 +2187,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 resolve_arm64_indirect_tail_target(bin, block)
             } else if matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) {
                 resolve_riscv_indirect_tail_target(bin, block)
+            } else if matches!(bin.arch, Arch::Ppc32 | Arch::Ppc64) {
+                resolve_ppc_indirect_tail_target(bin, block)
             } else {
                 None
             };
