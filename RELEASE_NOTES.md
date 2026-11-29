@@ -1,5 +1,7 @@
 # Lens 0.6.529 — Fourier
 
+- Import named DWARF typedefs, including fixed and multidimensional array aliases, into the Types database with their recovered storage sizes.
+- Resolve array typedef sizes and element alignment through alias chains when laying out user-defined records.
 - Add paused native macOS general-register snapshots for x86_64 and AArch64 local-child and attached sessions, using the matching Mach thread-state flavor.
 - Surface native register-capture failures in debugger events instead of silently showing an empty register pane.
 - Preserve each watched-call event's captured registers, stack words, and string previews in an expandable event detail and both JSON export paths.

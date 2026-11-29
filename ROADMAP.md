@@ -2,6 +2,8 @@
 
 Working-tree update for **0.6.529 — Fourier** extends PDB typedef recovery, tracks MIPS floating-point registers and preserves compare predicates through FCC branches, alongside exact RISC-V division/remainder and min/max edge cases, infers no-return status from reachable CFG exits, resolves x86/x64, ARM64, RISC-V, and PowerPC indirect tail jumps through bounded register/address chains, recovers Thumb-2 register-indexed `ldr pc` switch tables, keeps PowerPC and RISC-V fused multiply-add operations explicit in pseudocode, adds Linux and macOS native debugger register and paused-memory views, and preserves per-event runtime call evidence. This remains an unreleased candidate. A provisional source-based re-audit estimates 44.2% weighted capability coverage; the 50% goal remains unmet, and candidate behavior has not been revalidated by a release build or runtime corpus.
 
+DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
+
 Dynamic sequence matching now normalizes module-qualified and import-decorated API names and includes section map/unmap, thread-context, and resume operations in targeted-process-control highlighting. Matches remain heuristic and do not prove API success or shared process identity.
 
 ARM-state inline `add pc, pc, index, lsl #2` switch slots now resolve validated direct branch stubs to their real case destinations, reducing artificial trampoline blocks in the CFG.

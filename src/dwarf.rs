@@ -211,6 +211,30 @@ fn type_defs<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, out: &mut Vec<String>, 
     let mut entries = unit.entries();
     while let Some((_, e)) = entries.next_dfs()? {
         let tag = e.tag();
+        if tag == gimli::DW_TAG_typedef {
+            let Some(name) = e.attr_value(gimli::DW_AT_name)?.and_then(|v| attr_string(c, unit, v)) else { continue };
+            let type_off = match e.attr_value(gimli::DW_AT_type)? {
+                Some(AttributeValue::UnitRef(offset)) => Some(offset),
+                _ => None,
+            };
+            let Some(size) = type_size(unit, type_off, 0) else { continue };
+            let target = tidy(&type_name(c, unit, type_off, 0));
+            if target == "void" || target == name { continue; }
+            out.push(format!("typedef {target} {name};"));
+            parsed.push(crate::types::StructDef {
+                name,
+                fields: vec![],
+                size,
+                alignment: 0,
+                long_size: c.long_size,
+                wchar_size: c.wchar_size,
+                is_union: false,
+                is_enum: false,
+                enum_values: vec![],
+                alias_of: Some(target),
+            });
+            continue;
+        }
         if !matches!(tag, gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type | gimli::DW_TAG_enumeration_type) {
             continue;
         }
