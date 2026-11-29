@@ -1,4 +1,10 @@
-## Release candidate: 0.6.558 — Fourier
+## Release candidate: 0.6.559 — Fourier
+
+Per-section entropy now uses evenly spaced samples capped at 64 KiB per file-backed section; measurements retain section addresses, file offsets, backed-byte counts, and executable/writable flags. The overview provides bounded rows and direct navigation, while static triage distinguishes high-entropy data, executable, and writable-executable sections as probabilistic clues. CLI reports and JSON include the measurements. The candidate records 16 app-facing changes; analysis stops after 128 eligible sections in [its release notes](docs/release-0.6.559.html). GitHub build pending; no local build or runtime validation has been performed. The latest built estimate remains 50.1% for 0.6.558; 0.6.559 has not been re-scored.
+
+Previous candidate: **Lens 0.6.558 — Fourier** batches dense call-graph drawing, makes symbol rendering resilient to demangler panics, and extends defensive triage with bounded read → crypto → file-mutation correlation plus static crypto/file capability clues. Its GitHub Actions run [46310328236](https://github.com/ker0s3ner/Lens/actions/runs/46310328236) passed; it remains unpublished on draft PR #26. Its source-based re-audit estimates 50.1% weighted capability (approximate uncertainty range 46.6–53.6%), provisionally crossing feature coverage but not establishing runtime equivalence.
+
+## Earlier candidate: 0.6.558 — Fourier
 
 This candidate batches dense call-graph drawing, makes symbol rendering resilient to demangler panics, and extends defensive triage with bounded read → crypto → file-mutation correlation plus static crypto/file capability clues. The trace sequence is heuristic: generic reads may target non-file handles, and ordering does not establish a shared file, successful encryption, or malicious intent. It has 26 app-facing changes in [the release notes](docs/release-0.6.558.html). GitHub Actions run <a href="https://github.com/ker0s3ner/Lens/actions/runs/46310328236">46310328236 passed</a>; release publication was skipped on the draft PR. No local build or installation was performed. The source-based re-audit estimates **50.1%** weighted capability (approximate uncertainty range **46.6–53.6%**); this provisionally crosses the 50% feature-coverage target but does not establish runtime equivalence.
 

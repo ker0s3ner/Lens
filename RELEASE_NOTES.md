@@ -1,3 +1,26 @@
+# Lens 0.6.559 — Fourier
+
+Static malware triage now measures entropy by file-backed section and gives analysts bounded, navigable evidence. Large sections are sampled evenly with a strict per-section byte cap; executable and writable flags remain visible so high-entropy data is not presented as a malware verdict.
+
+- Calculate Shannon entropy separately for each file-backed section.
+- Skip sections smaller than 1 KiB to avoid noisy tiny samples.
+- Sample large sections evenly across their full byte range.
+- Cap the entropy sample at 64 KiB per section and analysis at 128 eligible sections.
+- Report sampled bytes separately from total file-backed bytes.
+- Retain each section's virtual address and file offset.
+- Expose executable and writable permission flags with each measurement.
+- Add explainable triage evidence for sections of at least 4 KiB above 7.2/8 entropy.
+- Distinguish high-entropy executable sections from high-entropy data sections.
+- Give high-entropy writable executable sections a separate higher-severity heuristic.
+- Keep compression, encryption, and packing explanations explicitly probabilistic.
+- Show per-section entropy bars and permission flags in the app overview.
+- Navigate from a section measurement directly to its disassembly address.
+- Include section entropy records in CLI JSON analysis output.
+- Report when the 128-section cap omits additional eligible sections in the overview, CLI, and JSON.
+- Print section measurements in CLI report output.
+
+GitHub build pending. No local build or installation was performed. No parity-score increment is claimed before the candidate build and review.
+
 # Lens 0.6.558 — Fourier
 
 Dense call graphs now render zoomed-out edges and arrowheads from shared meshes, cache shortened labels, and fall back safely when symbol demangling fails. Dynamic traces also flag a bounded read → crypto → file-mutation sequence as a heuristic, with linked call-site evidence. Static triage reports crypto imports alongside file activity or removal APIs and links those clues to their import call sites. API order does not prove a shared file, successful encryption, or malicious intent.

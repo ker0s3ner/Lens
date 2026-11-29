@@ -429,6 +429,17 @@ fn cli(args: &[String]) -> bool {
                 "name": signal.name,
                 "evidence": signal.evidence,
             })).collect::<Vec<_>>(),
+            "section_entropy": det.section_entropy.iter().map(|section| serde_json::json!({
+                "name": section.name,
+                "address": section.address,
+                "file_offset": section.file_offset,
+                "backed_bytes": section.backed_bytes,
+                "sample_bytes": section.sample_bytes,
+                "entropy": section.entropy,
+                "executable": section.executable,
+                "writable": section.writable,
+            })).collect::<Vec<_>>(),
+            "section_entropy_truncated": det.section_entropy_truncated,
             "strings": an.strings.len(),
             "imports": bin.imports.len(),
             "exports": bin.exports.len(),
@@ -452,6 +463,10 @@ fn cli(args: &[String]) -> bool {
         for g in &det.packers { println!("packer: {} ({:.0}%)", g.name, g.score * 100.0); }
         for (n, on) in &det.protections { println!("protection: {n} = {on}"); }
         println!("conv: {} | stripped {} | debug {} | entropy {:.2} | sha256 {}", det.conv.label(), det.stripped, det.has_debug_info, det.overall_entropy, det.sha256);
+        for section in &det.section_entropy {
+            println!("section entropy: {} at 0x{:X} = {:.2}/8 ({} of {} file-backed bytes; {}{})", section.name, section.address, section.entropy, section.sample_bytes, section.backed_bytes, if section.executable { "X" } else { "" }, if section.writable { "W" } else { "" });
+        }
+        if det.section_entropy_truncated { println!("section entropy: additional eligible sections omitted at the 128-section cap"); }
         if let Some(a) = &det.asar { println!("asar: {} files, {} js, {} bytes at {}", a.files, a.js_files, a.bytes, a.path.display()); if let Some(i) = args.iter().position(|x| x == "--extract") { if let Some(d) = args.get(i + 1) { println!("extracted {:?}", source::extract_asar(&a.path, std::path::Path::new(d))); } } }
         println!("main: {:?}", det.main.as_ref().map(|(a, h)| format!("{a:X} via {h}")));
         for c in &det.capabilities { println!("cap {}: {}", c.name, c.apis.join(", ")); }

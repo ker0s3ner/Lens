@@ -79,6 +79,20 @@ pub struct BehaviorCallSite {
     pub function: String,
 }
 
+/// Bounded entropy evidence for one file-backed segment. `sample_bytes` may
+/// be smaller than `backed_bytes` when a segment is larger than the scan cap.
+#[derive(Clone, Debug)]
+pub struct SegmentEntropy {
+    pub name: String,
+    pub address: u64,
+    pub file_offset: Option<u64>,
+    pub backed_bytes: u64,
+    pub sample_bytes: usize,
+    pub entropy: f32,
+    pub executable: bool,
+    pub writable: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Detection {
     /// "Windows GUI program", "macOS app", "Linux program", …
@@ -114,6 +128,10 @@ pub struct Detection {
     pub threat_signals: Vec<ThreatSignal>,
     /// Bounded static import callsites that directly support import-based triage signals.
     pub behavior_call_sites: Vec<BehaviorCallSite>,
+    /// Per-segment entropy using bounded, evenly spaced samples.
+    pub section_entropy: Vec<SegmentEntropy>,
+    /// True when more eligible file-backed sections exist than are analyzed.
+    pub section_entropy_truncated: bool,
 }
 
 fn normalized_api_name(name: &str) -> String {
@@ -193,7 +211,7 @@ fn correlated_signal(out: &mut Vec<ThreatSignal>, capabilities: &[Capability], l
     }
 }
 
-fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &[(String, bool)], entropy: f32) -> Vec<ThreatSignal> {
+fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &[(String, bool)], entropy: f32, sections: &[SegmentEntropy]) -> Vec<ThreatSignal> {
     let mut out = Vec::new();
     let has = |name: &str| capabilities.iter().find(|c| c.name == name);
     if let Some(c) = has("Processes") {
@@ -283,6 +301,17 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     }
     if entropy >= 7.4 {
         out.push(ThreatSignal { severity: 2, name: "High file entropy".into(), evidence: format!("overall entropy {:.2} of 8; compressed or encrypted content is possible", entropy) });
+    }
+    let high_sections = sections.iter().filter(|section| section.backed_bytes >= 4096 && section.entropy >= 7.2).collect::<Vec<_>>();
+    if !high_sections.is_empty() {
+        let examples = high_sections.iter().take(8).map(|section| format!("{} ({:.2}/8, {} bytes{})", section.name, section.entropy, section.backed_bytes, if section.executable { ", executable" } else { "" })).collect::<Vec<_>>().join("; ");
+        let executable = high_sections.iter().any(|section| section.executable);
+        let writable_executable = high_sections.iter().any(|section| section.executable && section.writable);
+        out.push(ThreatSignal {
+            severity: if writable_executable { 3 } else if executable { 2 } else { 1 },
+            name: if writable_executable { "High-entropy writable executable section" } else if executable { "High-entropy executable section" } else { "High-entropy file-backed sections" }.into(),
+            evidence: format!("Evenly sampled file-backed section entropy (minimum 4 KiB; maximum 64 KiB sampled per section): {examples}{}; compression, encryption, or packed content is possible, not proven", if high_sections.len() > 8 { format!("; {} additional section(s) omitted", high_sections.len() - 8) } else { String::new() }),
+        });
     }
     if protections.iter().any(|(name, enabled)| *enabled && name.to_ascii_lowercase().contains("aslr")) {
         out.push(ThreatSignal { severity: 1, name: "ASLR enabled".into(), evidence: "hardening context; not inherently suspicious".into() });
@@ -428,6 +457,43 @@ fn entropy_of(b: &[u8]) -> f32 {
         let p = *v as f32 / n;
         -p * p.log2()
     }).sum()
+}
+
+fn sampled_segment_entropy(bytes: &[u8], max_sample: usize) -> (f32, usize) {
+    if bytes.len() <= max_sample {
+        return (entropy_of(bytes), bytes.len());
+    }
+    let stride = bytes.len().div_ceil(max_sample);
+    let sample = bytes.iter().step_by(stride).copied().collect::<Vec<_>>();
+    (entropy_of(&sample), sample.len())
+}
+
+fn section_entropy(bin: &Binary) -> (Vec<SegmentEntropy>, bool) {
+    const MIN_SECTION_BYTES: usize = 1024;
+    const MAX_SECTION_SAMPLE: usize = 64 * 1024;
+    const MAX_SECTIONS: usize = 128;
+
+    let mut results = Vec::new();
+    for segment in &bin.segments {
+        if segment.file_len < MIN_SECTION_BYTES as u64 { continue; }
+        let bytes = bin.segment_bytes(segment);
+        let backed_len = usize::try_from(segment.file_len).unwrap_or(0).min(bytes.len());
+        let bytes = &bytes[..backed_len];
+        if bytes.len() < MIN_SECTION_BYTES { continue; }
+        if results.len() == MAX_SECTIONS { return (results, true); }
+        let (entropy, sample_bytes) = sampled_segment_entropy(bytes, MAX_SECTION_SAMPLE);
+        results.push(SegmentEntropy {
+            name: segment.name.clone(),
+            address: segment.start,
+            file_offset: segment.file_offset,
+            backed_bytes: bytes.len() as u64,
+            sample_bytes,
+            entropy,
+            executable: segment.exec,
+            writable: segment.write,
+        });
+    }
+    (results, false)
 }
 
 // ---------------------------------------------------------------- format specific readers
@@ -1070,6 +1136,7 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
     }
     let sha = sha256(&bytes);
 
+    let (section_entropy, section_entropy_truncated) = section_entropy(bin);
     let mut det = Detection {
         kind,
         os,
@@ -1095,9 +1162,11 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
         crypto,
         threat_signals: vec![],
         behavior_call_sites: vec![],
+        section_entropy,
+        section_entropy_truncated,
         asar: crate::source::find_asar(&bin.path).and_then(|p| crate::source::asar_info(&p)),
     };
-    det.threat_signals = threat_signals(&det.capabilities, &det.packers, &det.protections, det.overall_entropy);
+    det.threat_signals = threat_signals(&det.capabilities, &det.packers, &det.protections, det.overall_entropy, &det.section_entropy);
     det.behavior_call_sites = behavior_call_sites(an, &det.threat_signals);
     det.main = find_main(bin, an, &det);
     det.plan = plan(bin, &det);
@@ -1276,7 +1345,7 @@ mod tests {
             Capability { name: "Anti-debugging", apis: vec!["IsDebuggerPresent".into()] },
             Capability { name: "Network", apis: vec!["connect".into()] },
         ];
-        let signals = threat_signals(&caps, &[], &[], 4.0);
+        let signals = threat_signals(&caps, &[], &[], 4.0, &[]);
         assert_eq!(signals[0].severity, 2);
         assert!(signals.iter().any(|s| s.name == "Process execution" && s.evidence.contains("CreateProcess")));
         assert!(signals.iter().any(|s| s.name == "Network communication"));
@@ -1287,7 +1356,7 @@ mod tests {
     fn expanded_behavior_categories_remain_visible() {
         let names = ["Processes", "Files", "System info", "Loads code at run time", "Threads & timing", "Cryptography"];
         let caps = names.iter().map(|name| Capability { name: (*name).into(), apis: vec![format!("{name}_api")] }).collect::<Vec<_>>();
-        let signals = threat_signals(&caps, &[], &[], 4.0);
+        let signals = threat_signals(&caps, &[], &[], 4.0, &[]);
         assert!(signals.iter().any(|s| s.name == "Runtime code loading"));
         assert!(signals.iter().any(|s| s.name == "Filesystem activity"));
         assert!(signals.iter().any(|s| s.name == "Broad capability profile"));
@@ -1304,7 +1373,7 @@ mod tests {
             ("RELRO".into(), false),
             ("fortify".into(), false),
         ];
-        let signals = threat_signals(&[], &[], &protections, 4.0);
+        let signals = threat_signals(&[], &[], &protections, 4.0, &[]);
         for name in ["ASLR disabled", "DEP or NX disabled", "Stack protection disabled", "Control-flow guard disabled", "RELRO disabled", "Runtime fortification unavailable"] {
             assert!(signals.iter().any(|signal| signal.name == name), "missing {name}");
         }

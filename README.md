@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.553 — Fourier**. Release candidate **0.6.558 — Fourier** batches dense call-graph rendering and adds bounded crypto/file activity triage to static and dynamic analysis. Its 26 app-facing changes are documented in [in-app release notes](RELEASE_NOTES.md), [candidate details](docs/release-0.6.558.html), and the [GitHub Pages release archive](docs/releases.html); GitHub Actions run [46310328236](https://github.com/ker0s3ner/Lens/actions/runs/46310328236) passed; release publication was skipped on [draft PR #26](https://github.com/ker0s3ner/Lens/pull/26). No local build or installation was performed.
+Latest published GitHub build: **0.6.553 — Fourier**. Release candidate **0.6.559 — Fourier** adds bounded per-section entropy evidence with navigation, triage signals, and CLI/JSON output. Its 16 app-facing changes are documented in [in-app release notes](RELEASE_NOTES.md), [candidate details](docs/release-0.6.559.html), and the [GitHub Pages release archive](docs/releases.html). GitHub Actions build pending; no local build or installation was performed.
 
 The Linux large-file GitHub gate analyzed a 104,865,792-byte synthetic ELF with 128 MiB zero-fill in 4.624 seconds at 212.57 MiB peak RSS (384 MiB limit). This is one synthetic workload, not a broad performance guarantee.
 

@@ -569,6 +569,30 @@ impl LensApp {
                                 kv(ui, &p, "Found", &l.an.stats);
                             });
                             card(ui, &p, "Where things are (sections)", |ui| section_map(ui, &p, bin, &mut acts));
+                            card(ui, &p, "Entropy by section (bounded sample)", |ui| {
+                                if det.section_entropy.is_empty() {
+                                    ui.label(RichText::new("No file-backed sections of at least 1 KiB.").small().color(p.muted));
+                                }
+                                for section in det.section_entropy.iter().take(32) {
+                                    let flags = format!("{}{}", if section.executable { "X" } else { "" }, if section.writable { "W" } else { "" });
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button(format!("{} · {:X}", section.name, section.address)).clicked() {
+                                            acts.push(Action::Goto(section.address));
+                                            acts.push(Action::SetView(View::Text));
+                                        }
+                                        bar(ui, &p, section.entropy / 8.0, if section.entropy >= 7.2 { p.edge_not } else { p.edge_taken }, 64.0);
+                                        ui.label(RichText::new(format!("{:.2}/8 · {} · {} B", section.entropy, if flags.is_empty() { "—" } else { &flags }, section.backed_bytes)).small().color(p.muted))
+                                            .on_hover_text(format!("Sampled {} of {} file-backed bytes{}", section.sample_bytes, section.backed_bytes, section.file_offset.map(|offset| format!("; file offset {offset:X}")).unwrap_or_default()));
+                                    });
+                                }
+                                if det.section_entropy.len() > 32 {
+                                    ui.label(RichText::new(format!("{} additional sections omitted from this view", det.section_entropy.len() - 32)).small().color(p.muted));
+                                }
+                                if det.section_entropy_truncated {
+                                    ui.label(RichText::new("Analysis is capped at the first 128 eligible sections.").small().color(p.muted));
+                                }
+                                ui.label(RichText::new("High entropy can indicate compression, encryption, or packed data; it is not proof of malware.").small().color(p.faint));
+                            });
                             card(ui, &p, "Randomness across the file", |ui| entropy_chart(ui, &p, det));
                             card(ui, &p, "Imports by library", |ui| import_bars(ui, &p, bin));
                             card(ui, &p, "Biggest functions", |ui| function_size_chart(ui, &p, l, &mut acts));

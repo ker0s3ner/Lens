@@ -1,0 +1,18 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.559 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.559 — Fourier</h1><p class="lead">Bounded per-section entropy evidence for malware triage.</p><p>GitHub build pending. No local build or installation was performed.</p><ul>
+<li>Calculate Shannon entropy for each file-backed section.</li>
+<li>Skip sections smaller than 1 KiB to avoid noisy tiny samples.</li>
+<li>Sample large sections evenly across their full byte range.</li>
+<li>Cap the sample at 64 KiB per section and analysis at 128 eligible sections.</li>
+<li>Report sampled bytes separately from total file-backed bytes.</li>
+<li>Retain each section's virtual address and file offset.</li>
+<li>Expose executable and writable permission flags with each measurement.</li>
+<li>Include sections of at least 4 KiB above 7.2/8 in explainable static triage.</li>
+<li>Raise executable high-entropy evidence above ordinary data-section evidence.</li>
+<li>Give high-entropy writable executable sections a distinct higher-severity heuristic.</li>
+<li>Keep compression, encryption, and packing language explicitly probabilistic.</li>
+<li>Show per-section entropy bars and permission flags in the app overview.</li>
+<li>Navigate from a section measurement directly to its disassembly address.</li>
+<li>Include section entropy records in CLI JSON analysis output.</li>
+<li>Report when the 128-section cap omits eligible sections in the overview, CLI, and JSON.</li>
+<li>Print section measurements in CLI report output.</li>
+</ul><p>The new signal is a triage clue, not proof of malware. No parity-score increment is claimed before the candidate build and review.</p></div></main></body></html>
