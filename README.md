@@ -2,9 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.552 — Fourier**. The decompiler now recovers differing constant values assigned on both sides of a direct conditional diamond and substitutes a C-style conditional expression at the merge, while keeping conservative behavior for unsafe or irregular control flow. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.552), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed the unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, regression, and large-file gates. Artifact SHA-256: 597c7e8fc6d48faf163053953fe89d70d781463c943219c7025fb496c6b740f7. No local app build or installation was performed.
+Latest published GitHub build: **0.6.553 — Fourier**. The decompiler now recovers conditional values at direct two-arm CFG merges from safe pure expressions as well as constants, provided neither branch changes the condition or any variable read by the incoming values. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.553), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed the unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, regression, and large-file gates. Artifact SHA-256: 1472093a97b430def4d499979268e2219d4eacf54a32a78d9768d36831f60f02. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
+
+0.6.553 recovers safe pure-expression values at two-arm CFG merges.
 
 0.6.552 recovers conditional constants at safe two-arm CFG merges.
 
@@ -59,7 +61,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest incremental source audit through **0.6.552 estimates 47.8% weighted IDA Pro capability coverage**, with an approximate **44.3–51.3% uncertainty range**. This applies conservative rubric adjustments through 0.6.552, including DWARF/PDB local recovery and safe conditional-value reconstruction at CFG merges. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The latest incremental source audit through **0.6.553 estimates 48.0% weighted IDA Pro capability coverage**, with an approximate **44.5–51.5% uncertainty range**. This applies conservative rubric adjustments through 0.6.553, including DWARF/PDB local recovery and safe pure-expression reconstruction at CFG merges. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
