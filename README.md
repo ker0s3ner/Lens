@@ -2,11 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.546 — Fourier**. Dense call graphs now cache edge geometry, cap rendered edges at 768, prioritize links to the selected function, and simplify edges when zoomed out. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.546), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: df02b1d79a31fcc8c8fdc6c3d9d6a752cfd255d54cf26777b53b4b1e1f9d6773. No local app build or installation was performed.
+Latest published GitHub build: **0.6.547 — Fourier**. Mach-O analysis now recognizes Objective-C runtime and dyld APIs with typed prototypes, and debugger behavior review separates runtime reflection from code loading. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.547), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: 394bdeadd6ca4b642c7f9a05ce233597a80a2e1e9a3cd0b3c669eb721014ef74. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
-0.6.546 improves dense call-graph rendering and keeps the selected function's direct links visible under truncation.
+0.6.547 adds Objective-C runtime and dyld signatures plus a filterable runtime-reflection behavior category.
 
 0.6.545 structures multi-block jump-table cases with shared exits and safe fallthrough.
 
@@ -53,7 +53,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-A manual source re-audit through **0.6.546 estimates 46.8% weighted IDA Pro capability coverage**, with a **43.2–50.2% uncertainty range**. The estimate credits safe counting-loop and multi-block switch structuring; the 0.6.546 rendering work improves responsiveness without changing the capability score. It does not establish 50% parity, because broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The latest manual source re-audit through **0.6.546 estimated 46.8% weighted IDA Pro capability coverage**, with a **43.2–50.2% uncertainty range**. Version 0.6.547 broadens Objective-C runtime API and behavior coverage, but has not yet received a full parity re-audit. It does not establish 50% parity, because broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
