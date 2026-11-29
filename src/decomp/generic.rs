@@ -1303,7 +1303,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         if matches!(mn, "be16" | "be32" | "be64" | "le16" | "le32" | "le64") {
             let bits = mn[2..].parse::<u8>().unwrap_or(64);
-            let swap = mn.starts_with("be") != dc.bin.big;
+            let swap = mn.starts_with("be") != dc.bin.big_endian;
             let source = dc.g_val(st, o(0), None);
             let ty = match bits { 16 => "uint16_t", 32 => "uint32_t", _ => "uint64_t" };
             let value = if swap {
