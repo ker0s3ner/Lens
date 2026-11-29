@@ -1,6 +1,6 @@
 # Lens 0.6.554 — Fourier
 
-Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. Pseudocode also names 20 common Linux helper IDs, uses their typed argument lists, and models endian conversion and 32/64-bit min/max instructions. CO-RE relocation and kernel runtime verification remain outside this release.
+Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. Pseudocode also names 20 common Linux helper IDs, uses their typed argument lists, and models endian conversion and 32/64-bit min/max instructions. LLDB can set aligned read, write, or read/write data watchpoints at 1, 2, 4, or 8 bytes from the debugger's memory view. CO-RE relocation and kernel runtime verification remain outside this release.
 
 - Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
 - Add eBPF to the architecture selector and CLI raw-architecture list.
@@ -52,7 +52,10 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Bound BTF section size, type count, string access, recursion depth, and all file/address ranges.
 - Keep unsupported BTF kinds and invalid or unmapped records out of imported type data.
 - Leave CO-RE relocations, `.BTF.ext`, split BTF, verifier semantics, and kernel runtime debugging unsupported.
-- Provisional IDA Pro parity estimate is 49.0% weighted capability coverage; the 50% target remains unmet.
+- Set LLDB data watchpoints for aligned 1/2/4/8-byte addresses in read, write, or read/write mode.
+- Validate hexadecimal addresses, alignment, size, and paused-target state before issuing a watchpoint command.
+- Surface target watchpoint-slot and resource errors in the debugger console and stop-event flow.
+- Provisional IDA Pro parity estimate is 49.1% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier

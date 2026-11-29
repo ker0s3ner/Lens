@@ -94,6 +94,32 @@ enum Kind {
     Watch(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WatchAccess {
+    Read,
+    #[default]
+    Write,
+    ReadWrite,
+}
+
+impl WatchAccess {
+    fn lldb(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Write => "Write",
+            Self::ReadWrite => "Read/write",
+        }
+    }
+}
+
 struct Req {
     kind: Kind,
     cmd: String,
@@ -147,6 +173,8 @@ pub struct DbgUi {
     pub remote: String,
     pub attach_pid: String,
     pub memory_address: String,
+    memory_watch_size: usize,
+    memory_watch_access: WatchAccess,
     pub hardware_breakpoints: bool,
     pub behavior_watch: bool,
     pub behavior_strings: bool,
@@ -1670,6 +1698,26 @@ impl Dbg {
         Ok(())
     }
 
+    fn set_memory_watchpoint(&mut self, address: &str, size: usize, access: WatchAccess) -> Result<(), String> {
+        if self.state != RunState::Stopped {
+            return Err("Pause the target before setting a memory watchpoint.".into());
+        }
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return Err("Memory watchpoint size must be 1, 2, 4, or 8 bytes.".into());
+        }
+        let address = address.trim().strip_prefix("0x").or_else(|| address.trim().strip_prefix("0X")).unwrap_or(address.trim());
+        if address.is_empty() || address.len() > 16 || !address.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Enter a valid hexadecimal memory address.".into());
+        }
+        let address = u64::from_str_radix(address, 16).map_err(|_| "Enter a valid hexadecimal memory address.")?;
+        if address % size as u64 != 0 {
+            return Err(format!("Align the address to the selected {size}-byte watchpoint size."));
+        }
+        let ty = match size { 1 => "unsigned char", 2 => "unsigned short", 4 => "unsigned int", _ => "unsigned long long" };
+        self.command(&format!("watchpoint set expression -w {} -s {size} -- *({ty}*)0x{address:X}", access.lldb()));
+        Ok(())
+    }
+
     /// Reads lldb's output. Returns the new program counter (static address) when the program stopped somewhere new.
     pub fn poll(&mut self) -> Option<u64> {
         let mut new_pc = None;
@@ -2054,6 +2102,7 @@ impl LensApp {
         let mut remove_watch: Option<usize> = None;
         let mut add_watch = false;
         let mut read_memory = false;
+        let mut set_memory_watchpoint = false;
         let mut trace_instructions: Option<usize> = None;
         let mut stop_instruction_trace = false;
         let mut set_condition: Option<(u64, String)> = None;
@@ -2510,6 +2559,23 @@ impl LensApp {
                         ui.label(RichText::new("MEMORY").small().color(p.faint));
                         ui.add(TextEdit::singleline(&mut ui_state.memory_address).desired_width(160.0).font(FontId::monospace(13.0)).hint_text("hex address"));
                         if ui.add_enabled(d.state == RunState::Stopped, egui::Button::new("Read 128 bytes")).clicked() { read_memory = true; }
+                        egui::ComboBox::from_id_salt("debugger_memory_watch_size")
+                            .selected_text(format!("{} bytes", match ui_state.memory_watch_size { 1 | 2 | 4 | 8 => ui_state.memory_watch_size, _ => 4 }))
+                            .show_ui(ui, |ui| {
+                                for size in [1, 2, 4, 8] {
+                                    ui.selectable_value(&mut ui_state.memory_watch_size, size, format!("{size} byte{}", if size == 1 { "" } else { "s" }));
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("debugger_memory_watch_access")
+                            .selected_text(ui_state.memory_watch_access.label())
+                            .show_ui(ui, |ui| {
+                                for access in [WatchAccess::Read, WatchAccess::Write, WatchAccess::ReadWrite] {
+                                    ui.selectable_value(&mut ui_state.memory_watch_access, access, access.label());
+                                }
+                            });
+                        if ui.add_enabled(d.state == RunState::Stopped, egui::Button::new("Break on access"))
+                            .on_hover_text("Set an LLDB hardware data watchpoint at this address. Available slots depend on the target processor.")
+                            .clicked() { set_memory_watchpoint = true; }
                     });
                     ScrollArea::vertical().id_salt("dbg_mem").max_height(100.0).show(ui, |ui| {
                         for line in &d.memory { ui.label(RichText::new(line).monospace().small()); }
@@ -2572,6 +2638,12 @@ impl LensApp {
             }
             if read_memory {
                 if let Err(error) = d.read_memory(&self.tools2.dbg.memory_address) {
+                    d.log_console(error);
+                }
+            }
+            if set_memory_watchpoint {
+                let size = match self.tools2.dbg.memory_watch_size { 1 | 2 | 4 | 8 => self.tools2.dbg.memory_watch_size, _ => 4 };
+                if let Err(error) = d.set_memory_watchpoint(&self.tools2.dbg.memory_address, size, self.tools2.dbg.memory_watch_access) {
                     d.log_console(error);
                 }
             }
