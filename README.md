@@ -24,7 +24,7 @@ Unreleased source batch for **0.6.529 — Fourier** broadens runtime API argumen
 
 ## IDA Pro parity status
 
-The last full weighted audit (0.6.514) measured **41.8% of IDA Pro's breadth**; the practical estimate at that audit was **about 42–47%**. Builds 0.6.515–0.6.529 have not yet been scored in a fresh category audit. Lens remains below the 50% target because its decompiler and type recovery are shallower, processor-specific analysis is narrower, Linux remote debugging remains LLDB-based, process-tree selection is limited, and large-file validation still needs a broader real-binary corpus. See the roadmap for current scope and evidence.
+The 0.6.529 source candidate scores an estimated **44.2% weighted capability coverage** against IDA Pro, up from the 0.6.514 audit's 41.8%. This is a provisional source-based engineering estimate, not a runtime-quality or reliability score; its plausible range is 40–48%, and the candidate is not a published build. IDA's official product pages describe 70+ processor families and 15+ decompilers, while Lens currently has six ISA families and its decompiler depth varies substantially by architecture. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
