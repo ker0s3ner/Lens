@@ -1,3 +1,27 @@
+# Lens 0.6.531 — Fourier
+
+- Lift compressed RISC-V `c.not` as a bitwise complement of the destination's current value.
+- Lift compressed RISC-V `c.neg` as two's-complement negation of the destination's current value.
+- Lift Zcb `c.zext.b` with an explicit eight-bit mask.
+- Lift Zcb `c.zext.h` with an explicit sixteen-bit mask.
+- Lift Zcb `c.zext.w` with an explicit 32-bit mask for RV64 semantics.
+- Lift Zcb `c.sext.b` with an explicit signed eight-bit cast.
+- Lift Zcb `c.sext.h` with an explicit signed sixteen-bit cast.
+- Lift Zcb `c.sext.w` with an explicit signed 32-bit cast.
+- Lift compressed RISC-V `c.mul` with implicit-destination and explicit three-register operand forms.
+- Keep RV32 behavior correct for zero-extending word forms by applying a mask at the destination width.
+- Cap call-graph symbol demangling at 4 KiB and bound stored node labels to 96 characters.
+- Bound call-graph thunk labels and node subtitles so binary-provided symbols cannot create oversized UI text.
+- Make shared UI text truncation scan only the requested prefix instead of traversing the full input string.
+- Draw each visible call-graph curve as one cubic shape rather than several separately submitted line segments.
+- Draw call-graph arrowheads as a single filled triangle instead of three line segments.
+- Hide call-graph node names below 0.5× zoom, where labels are too small to read.
+- Hide call-graph subtitles and no-return labels below 0.75× zoom to reduce dense-view drawing work.
+- Keep a useful bounded function name in hover tooltips when the on-box label is shortened.
+
+The provisional 44.2% IDA Pro estimate is from the 0.6.529 source review and has not been re-audited for this candidate. The 50% goal remains unmet.
+
+
 # Lens 0.6.530 — Fourier
 
 - Lift common RISC-V compressed integer ALU forms (`c.sub`, `c.and`, `c.or`, `c.xor`, and `c.andi`) into expressions using the destination's current value where the ISA uses a two-operand form.
