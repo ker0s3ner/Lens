@@ -803,6 +803,22 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         ["writefile", "writefileex", "ntwritefile", "zwwritefile", "fwrite", "fwrite_unlocked", "write", "pwrite", "pwrite64", "writev", "pwritev", "pwritev2"]
             .iter().any(|api| has_api_variant(&name, api))
     };
+    let is_service_manager_open = |name: &str| {
+        let name = api_basename(name);
+        ["openscmanager"].iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_service_create = |name: &str| {
+        let name = api_basename(name);
+        ["createservice"].iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_service_configure = |name: &str| {
+        let name = api_basename(name);
+        ["changeserviceconfig", "changeserviceconfig2"].iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_service_start = |name: &str| {
+        let name = api_basename(name);
+        ["startservice"].iter().any(|api| has_api_variant(&name, api))
+    };
     let execution_kind = |name: &str| {
         let name = api_basename(name);
         if matches!(name.as_str(), "execl" | "execle" | "execlp" | "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "posix_spawn" | "posix_spawnp" | "system" | "popen")
@@ -958,6 +974,42 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![discovery.4.clone(), control.4.clone()],
+        });
+    }
+    // Service installation/configuration followed by start is a useful
+    // persistence-triage pattern, but the trace cannot establish API success
+    // or that the same service handle was used throughout.
+    for (start_index, start_call) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_service_start(&start_call.4) { continue; }
+        let stage_start = start_index.saturating_sub(32);
+        let Some(stage_index) = calls[stage_start..start_index]
+            .iter()
+            .rposition(|call| is_service_create(&call.4) || is_service_configure(&call.4))
+            .map(|offset| stage_start + offset)
+        else { continue };
+        let stage = &calls[stage_index];
+        if start_call.0.saturating_sub(stage.0) > 256 { continue; }
+        let manager_start = stage_index.saturating_sub(32);
+        let manager = calls[manager_start..stage_index]
+            .iter()
+            .rposition(|call| is_service_manager_open(&call.4))
+            .map(|offset| &calls[manager_start + offset])
+            .filter(|call| stage.0.saturating_sub(call.0) <= 256 && start_call.0.saturating_sub(call.0) <= 256);
+        let first = manager.unwrap_or(stage);
+        sequences.push(RuntimeBehaviorSequence {
+            kind: if is_service_create(&stage.4) { "ordered_service_create_then_start" } else { "ordered_service_reconfigure_then_start" },
+            first_step: first.0,
+            last_step: start_call.0,
+            first_pc: first.2,
+            last_pc: start_call.2,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: if let Some(manager) = manager {
+                vec![manager.4.clone(), stage.4.clone(), start_call.4.clone()]
+            } else {
+                vec![stage.4.clone(), start_call.4.clone()]
+            },
         });
     }
     // This ordered API pattern is useful when triaging process hollowing, but
