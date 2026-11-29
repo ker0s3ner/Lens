@@ -341,7 +341,7 @@ The candidate's gains reflect bounded tail-call/switch recovery, CFG and type-pr
 - Interactive pseudocode variable renaming and validated local retyping are available and persist per function; navigation and synchronization with disassembly still need improvement.
 
 ## Phase 4 - Type system and libraries
-- 0.6.529 candidate: fixed and multidimensional array typedefs now receive checked element counts, total sizes, and element alignment, including pointer-element arrays.
+- 0.6.529 candidate: fixed and multidimensional array typedefs now receive checked element counts, total sizes, and element alignment, including pointer-element arrays; record fields retain every dimension and applied array aliases expand into navigable offsets.
 - Expand the C-like type parser: structs, unions, basic enums, scalar/pointer/function-pointer aliases, bounded fixed and multidimensional array typedefs, nested records, bounded field arrays, scoped `#pragma pack` and simple packed integer bitfields are supported; compiler-specific bitfield ABI/layout rules remain.
 - Extend the built-in/user prototype library (about 230 signatures) and improve type propagation from prototypes into variables, memory accesses, and pseudocode. Built-in entries now cover Windows service management/status and driver loading, Unicode registry enumeration and value access, WinHTTP/WinINet request/download flows, and Credential Manager read/write/delete APIs with typed pointer arguments.
 - Generate and ship broader versioned signature/type libraries from system libraries (libSystem, libc, MSVC CRT and platform frameworks); the current built-in prototype set is not a complete type library.

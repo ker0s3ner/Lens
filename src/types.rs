@@ -53,6 +53,46 @@ pub struct EnumValue {
 fn default_long_size() -> u32 { 8 }
 fn default_wchar_size() -> u32 { 2 }
 
+fn parse_array_extents(mut suffix: &str, declaration: &str) -> Result<Vec<u32>, String> {
+    let mut extents = Vec::new();
+    while let Some(after_open) = suffix.strip_prefix('[') {
+        let Some((extent, after_close)) = after_open.split_once(']') else {
+            return Err(format!("Missing closing bracket in array declaration `{declaration}`"));
+        };
+        let value = extent.trim();
+        let count = value.parse::<u32>().ok()
+            .or_else(|| u32::from_str_radix(value.trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+            .filter(|n| *n > 0)
+            .ok_or(format!("Unsupported array size in `{declaration}`"))?;
+        extents.push(count);
+        suffix = after_close.trim_start();
+    }
+    if !suffix.is_empty() {
+        return Err(format!("Unsupported array declarator `{declaration}`"));
+    }
+    Ok(extents)
+}
+
+fn array_count(extents: &[u32], declaration: &str) -> Result<u32, String> {
+    extents.iter().try_fold(1u32, |total, extent| total.checked_mul(*extent))
+        .ok_or_else(|| format!("Array size overflows in `{declaration}`"))
+}
+
+fn resolve_array_typedef(ty: &str, structs: &[StructDef]) -> Option<(String, Vec<u32>)> {
+    let mut name = ty.trim().trim_start_matches("const ").trim();
+    for _ in 0..=structs.len() {
+        if let Some(open) = name.find('[') {
+            let extents = parse_array_extents(&name[open..], name).ok()?;
+            if extents.is_empty() { return None; }
+            array_count(&extents, name).ok()?;
+            return Some((name[..open].trim().to_string(), extents));
+        }
+        let alias = structs.iter().find(|def| def.name == name)?.alias_of.as_deref()?;
+        name = alias.trim();
+    }
+    None
+}
+
 pub fn is_pointer_type(ty: &str, structs: &[StructDef]) -> bool {
     let mut current = ty.trim();
     for _ in 0..=structs.len() {
@@ -239,25 +279,14 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, k
             let pointer_depth = raw_alias.chars().take_while(|c| *c == '*').count();
             let mut element_type = words[..words.len() - 1].join(" ");
             element_type.push_str(&"*".repeat(pointer_depth));
-            let mut rest = &decl[open_bracket..];
-            let mut extents = Vec::new();
-            while let Some(after_open) = rest.strip_prefix('[') {
-                let Some((extent, after_close)) = after_open.split_once(']') else {
-                    return Err(format!("Missing closing bracket in array typedef `{decl}`"));
-                };
-                let count = extent.trim().parse::<u32>().ok().filter(|n| *n > 0)
-                    .ok_or(format!("Unsupported array size in typedef `{decl}`"))?;
-                extents.push(count);
-                rest = after_close.trim_start();
-            }
-            if !rest.is_empty() || extents.is_empty() {
+            let extents = parse_array_extents(&decl[open_bracket..], decl)?;
+            if extents.is_empty() {
                 return Err(format!("Unsupported array declarator `{decl}`"));
             }
             let (element_size, element_align) = size_align(&element_type, ptr, long_size, wchar_size, known)
                 .ok_or(format!("Unknown array element type `{element_type}`"))?;
-            let count = extents.iter().try_fold(1u32, |total, extent| total.checked_mul(*extent))
-                .ok_or("Array typedef size overflows")?;
-            let size = element_size.checked_mul(count).ok_or("Array typedef size overflows")?;
+            let count = array_count(&extents, decl)?;
+            let size = element_size.checked_mul(count).ok_or(format!("Array typedef size overflows in `{decl}`"))?;
             let target = format!("{}{}", element_type, extents.iter().map(|n| format!("[{n}]")).collect::<String>());
             return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size, alignment: element_align, long_size, wchar_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(target) });
         }
@@ -365,11 +394,12 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, k
             bit_unit = None;
             continue;
         }
-        let (d, count) = match (d.find('['), d.rfind(']')) {
-            (Some(a), Some(b)) if b > a => (format!("{}{}", &d[..a], &d[b + 1..]), d[a + 1..b].trim().parse::<u32>().ok().or_else(|| u32::from_str_radix(d[a + 1..b].trim().trim_start_matches("0x"), 16).ok()).ok_or(format!("Unsupported array size in `{decl}`"))?),
-            _ => (d.to_string(), 1),
-        };
-        let (fname, ty, stars) = if bit_width.is_some() && integer_bitfield_type(d, known) && size_align(d, ptr, long_size, wchar_size, known).is_some() {
+        let array_start = d.find('[');
+        let extents = array_start.map(|start| parse_array_extents(&d[start..], decl)).transpose()?.unwrap_or_default();
+        let d = array_start.map(|start| d[..start].trim_end().to_string()).unwrap_or_else(|| d.to_string());
+        let count = if extents.is_empty() { 1 } else { array_count(&extents, decl)? };
+        let is_array = !extents.is_empty();
+        let (fname, ty, stars) = if bit_width.is_some() && integer_bitfield_type(&d, known) && size_align(&d, ptr, long_size, wchar_size, known).is_some() {
             // C permits unnamed nonzero-width bitfields as explicit padding.
             (String::new(), d.trim().to_string(), 0)
         } else if let Some((ret, tail)) = d.split_once("(*") {
@@ -430,7 +460,7 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, k
         if count == 0 { return Err(format!("Array size must be greater than zero in `{decl}`")); }
         let total = sz.checked_mul(count).ok_or(format!("Field size overflows in `{decl}`"))?;
         if fields.iter().any(|field: &Field| field.name == fname) { return Err(format!("Duplicate field name `{fname}`")); }
-        let shown_ty = if count > 1 { format!("{ty}[{count}]") } else { ty };
+        let shown_ty = if is_array { format!("{ty}{}", extents.iter().map(|n| format!("[{n}]")).collect::<String>()) } else { ty };
         fields.push(Field { off: if is_union { 0 } else { off }, name: fname, ty: shown_ty, size: total, bit_offset: None, bit_width: None });
         if is_union {
             off = off.max(total);
@@ -604,25 +634,29 @@ fn append_fields(
         flat.off = offset;
         flat.name = path.clone();
         out.push(flat);
-        let (type_name, count, is_array) = if let Some((ty, n)) = field.ty.split_once('[') {
-            (ty.trim(), n.trim_end_matches(']').parse::<usize>().unwrap_or(0).min(256), true)
-        } else { (field.ty.trim(), 1, false) };
+        let array_type = field.ty.find('[').and_then(|open| {
+            parse_array_extents(&field.ty[open..], &field.ty).ok().map(|extents| (field.ty[..open].trim().to_string(), extents))
+        }).or_else(|| resolve_array_typedef(&field.ty, structs));
+        let (type_name, count, is_array) = match array_type {
+            Some((ty, extents)) => (ty, array_count(&extents, &field.ty).unwrap_or(0).min(256) as usize, true),
+            None => (field.ty.trim().to_string(), 1, false),
+        };
         let enum_type = type_name.trim_start_matches("enum ").trim();
         let long_size = if matches!(def.long_size, 4 | 8) { def.long_size } else { 8 };
         let wchar_size = if matches!(def.wchar_size, 2 | 4) { def.wchar_size } else { 2 };
-        let primitive = scalar(type_name, 8, long_size, wchar_size).is_some() || is_pointer_type(type_name, structs)
+        let primitive = scalar(&type_name, 8, long_size, wchar_size).is_some() || is_pointer_type(&type_name, structs)
             || structs.iter().any(|d| d.is_enum && d.name == enum_type);
-        let primitive_array = is_array && count > 1 && type_name != "char" && primitive;
+        let primitive_array = is_array && count > 0 && type_name != "char" && primitive;
         if primitive_array {
             out.pop(); // replace the opaque aggregate row with navigable elements
-            let Some((element_size, _)) = size_align(type_name, 8, long_size, wchar_size, structs) else { continue };
+            let Some((element_size, _)) = size_align(&type_name, 8, long_size, wchar_size, structs) else { continue };
             for index in 0..count {
                 let Some(delta) = element_size.checked_mul(index as u32) else { continue };
                 let Some(element) = offset.checked_add(delta) else { continue };
                 let mut item = field.clone();
                 item.off = element;
                 item.name = format!("{path}[{index}]");
-                item.ty = type_name.to_string();
+                item.ty = type_name.clone();
                 item.size = element_size;
                 out.push(item);
             }
