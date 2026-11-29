@@ -3807,7 +3807,7 @@ impl Emit<'_> {
         controls_condition.then_some((statement_indices, registers, steps.join(", "), condition_variables))
     }
 
-    fn simple_loop_initializer(&self, head: usize, latches: &[usize], control_variables: &[String]) -> Option<(u64, String)> {
+    fn simple_loop_initializer(&self, head: usize, latches: &[usize], control_variables: &[String]) -> Option<(Vec<u64>, String)> {
         if head == 0 {
             return None;
         }
@@ -3828,15 +3828,22 @@ impl Emit<'_> {
         if predecessors.len() != 1 || !predecessors.contains(&preheader) {
             return None;
         }
-        let [(address, Stmt::Assign(Ex::Var(initialized), value))] = self.outs[preheader].stmts.as_slice() else {
-            return None;
-        };
-        if enum_const_int(value).is_none()
-            || !control_variables.iter().any(|variable| self.fmt.show(&var(variable)) == self.fmt.show(&var(initialized)))
-        {
-            return None;
+        let controls = control_variables.iter().map(|variable| self.fmt.show(&var(variable))).collect::<HashSet<_>>();
+        let mut addresses = Vec::new();
+        let mut clauses = Vec::new();
+        for (address, statement) in self.outs[preheader].stmts.iter().rev() {
+            let Stmt::Assign(Ex::Var(initialized), value) = statement else { break };
+            let initialized = self.fmt.show(&var(initialized));
+            if enum_const_int(value).is_some() && controls.contains(&initialized) {
+                addresses.push(*address);
+                clauses.push(format!("{initialized} = {}", self.fmt.show(value)));
+            } else {
+                break;
+            }
         }
-        Some((*address, format!("{} = {}", self.fmt.show(&var(initialized)), self.fmt.show(value))))
+        addresses.reverse();
+        clauses.reverse();
+        (!clauses.is_empty()).then(|| (addresses, clauses.join(", ")))
     }
 
     fn simple_loop_step_assignment(&self, destination: &str, value: &Ex, condition: &Ex) -> Option<(bool, String)> {
@@ -4063,8 +4070,8 @@ impl Emit<'_> {
                 if self.stmts_empty(h) && latches.len() == 1 {
                     if let Some((statement_indices, registers, step, control_variables)) = self.simple_loop_step(k, &c) {
                         let initializer = self.simple_loop_initializer(h, &latches, &control_variables);
-                        if let Some((address, _)) = &initializer {
-                            self.lines.retain(|line| line.addr != *address);
+                        if let Some((addresses, _)) = &initializer {
+                            self.lines.retain(|line| !addresses.contains(&line.addr));
                         }
                         let init = initializer.map(|(_, clause)| clause).unwrap_or_default();
                         self.line(ind, ba, format!("for ({init}; {}; {}) {{", self.fmt.show(&c), step));

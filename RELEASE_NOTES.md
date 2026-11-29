@@ -55,7 +55,8 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Set LLDB data watchpoints for aligned 1/2/4/8-byte addresses in read, write, or read/write mode.
 - Validate hexadecimal addresses, alignment, size, and paused-target state before issuing a watchpoint command.
 - Surface target watchpoint-slot and resource errors in the debugger console and stop-event flow.
-- Provisional IDA Pro parity estimate is 49.1% weighted capability coverage; the 50% target remains unmet.
+- Structure header-tested loops when the preheader ends in a trailing sequence of safe constant induction-variable initializers; earlier setup stays before the loop.
+- Provisional IDA Pro parity estimate is 49.2% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier
