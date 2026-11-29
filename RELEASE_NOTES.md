@@ -2,6 +2,7 @@
 
 - Add paused native macOS general-register snapshots for x86_64 and AArch64 local-child and attached sessions, using the matching Mach thread-state flavor.
 - Surface native register-capture failures in debugger events instead of silently showing an empty register pane.
+- Follow fork and vfork child processes in Linux native attach sessions; process-wide pause, termination, paused-memory reads, and detach include followed child process groups.
 - Add bounded paused-target memory reads to native macOS local-child and attach sessions using Mach task ports and `mach_vm_read_overwrite`; report task-port permission failures to the analyst.
 - Model MIPS64's N64 eight-register argument convention and register aliases, while retaining MIPS32's four-register o32 convention for decompiler parameters and calls.
 - Correct MIPS and PowerPC decompiler stack-parameter numbering: stack home/linkage areas no longer get counted twice, so overflow parameters retain their ABI argument indices.
@@ -9,7 +10,7 @@
 - Recover return types through typed dereferenced function-pointer expressions, accept pointer-to-function-pointer declarators, and retain argument prototypes for explicitly cast dereferenced calls.
 - Correlate observed process enumeration with later targeted process-control APIs within bounded trace windows, highlight both call sites, and export the sequence as heuristic evidence.
 - Symbolize common Linux <code>ptrace</code> requests and avoid treating every nonzero return as failure; PTRACE_PEEK results are data and a -1 result needs errno context.
-- On debugger-helper shutdown, wait for running Linux tracees and clone children to stop before detaching, avoiding a stop/detach race that could leave the target paused.
+- On debugger-helper shutdown, wait for running Linux tracees and fork/clone children to stop before detaching, avoiding a stop/detach race that could leave the target paused.
 - Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.
 - Reuse explicit or inferred return types from already-decompiled direct callees when typing calls in the current function; unknown architecture-width fallbacks are not propagated, and cached callers refresh when a new summary appears.
 - Resolve ARM32 indexed `ldr pc` table bases materialized by ADR, PC-relative ADD/SUB, PC-relative literal loads, or paired `movw`/`movt` constants.

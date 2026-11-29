@@ -73,6 +73,7 @@ enum AttachEvent {
     Stopped(libc::c_int),
     Registers(Vec<(String, u64)>),
     RegisterError(String),
+    ProcessCreated(libc::pid_t),
     #[cfg(any(
         target_os = "macos",
         all(
@@ -169,6 +170,12 @@ fn parse_attach_event(line: &str) -> Option<AttachEvent> {
     ))]
     if let Some(error) = line.strip_prefix("REGERR ") {
         return Some(AttachEvent::RegisterError(error.to_string()));
+    }
+    if let Some(pid) = line
+        .strip_prefix("PROCESS ")
+        .and_then(|value| value.parse().ok())
+    {
+        return Some(AttachEvent::ProcessCreated(pid));
     }
     #[cfg(any(
         target_os = "macos",
@@ -533,13 +540,14 @@ fn linux_wait_stopped(tid: libc::pid_t) -> io::Result<Option<libc::c_int>> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_trace_new_threads(tid: libc::pid_t) -> io::Result<()> {
+fn linux_trace_descendants(tid: libc::pid_t) -> io::Result<()> {
     let result = unsafe {
         libc::ptrace(
             libc::PTRACE_SETOPTIONS,
             tid,
             std::ptr::null_mut::<libc::c_void>(),
-            libc::PTRACE_O_TRACECLONE as usize as *mut libc::c_void,
+            (libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_TRACEVFORK)
+                as usize as *mut libc::c_void,
         )
     };
     if result == -1 {
@@ -550,7 +558,7 @@ fn linux_trace_new_threads(tid: libc::pid_t) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_clone_child(tid: libc::pid_t) -> io::Result<libc::pid_t> {
+fn linux_ptrace_child(tid: libc::pid_t) -> io::Result<libc::pid_t> {
     let mut child: libc::c_ulong = 0;
     let result = unsafe {
         libc::ptrace(
@@ -566,9 +574,45 @@ fn linux_clone_child(tid: libc::pid_t) -> io::Result<libc::pid_t> {
     libc::pid_t::try_from(child).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "kernel returned an invalid cloned thread ID",
+            "kernel returned an invalid traced child ID",
         )
     })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_signal_traced_processes(tids: &[libc::pid_t], signal: libc::c_int) -> io::Result<()> {
+    let mut groups = std::collections::HashSet::new();
+    let mut first_error = None;
+    for &tid in tids {
+        let status = match std::fs::read_to_string(format!("/proc/{tid}/status")) {
+            Ok(status) => status,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => continue,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        let Some(tgid) = status.lines().find_map(|line| {
+            line.strip_prefix("Tgid:")?
+                .trim()
+                .parse::<libc::pid_t>()
+                .ok()
+        }) else {
+            continue;
+        };
+        if tgid <= 1 || !groups.insert(tgid) {
+            continue;
+        }
+        if unsafe { libc::kill(tgid, signal) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 #[cfg(target_os = "linux")]
@@ -594,16 +638,10 @@ fn linux_detach_all(
 
 #[cfg(target_os = "linux")]
 fn linux_stop_all_for_detach(
-    tgid: libc::pid_t,
     tids: &mut Vec<libc::pid_t>,
     stopped: &mut std::collections::HashSet<libc::pid_t>,
 ) -> io::Result<()> {
-    if unsafe { libc::kill(tgid, libc::SIGSTOP) } == -1 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            return Err(error);
-        }
-    }
+    linux_signal_traced_processes(tids, libc::SIGSTOP)?;
     let mut index = 0;
     while index < tids.len() {
         let tid = tids[index];
@@ -615,8 +653,11 @@ fn linux_stop_all_for_detach(
             Ok(Some(status)) => {
                 stopped.insert(tid);
                 let event = ((status as u32) >> 16) as libc::c_int;
-                if event == libc::PTRACE_EVENT_CLONE {
-                    let child = linux_clone_child(tid)?;
+                if matches!(
+                    event,
+                    libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                ) {
+                    let child = linux_ptrace_child(tid)?;
                     if child > 1 && !tids.contains(&child) {
                         tids.push(child);
                     }
@@ -760,10 +801,10 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
     if !tids.contains(&focus) {
         focus = tids[0];
     }
-    // Every currently existing thread is stopped before enabling clone events,
-    // so no startup clone is mistaken for an already traced child.
+    // Every currently existing thread is stopped before enabling descendant
+    // events, so startup clones and forks are not mistaken for later children.
     for &tid in &tids {
-        if let Err(error) = linux_trace_new_threads(tid) {
+        if let Err(error) = linux_trace_descendants(tid) {
             let _ = linux_detach_all(&tids, focus, 0);
             let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
             return 1;
@@ -778,7 +819,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
     let _ = send_native_registers(focus, &mut output);
 
     // All threads discovered during stable attach scans remain stopped.
-    // PTRACE_O_TRACECLONE keeps subsequently created threads in this session.
+    // PTRACE_O_TRACECLONE/FORK/VFORK follows subsequently created descendants.
     let fd = libc::STDIN_FILENO;
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
@@ -819,7 +860,21 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                                 );
                             } else {
                                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                                if let Err(error) = send_native_memory(tgid, address, &mut output) {
+                                let memory_pid = match linux_thread_group(focus) {
+                                    Ok((memory_pid, _)) => memory_pid,
+                                    Err(error) => {
+                                        let code = error.raw_os_error().unwrap_or(libc::EIO);
+                                        let _ = send(
+                                            &mut output,
+                                            &format!("MEMERR {address:016x} {code}"),
+                                        );
+                                        continue;
+                                    }
+                                };
+                                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                                if let Err(error) =
+                                    send_native_memory(memory_pid, address, &mut output)
+                                {
                                     let code = error.raw_os_error().unwrap_or(libc::EIO);
                                     let _ =
                                         send(&mut output, &format!("MEMERR {address:016x} {code}"));
@@ -852,7 +907,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                                     exited.push(tid)
                                 }
                                 Err(error) => {
-                                    let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+                                    let _ = linux_signal_traced_processes(&tids, libc::SIGSTOP);
                                     let _ = send(
                                         &mut output,
                                         &format!("ERROR {}", ptrace_error(&error)),
@@ -883,8 +938,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                         }
                     },
                     "PAUSE" => {
-                        if unsafe { libc::kill(tgid, libc::SIGSTOP) } == -1 {
-                            let error = io::Error::last_os_error();
+                        if let Err(error) = linux_signal_traced_processes(&tids, libc::SIGSTOP) {
                             let _ = send(&mut output, &format!("ERROR {error}"));
                             return 1;
                         }
@@ -892,8 +946,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                         running = true;
                     }
                     "KILL" => {
-                        if unsafe { libc::kill(tgid, libc::SIGKILL) } == -1 {
-                            let error = io::Error::last_os_error();
+                        if let Err(error) = linux_signal_traced_processes(&tids, libc::SIGKILL) {
                             let _ = send(&mut output, &format!("ERROR {error}"));
                             return 1;
                         }
@@ -903,7 +956,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                         if running {
                             detach_pending = true;
                             detach_signal = signal;
-                            let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+                            let _ = linux_signal_traced_processes(&tids, libc::SIGSTOP);
                         } else {
                             match linux_detach_all(&tids, focus, signal) {
                                 Ok(()) => {
@@ -924,7 +977,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
             }
         } else if count == 0 {
             if running {
-                let _ = linux_stop_all_for_detach(tgid, &mut tids, &mut stopped);
+                let _ = linux_stop_all_for_detach(&mut tids, &mut stopped);
             }
             let _ = linux_detach_all(&tids, focus, 0);
             let _ = send(&mut output, "DETACHED");
@@ -952,10 +1005,23 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                     stopped.insert(tid);
                     focus = tid;
                     let event = ((status as u32) >> 16) as libc::c_int;
-                    let mut clone_event = event == libc::PTRACE_EVENT_CLONE;
-                    if clone_event {
-                        match linux_clone_child(tid) {
-                            Ok(child) if child > 1 && !tids.contains(&child) => tids.push(child),
+                    let mut topology_event = matches!(
+                        event,
+                        libc::PTRACE_EVENT_CLONE
+                            | libc::PTRACE_EVENT_FORK
+                            | libc::PTRACE_EVENT_VFORK
+                    );
+                    if topology_event {
+                        match linux_ptrace_child(tid) {
+                            Ok(child) if child > 1 && !tids.contains(&child) => {
+                                tids.push(child);
+                                if matches!(
+                                    event,
+                                    libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                                ) {
+                                    let _ = send(&mut output, &format!("PROCESS {child}"));
+                                }
+                            }
                             Ok(_) => (),
                             Err(error) => {
                                 let _ =
@@ -966,7 +1032,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                     }
                     // Stop peers before reporting a coherent process-wide pause.
                     if stopped.len() < tids.len() {
-                        let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+                        let _ = linux_signal_traced_processes(&tids, libc::SIGSTOP);
                     }
                     loop {
                         if tids.iter().all(|candidate| stopped.contains(candidate)) {
@@ -980,11 +1046,23 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                             if libc::WIFSTOPPED(peer_status) {
                                 stopped.insert(peer);
                                 let peer_event = ((peer_status as u32) >> 16) as libc::c_int;
-                                if peer_event == libc::PTRACE_EVENT_CLONE {
-                                    clone_event = true;
-                                    match linux_clone_child(peer) {
+                                if matches!(
+                                    peer_event,
+                                    libc::PTRACE_EVENT_CLONE
+                                        | libc::PTRACE_EVENT_FORK
+                                        | libc::PTRACE_EVENT_VFORK
+                                ) {
+                                    topology_event = true;
+                                    match linux_ptrace_child(peer) {
                                         Ok(child) if child > 1 && !tids.contains(&child) => {
-                                            tids.push(child)
+                                            tids.push(child);
+                                            if matches!(
+                                                peer_event,
+                                                libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                                            ) {
+                                                let _ =
+                                                    send(&mut output, &format!("PROCESS {child}"));
+                                            }
                                         }
                                         Ok(_) => (),
                                         Err(error) => {
@@ -1014,7 +1092,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                         return 0;
                     }
                     running = false;
-                    if clone_event {
+                    if topology_event {
                         if detach_pending {
                             match linux_detach_all(&tids, focus, detach_signal) {
                                 Ok(()) => {
@@ -1889,7 +1967,9 @@ impl NativeSession {
             .unwrap_or_else(|_| PathBuf::from(format!("<attached process {pid}>")));
         let (state, stop_signal) = match initial {
             AttachEvent::Stopped(signal) => (State::Paused, Some(signal)),
-            AttachEvent::Registers(_) | AttachEvent::RegisterError(_) => {
+            AttachEvent::Registers(_)
+            | AttachEvent::RegisterError(_)
+            | AttachEvent::ProcessCreated(_) => {
                 let _ = helper.kill();
                 let _ = helper.wait();
                 return Err(io::Error::new(
@@ -2139,6 +2219,7 @@ impl NativeSession {
             let mut helper_error = None;
             let mut registers = None;
             let mut register_error = None;
+            let mut created_processes = Vec::new();
             #[cfg(any(
                 target_os = "macos",
                 all(
@@ -2161,6 +2242,7 @@ impl NativeSession {
                         Ok(AttachEvent::Stopped(signal)) => stopped = Some(signal),
                         Ok(AttachEvent::Registers(snapshot)) => registers = Some(snapshot),
                         Ok(AttachEvent::RegisterError(error)) => register_error = Some(error),
+                        Ok(AttachEvent::ProcessCreated(pid)) => created_processes.push(pid),
                         #[cfg(any(
                             target_os = "macos",
                             all(
@@ -2186,6 +2268,9 @@ impl NativeSession {
                         Err(mpsc::TryRecvError::Disconnected) => break,
                     }
                 }
+            }
+            for pid in created_processes {
+                self.record_event(format!("Following forked child process PID {pid}"));
             }
             if let Some(status) = exited {
                 self.state = State::Exited(ExitStatus::from_raw(status));
@@ -2607,7 +2692,7 @@ impl LensApp {
             let attach = ui.collapsing("Attach native debugger", |ui| {
                 ui.label("Attach requires OS permission and may be restricted by process tracing policy.");
                 #[cfg(target_os = "linux")]
-                ui.label("Linux attaches all existing process threads from a PID or TID and follows new threads created while debugging.");
+                ui.label("Linux attaches all existing process threads from a PID or TID and follows new threads plus fork/vfork child processes.");
                 ui.horizontal(|ui| {
                     #[cfg(target_os = "macos")]
                     ui.label("Process ID");
