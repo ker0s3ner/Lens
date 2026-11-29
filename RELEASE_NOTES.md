@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Resolve x86/x64 indirect tail jumps whose register target is built by a short MOV/LEA chain in the same basic block; include verified function/import targets in call relationships and xrefs.
 - Infer function-level no-return status from reachable CFG exits and known terminal calls, so a conditional abort does not erase a separate normal return path.
 - Render RISC-V signed/unsigned division and remainder as architecture-specific operations, preserving defined divide-by-zero and signed-overflow results instead of inheriting C undefined behavior; RV64 word forms explicitly sign-extend their 32-bit result.
 - Structure jump-table switches whose cases fall through to the next adjacent case block, preserving the original fallthrough behavior.

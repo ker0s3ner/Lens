@@ -4,7 +4,7 @@ Lens is a Rust and egui desktop workbench for inspecting executable files, follo
 
 Latest GitHub build: **0.6.528 — Fourier**. It adds target-ABI scalar recovery, memory-protection sequence triage, and bounded, path-checked ASAR extraction. Read [What's New in the app](RELEASE_NOTES.md), the [0.6.528 release page](docs/release-0.6.528.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
-The **0.6.529 — Fourier** source candidate is in progress and unpublished. Recent analysis updates preserve RISC-V division edge cases and infer function-level no-return status from reachable CFG exits, so a conditional abort does not hide a separate return path. See the [candidate change log](RELEASE_NOTES.md) and [GitHub Pages candidate page](docs/release-0.6.529.html).
+The **0.6.529 — Fourier** source candidate is in progress and unpublished. Recent analysis updates preserve RISC-V division edge cases, infer function-level no-return status from reachable CFG exits, and recover x86/x64 tail jumps through short register MOV/LEA chains. See the [candidate change log](RELEASE_NOTES.md) and [GitHub Pages candidate page](docs/release-0.6.529.html).
 
 Release 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
 

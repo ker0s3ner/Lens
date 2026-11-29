@@ -333,6 +333,39 @@ fn propagate_noreturn(functions: &mut BTreeMap<u64, Function>, insns: &BTreeMap<
     }
 }
 
+fn resolve_x86_indirect_tail_target(
+    bin: &Binary,
+    block: &Block,
+    import_slot: &HashMap<u64, usize>,
+) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    let (jump, info) = decode_at(bin, jump_addr)?;
+    if info.flow != Flow::IndirectJump || jump.op0_kind() != OpKind::Register { return None; }
+    let mut wanted = jump.op0_register().full_register();
+    for &address in preceding.iter().rev().take(16) {
+        let (setup, setup_info) = decode_at(bin, address)?;
+        if matches!(setup_info.flow, Flow::Call | Flow::Jump | Flow::IndirectJump | Flow::CondJump | Flow::Ret | Flow::Stop) {
+            return None;
+        }
+        if setup.op0_kind() != OpKind::Register || setup.op0_register().full_register() != wanted {
+            continue;
+        }
+        if setup.mnemonic() == Mnemonic::Lea && setup.op1_kind() == OpKind::Memory && setup.is_ip_rel_memory_operand() {
+            return Some(setup.ip_rel_memory_address());
+        }
+        if setup.mnemonic() != Mnemonic::Mov { return None; }
+        match setup.op1_kind() {
+            OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64
+            | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 => return Some(setup.immediate(1)),
+            OpKind::Immediate64 => return Some(setup.immediate64()),
+            OpKind::Memory if import_slot.contains_key(&setup_info.mem) => return Some(setup_info.mem),
+            OpKind::Register => wanted = setup.op1_register().full_register(),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn itanium_type_name(symbol: &str) -> Option<String> {
     let s = symbol.trim_start_matches('_');
     let mut rest = s.strip_prefix("ZTI")?;
@@ -1972,6 +2005,20 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                     f.calls.sort_unstable();
                 }
                 tail_calls.push((addr, insn.target));
+            }
+        }
+        if bin.arch.is_x86() {
+            for block in &f.blocks {
+                let Some(&addr) = block.insns.last() else { continue };
+                let Some(target) = resolve_x86_indirect_tail_target(bin, block, &import_slot) else { continue };
+                if target == f.start || !(function_starts.contains(&target) || sym_at.contains_key(&target) || import_slot.contains_key(&target)) {
+                    continue;
+                }
+                if !f.calls.contains(&target) {
+                    f.calls.push(target);
+                    f.calls.sort_unstable();
+                }
+                tail_calls.push((addr, target));
             }
         }
         let padding = |addr: u64| {
