@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Preserve single- and double-precision PowerPC `fmadd`, `fmsub`, `fnmadd`, and `fnmsub` families as fused `fmaf()`/`fma()` expressions in pseudocode, including addend and result negation, instead of implying a separately rounded multiply and add/subtract.
 - Resolve PowerPC <code>bctr</code> tail transfers through bounded <code>lis</code>/<code>addis</code>/<code>addi</code>, <code>ori</code>, and <code>mtctr</code> setup when they yield a known function/import address.
 - Classify RISC-V <code>JALR x0</code> as a jump and resolve bounded <code>AUIPC</code>/<code>LUI</code> plus <code>ADDI</code> register chains for known indirect tail-call targets, applying signed offsets and JALR's low-bit clearing rule.
 - Resolve ARM64 indirect tail jumps when a bounded ADR/ADRP plus immediate ADD/SUB chain materializes a known function or import target; record the tail-call xref.
