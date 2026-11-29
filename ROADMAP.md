@@ -271,8 +271,8 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - 0.6.529 candidate: PDB pointer-to-procedure types now use C function-pointer declarators and retain their return pointer depth; struct field sizing recognizes these declarators as pointers.
 - 0.6.529 candidate: PDB pointer-to-array types now retain valid C declarator precedence and pointer-size layout.
 - 0.6.529 candidate: PDB prototype extraction now balances nested callback signatures instead of splitting at an inner function-type arrow.
-- 0.6.529 candidate: Thumb TBB/TBH recovery now resolves table bases loaded into registers by ADR and PC-relative ADD/SUB instructions.
-- 0.6.529 candidate: Thumb TBB/TBH table bases loaded from PC-relative literal pools are resolved with target-endian reads.
+- 0.6.529 candidate: Thumb TBB/TBH recovery resolves table bases loaded into registers by ADR, PC-relative ADD/SUB, literal pools, or paired `movw`/`movt` constants.
+- 0.6.529 candidate: Thumb-2 literal-pool base lookup reads the pointer using target byte order and the aligned architectural PC value.
 - 0.6.529 candidate: Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables now resolve absolute or signed-relative entries with PC-derived ADR/ADD/SUB, literal-pool, and `movw`/`movt` bases; loaded Thumb mode bits are cleared before validating code addresses.
 - 0.6.529 candidate: x86/x64 indirect jump tables now resolve scaled-index memory forms with RIP-relative LEA or immediate-MOV base setup.
 - 0.6.529 candidate: x86/x64 indirect tail jumps now resolve targets built by bounded register MOV/LEA chains within the terminal basic block and add those known function/import edges to caller and xref data.

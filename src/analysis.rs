@@ -897,14 +897,20 @@ fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, 
         at.saturating_add(4) & !3
     } else {
         let mut resolved = None;
+        let mut movt_high = None;
         for (&addr, _) in insns.range(..at).rev().take(24) {
             let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
             let ops = prev.ops.to_ascii_lowercase().split(", ").map(str::to_owned).collect::<Vec<_>>();
             if ops.first().is_none_or(|dst| dst.trim() != base_register) { continue; }
-            if prev.mnemonic == "adr" && ops.len() >= 2 {
+            if matches!(prev.mnemonic.as_str(), "adr" | "adr.w") && ops.len() >= 2 {
                 resolved = parse(&ops[1]);
-            } else if prev.mnemonic == "ldr" && ops.len() >= 2 && ops[1].contains("[pc") {
-                let offset_text = ops[1].split('#').nth(1).unwrap_or("").trim_end_matches(']').trim();
+            } else if prev.mnemonic == "movt" && ops.len() >= 2 {
+                movt_high = parse(&ops[1]).map(|value| (value & 0xffff) << 16);
+                continue;
+            } else if prev.mnemonic == "movw" && ops.len() >= 2 {
+                resolved = parse(&ops[1]).map(|value| movt_high.unwrap_or(0) | (value & 0xffff));
+            } else if prev.mnemonic.starts_with("ldr") && ops.len() >= 2 && prev.ops.to_ascii_lowercase().contains("[pc") {
+                let offset_text = prev.ops.split('#').nth(1).unwrap_or("").trim_end_matches(']').trim();
                 if let Some(literal_offset) = parse(offset_text) {
                     let literal = (addr.saturating_add(4) & !3).saturating_add(literal_offset);
                     let bytes = bin.read(literal, 4);
