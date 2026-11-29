@@ -53,7 +53,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest full manual source re-audit through **0.6.546 estimated 46.8% weighted IDA Pro capability coverage**, with a **43.2–50.2% uncertainty range**. Versions 0.6.547 and 0.6.548 add Objective-C behavior and DWARF local-variable coverage, respectively, but have not yet received a full parity re-audit. It does not establish 50% parity, because broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The latest incremental source audit through **0.6.548 estimates 47.1% weighted IDA Pro capability coverage**, with an approximate **43.6–50.6% uncertainty range**. This applies conservative rubric adjustments for 0.6.547's Objective-C/dyld prototypes and runtime-reflection behavior label, and 0.6.548's supported DWARF local names/types in x86 pseudocode. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
