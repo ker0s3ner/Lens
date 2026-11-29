@@ -301,7 +301,7 @@ fn behavior_api_category(api: &str) -> &'static str {
         "registry"
     } else if ["createservice", "changeserviceconfig", "startservice", "deleteservice", "ntloaddriver", "zwloaddriver", "registertaskdefinition", "smappserviceregister", "lssharedfilelistinsertitemurl"].iter().any(|name| api.contains(name)) {
         "persistence"
-    } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup", "curl", "cfnetwork", "nsurlsession", "nsurlconnection", "urlsession", "ssl_"].iter().any(|name| api.contains(name)) {
+    } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup", "curl", "cfnetwork", "cfwritestreamwrite", "nsurlsession", "nsurlconnection", "urlsession", "ssl_"].iter().any(|name| api.contains(name)) {
         "network"
     } else if ["loadlibrary", "ldrloaddll", "dlopen", "dlsym", "getprocaddress", "cfbundle", "nsbundle"].iter().any(|name| api.contains(name)) {
         "runtime-code-loading"
@@ -317,9 +317,9 @@ fn behavior_api_category(api: &str) -> &'static str {
         "process"
     } else if ["bcrypt", "ncrypt", "crypt", "evp_", "aes_", "rsa_", "sha256", "md5", "cc_sha", "cc_md5", "cccrypt", "seckey", "secrandom", "mbedtls", "sodium_", "gcry_"].iter().any(|name| api.contains(name)) {
         "cryptography"
-    } else if ["createfile", "ntcreatefile", "readfile", "ntreadfile", "writefile", "writefileex", "ntwritefile", "deletefile", "movefile", "copyfile", "copy_file_range", "splice", "fopen", "fread", "fwrite_unlocked", "fwrite", "shm_open", "shm_unlink", "fallocate", "ftruncate", "openat2", "openat", "pwritev2", "pwritev", "writev", "pwrite64", "pwrite", "open", "read", "write", "unlinkat", "unlink", "renameat2", "renameat", "rename", "remove", "chmod", "mkdir"].iter().any(|name| api == *name || api.ends_with(name)) {
+    } else if ["createfile", "ntcreatefile", "readfile", "ntreadfile", "writefile", "writefileex", "ntwritefile", "deletefile", "movefile", "movefilea", "movefilew", "movefileex", "movefileexa", "movefileexw", "replacefile", "replacefilea", "replacefilew", "setfileattributes", "setfileattributesa", "setfileattributesw", "internetwritefile", "winhttpwritedata", "copyfile", "copy_file_range", "splice", "fopen", "fread", "fwrite_unlocked", "fwrite", "shm_open", "shm_unlink", "fallocate", "ftruncate", "openat2", "openat", "pwritev2", "pwritev", "writev", "pwrite64", "pwrite", "open", "read", "write", "unlinkat", "unlink", "renamex_np", "renameat2", "renameat", "rename", "remove", "fchmodat", "fchmod", "lchmod", "chmod", "setfilepermissions", "setfileattributes", "mkdir"].iter().any(|name| api == *name || api.ends_with(name)) {
         "filesystem"
-    } else if ["createprocess", "shellexecute", "winexec", "createproc", "fork", "exec", "posix_spawn", "pidfd_open", "pidfd_send_signal", "close_range", "popen", "createremotethread", "ntcreatethread", "openprocess", "terminateprocess", "ntterminateprocess", "waitforsingleobject"].iter().any(|name| api.contains(name)) || matches!(api, "system" | "_system") {
+    } else if ["createprocess", "ntcreateuserprocess", "shellexecute", "winexec", "createproc", "fork", "exec", "posix_spawn", "pidfd_open", "pidfd_send_signal", "close_range", "popen", "createremotethread", "ntcreatethread", "openprocess", "terminateprocess", "ntterminateprocess", "waitforsingleobject"].iter().any(|name| api.contains(name)) || matches!(api, "system" | "_system") {
         "process"
     } else {
         "behavior-callsite"
@@ -537,11 +537,17 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         if signed < 0 { "reported process creation failure" }
         else if signed == 0 { "reported child process" }
         else { "reported child process ID" }
-    } else if matches!(name.as_str(), "read" | "pread" | "pread64" | "readv" | "write" | "pwrite" | "pwrite64" | "writev" | "pwritev" | "pwritev2" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto" | "sendmsg" | "copy_file_range" | "splice" | "getrandom") {
+    } else if matches!(name.as_str(), "read" | "pread" | "pread64" | "readv" | "write" | "pwrite" | "pwrite64" | "writev" | "pwritev" | "pwritev2" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto" | "sendmsg" | "cfwritestreamwrite" | "copy_file_range" | "splice" | "getrandom") {
         if signed < 0 { "reported I/O failure (-1 or errno)" } else { "reported I/O byte count" }
-    } else if matches!(name.as_str(), "close" | "connect" | "mprotect" | "munmap" | "ftruncate" | "unlink" | "unlinkat" | "rename" | "renameat" | "renameat2" | "chmod" | "fchmod" | "mkdir" | "mkdirat" | "rmdir" | "kill" | "ptrace" | "seccomp" | "prctl" | "pledge" | "unveil") {
+    } else if matches!(name.as_str(), "wsasend" | "wsasendto") {
+        if numeric == 0 { "reported Winsock send success; inspect the bytes-sent output" } else { "reported Winsock send failure; inspect WSAGetLastError" }
+    } else if name == "curl_easy_send" {
+        if numeric == 0 { "reported CURLcode success; inspect the sent-byte output" } else { "reported nonzero CURLcode error" }
+    } else if matches!(name.as_str(), "movefilea" | "movefilew" | "movefileexa" | "movefileexw" | "replacefilea" | "replacefilew" | "setfileattributesa" | "setfileattributesw") {
+        if numeric == 0 { "reported false (BOOL API failure)" } else { "reported true (BOOL API success)" }
+    } else if matches!(name.as_str(), "close" | "connect" | "mprotect" | "munmap" | "ftruncate" | "unlink" | "unlinkat" | "rename" | "renameat" | "renameat2" | "renamex_np" | "chmod" | "fchmod" | "fchmodat" | "lchmod" | "mkdir" | "mkdirat" | "rmdir" | "kill" | "ptrace" | "seccomp" | "prctl" | "pledge" | "unveil" | "wsasend" | "wsasendto") {
         if signed == 0 { "reported success (status 0)" } else { "reported failure (-1 or errno)" }
-    } else if matches!(name.as_str(), "createprocess" | "createprocessa" | "createprocessw" | "createprocessasusera" | "createprocessasuserw" | "createprocesswithtokenw" | "createprocesswithlogonw" | "createprocessinternalw" | "shellexecuteexa" | "shellexecuteexw" | "urldownloadtofilea" | "urldownloadtofilew" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject" | "enumprocesses" | "enumprocessmodules" | "enumprocessmodulesex" | "process32firsta" | "process32firstw" | "process32nexta" | "process32nextw" | "thread32first" | "thread32next" | "module32firsta" | "module32firstw" | "module32nexta" | "module32nextw" | "getthreadcontext" | "getexitcodeprocess" | "getexitcodethread") {
+    } else if matches!(name.as_str(), "createprocess" | "createprocessa" | "createprocessw" | "createprocessasusera" | "createprocessasuserw" | "createprocesswithtokenw" | "createprocesswithlogonw" | "createprocessinternalw" | "shellexecuteexa" | "shellexecuteexw" | "ntcreateuserprocess" | "internetwritefile" | "winhttpwritedata" | "urldownloadtofilea" | "urldownloadtofilew" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject" | "enumprocesses" | "enumprocessmodules" | "enumprocessmodulesex" | "process32firsta" | "process32firstw" | "process32nexta" | "process32nextw" | "thread32first" | "thread32next" | "module32firsta" | "module32firstw" | "module32nexta" | "module32nextw" | "getthreadcontext" | "getexitcodeprocess" | "getexitcodethread") {
         if numeric == 0 { "reported false (API failure)" } else { "reported true" }
     } else if matches!(name.as_str(), "dlsym" | "getprocaddress") {
         if numeric == 0 { "reported null symbol address" } else { "reported non-null symbol address" }
@@ -797,7 +803,7 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     };
     let is_network_activity = |name: &str| {
         let name = api_basename(name);
-        ["urldownloadtofile", "urldownloadtocachefile", "internetreadfile", "winhttpreaddata", "urlsessiondownloadtask", "recv", "recvfrom", "recvmsg", "curl_easy_perform", "cfreadstreamread", "ssl_read", "ssl_read_ex", "ssl_write", "ssl_write_ex"]
+        ["urldownloadtofile", "urldownloadtocachefile", "internetreadfile", "internetwritefile", "winhttpreaddata", "winhttpwritedata", "urlsessiondownloadtask", "recv", "recvfrom", "recvmsg", "send", "sendto", "sendmsg", "wsasend", "wsasendto", "curl_easy_perform", "curl_easy_send", "cfreadstreamread", "cfwritestreamwrite", "ssl_read", "ssl_read_ex", "ssl_write", "ssl_write_ex"]
             .iter().any(|api| has_api_variant(&name, api))
     };
     let is_process_discovery = |name: &str| {
@@ -833,6 +839,16 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         ["writefile", "writefileex", "ntwritefile", "zwwritefile", "fwrite", "fwrite_unlocked", "write", "pwrite", "pwrite64", "writev", "pwritev", "pwritev2"]
             .iter().any(|api| has_api_variant(&name, api))
     };
+    let is_file_permission_change = |name: &str| {
+        let name = api_basename(name);
+        ["chmod", "fchmod", "fchmodat", "lchmod", "setfilepermissions", "setfileattributes"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_file_rename = |name: &str| {
+        let name = api_basename(name);
+        ["rename", "renameat", "renameat2", "renamex_np", "movefile", "movefileex", "replacefile"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
     let is_service_manager_open = |name: &str| {
         let name = api_basename(name);
         ["openscmanager"].iter().any(|api| has_api_variant(&name, api))
@@ -861,8 +877,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     };
     let execution_kind = |name: &str| {
         let name = api_basename(name);
-        if matches!(name.as_str(), "execl" | "execle" | "execlp" | "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "posix_spawn" | "posix_spawnp" | "system" | "popen")
-            || ["createprocess", "shellexecute", "winexec"].iter().any(|api| has_api_variant(&name, api)) {
+        if matches!(name.as_str(), "execl" | "execle" | "execlp" | "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "fexecve" | "posix_spawn" | "posix_spawnp" | "system" | "popen" | "fork" | "vfork")
+            || ["createprocess", "createprocessinternal", "ntcreateuserprocess", "shellexecute", "shellexecuteex", "winexec"].iter().any(|api| has_api_variant(&name, api)) {
             Some("ordered_network_activity_then_process_execution")
         } else if ["loadlibrary", "ldrloaddll", "dlopen"].iter().any(|api| has_api_variant(&name, api)) {
             Some("ordered_network_activity_then_runtime_code_loading")
@@ -1001,6 +1017,101 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![network.4.clone(), execution.4.clone()],
+        });
+
+    }
+    // File staging followed by a permission change and execution is useful
+    // cross-platform triage context. API order does not establish file identity
+    // or success. This pass is independent of the network-correlation pass.
+    for (execution_index, execution) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !execution_kind(&execution.4).is_some_and(|kind| kind.ends_with("process_execution")) { continue; }
+        let start = execution_index.saturating_sub(32);
+        let Some(permission_index) = calls[start..execution_index]
+            .iter().rposition(|call| is_file_permission_change(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let Some(write_index) = calls[start..permission_index]
+            .iter().rposition(|call| is_file_write(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let write = &calls[write_index];
+        let permission = &calls[permission_index];
+        if execution.0.saturating_sub(write.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_file_write_permission_change_then_process_execution",
+            first_step: write.0,
+            last_step: execution.0,
+            first_pc: write.2,
+            last_pc: execution.2,
+            first_call_site_pc: write.1,
+            last_call_site_pc: execution.1,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![write.4.clone(), permission.4.clone(), execution.4.clone()],
+        });
+    }
+    // Tie network transfer, file output, and execution together when all three
+    // call classes occur in order. This narrows review context while remaining
+    // a temporal heuristic with no file, socket, or process identity proof.
+    for (execution_index, execution) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !execution_kind(&execution.4).is_some_and(|kind| kind.ends_with("process_execution")) { continue; }
+        let start = execution_index.saturating_sub(32);
+        let Some(write_index) = calls[start..execution_index]
+            .iter()
+            .rposition(|call| is_file_write(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let Some(network_index) = calls[start..write_index]
+            .iter()
+            .rposition(|call| is_network_activity(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let network = &calls[network_index];
+        let write = &calls[write_index];
+        if execution.0.saturating_sub(network.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_network_file_write_then_process_execution",
+            first_step: network.0,
+            last_step: execution.0,
+            first_pc: network.2,
+            last_pc: execution.2,
+            first_call_site_pc: network.1,
+            last_call_site_pc: execution.1,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![network.4.clone(), write.4.clone(), execution.4.clone()],
+        });
+    }
+    // A rename between file output and process execution can be relevant to
+    // staged or replaced payload review, but path identity remains unknown.
+    for (execution_index, execution) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !execution_kind(&execution.4).is_some_and(|kind| kind.ends_with("process_execution")) { continue; }
+        let start = execution_index.saturating_sub(32);
+        let Some(rename_index) = calls[start..execution_index]
+            .iter().rposition(|call| is_file_rename(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let Some(write_index) = calls[start..rename_index]
+            .iter().rposition(|call| is_file_write(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let write = &calls[write_index];
+        let rename = &calls[rename_index];
+        if execution.0.saturating_sub(write.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_file_write_rename_then_process_execution",
+            first_step: write.0,
+            last_step: execution.0,
+            first_pc: write.2,
+            last_pc: execution.2,
+            first_call_site_pc: write.1,
+            last_call_site_pc: execution.1,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![write.4.clone(), rename.4.clone(), execution.4.clone()],
         });
     }
     // Process enumeration followed by an operation against another process is

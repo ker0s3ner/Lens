@@ -179,6 +179,12 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     if let Some(c) = has("Files") {
         out.push(ThreatSignal { severity: 1, name: "Filesystem activity".into(), evidence: format!("imports: {}", c.apis.join(", ")) });
     }
+    if let Some(c) = has("Filesystem permissions") {
+        out.push(ThreatSignal { severity: 1, name: "Filesystem permission changes".into(), evidence: format!("imports: {}; inspect target paths and runtime results", c.apis.join(", ")) });
+    }
+    if let Some(c) = has("File replacement") {
+        out.push(ThreatSignal { severity: 1, name: "File rename or replacement".into(), evidence: format!("imports: {}; import presence does not identify the affected file", c.apis.join(", ")) });
+    }
     if let Some(c) = has("Data removal") {
         out.push(ThreatSignal { severity: 2, name: "File deletion or truncation".into(), evidence: format!("imports: {}; runtime call correlation can show whether these APIs were observed", c.apis.join(", ")) });
     }
@@ -257,6 +263,8 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     correlated_signal(&mut out, capabilities, "File downloads", "Persistence mechanisms", 3, "Download with persistence capability", "download and persistence capabilities coexist");
     correlated_signal(&mut out, capabilities, "Credential store", "Persistence mechanisms", 2, "Credential access with persistence capability", "credential-store and persistence capabilities coexist");
     correlated_signal(&mut out, capabilities, "Processes", "File downloads", 2, "Process launch with download capability", "process-launch and download capabilities coexist");
+    correlated_signal(&mut out, capabilities, "Filesystem permissions", "Processes", 2, "Permission changes with process APIs", "file-permission and process-related capabilities coexist; inspect ordered runtime calls and paths");
+    correlated_signal(&mut out, capabilities, "File replacement", "Processes", 2, "File replacement with process APIs", "file-rename and process-related capabilities coexist; inspect ordered runtime calls and paths");
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.name.cmp(&b.name)));
     out
 }
@@ -626,10 +634,12 @@ fn bundle_info(path: &str) -> (Vec<String>, Vec<(String, String)>) {
 // ---------------------------------------------------------------- capabilities
 
 const CAPS: &[(&str, &[&str])] = &[
-    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "CFNetwork", "NSURLSession", "NSURLConnection", "send", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
+    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "WSASend", "WSASendTo", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "InternetWriteFile", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "curl_easy_send", "CFNetwork", "CFWriteStreamWrite", "NSURLSession", "NSURLConnection", "send", "sendto", "sendmsg", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
     ("Files", &["CreateFile", "ReadFile", "WriteFile", "DeleteFile", "FindFirstFile", "CopyFile", "MoveFile", "fopen", "fread", "fwrite", "unlink", "unlinkat", "opendir", "readdir", "stat", "NSFileManager", "open", "openat", "rename", "renameat", "renameat2", "copy_file_range", "splice", "mkdir", "shm_open", "shm_unlink", "fallocate", "ftruncate"]),
+    ("Filesystem permissions", &["chmod", "fchmod", "fchmodat", "lchmod", "SetFilePermissions", "SetFileAttributes"]),
+    ("File replacement", &["rename", "renameat", "renameat2", "renamex_np", "MoveFile", "MoveFileEx", "ReplaceFile"]),
     ("Data removal", &["DeleteFile", "RemoveDirectory", "SHFileOperation", "unlink", "unlinkat", "remove", "rmdir", "truncate", "ftruncate", "SetEndOfFile"]),
-    ("Processes", &["CreateProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "posix_spawn", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess", "QueryFullProcessImageName", "GetProcessImageFileName"]),
+    ("Processes", &["CreateProcess", "CreateProcessInternal", "NtCreateUserProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess", "QueryFullProcessImageName", "GetProcessImageFileName"]),
     ("Process and thread enumeration", &["CreateToolhelp32Snapshot", "Process32First", "Process32Next", "Thread32First", "Thread32Next", "Module32First", "Module32Next", "EnumProcesses", "EnumProcessModules", "GetModuleBaseName", "GetModuleFileNameEx"]),
     ("Process status queries", &["GetExitCodeProcess", "GetExitCodeThread"]),
     ("System information queries", &["NtQuerySystemInformation", "ZwQuerySystemInformation"]),

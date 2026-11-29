@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.536 — Fourier**. Dynamic behavior sequences now retain call-site addresses and ordered per-stage completion/return evidence, support clickable stages and full TSV export, and preserve the existing JSON endpoint fields. Flat jump-table switches can span unrelated CFG blocks, and unsupported wide RISC-V integer argument layouts are rejected safely. [Read the release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.536) or browse the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `57f163ebf0a00fec7b9b3bb5824f2c2474fa20a85beeda00b73c9ad28c25f090`. No local app build or installation was performed.
+Latest GitHub update in progress: **0.6.537 — Fourier**. Dynamic triage now links network activity, file writes, permission changes or renames, and process execution with ordered trace evidence. Static capability labels now cover these file operations, API results use their proper Windows or POSIX conventions, and the trace recognizes additional launch and network-write APIs. GitHub Actions must pass before publication. No local app build or installation is performed. Read [What’s New](RELEASE_NOTES.md), the [latest published release notes](docs/release-0.6.536.html), or the [complete GitHub Pages release archive](docs/releases.html).
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
@@ -37,7 +37,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The last complete provisional score is **44.2% weighted capability coverage**, from a source review of 0.6.529. It has not been re-audited for 0.6.530–0.6.536, including this release. This estimates feature coverage, not runtime accuracy or reliability; the earlier plausible range was 40–48%. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
+The last complete provisional score is **44.2% weighted capability coverage**, from a source review of 0.6.529. It has not been re-audited for 0.6.530–0.6.536. This estimates feature coverage, not runtime accuracy or reliability; the earlier plausible range was 40–48%. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 

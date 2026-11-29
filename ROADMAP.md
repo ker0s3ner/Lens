@@ -18,6 +18,11 @@ This release tracks SP-relative stack writes within a basic block, maps supporte
 
 This release adds call-site endpoints and ordered, clickable stages to dynamic behavior sequences, exposes captured call completion and return outcomes in JSON and debugger tooltips, and adds a tab-separated evidence handoff. It also keeps unrelated CFG blocks visible when structuring flat jump-table switches and refuses unsupported RISC-V scalar arguments wider than XLEN. GitHub Actions passed all release gates and published the Apple Silicon asset (SHA-256: `57f163ebf0a00fec7b9b3bb5824f2c2474fa20a85beeda00b73c9ad28c25f090`). The 44.2% score is still based on the 0.6.529 audit; this release has not been scored.
 
+
+## Candidate release: 0.6.537 — Fourier
+
+This candidate adds explainable static filesystem-permission and replacement clues, status-aware Windows/POSIX API outcomes, and bounded runtime sequences for network/file/process staging. It recognizes more platform-specific APIs and publishes the ordered call sites through existing debugger navigation and trace exports. The patterns are explicitly heuristic. The parity score remains the provisional 44.2% review of 0.6.529; 0.6.530–0.6.536 and this candidate are not scored. GitHub CI is pending.
+
 ## Active roadmap focus
 
 The 50% parity target remains unmet. The last weighted estimate, 44.2%, was based on the 0.6.529 source review and has not been re-audited for 0.6.530–0.6.536. Next work should prioritize measurable gains in decompiler/type recovery, reliable debugger behavior, processor semantics, and validation on real large binaries rather than treating the recent release count as parity progress.
@@ -917,7 +922,7 @@ The release gains reflect bounded tail-call/switch recovery, CFG and type-propag
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current work: 0.6.536 contains the decompiler, debugger-evidence, and RISC-V ABI changes described above. The next implementation queue remains open after publication of 0.6.536.
+Current work: 0.6.537 extends static and dynamic filesystem/process triage with bounded ordered API evidence. The next implementation queue remains open; parity remains unverified for 0.6.530 onward.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 
