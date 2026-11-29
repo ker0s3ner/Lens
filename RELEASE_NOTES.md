@@ -1,3 +1,26 @@
+# Lens 0.6.553 — Fourier
+
+Safe two-arm CFG merges now recover conditional values from pure expressions, not just literal constants. Lens substitutes a C-style conditional only when both branch expressions and the original condition read variables that neither arm changes.
+
+- Recover a merge when each arm assigns the same generated temporary.
+- Support literal constants after checked constant folding.
+- Support unchanged parameter and register copies on either arm.
+- Support pure unary expressions on either arm.
+- Support pure binary arithmetic and comparison expressions on either arm.
+- Support safe casts and nested pure ternary expressions.
+- Preserve the original taken/fallthrough order in each conditional expression.
+- Require a direct two-arm diamond with exactly two merge predecessors.
+- Require both incoming edges to be forward edges.
+- Require both arms to reach the merge block directly.
+- Verify that branch conditions remain unchanged across both arms.
+- Verify that variables referenced by either branch value remain unchanged across both arms.
+- Check statement writes and register definitions when validating unchanged inputs.
+- Keep loads, dereferences, calls, and opaque expressions out of moved values.
+- Reject partial assignments when either arm has no safe reaching value.
+- Reject branch values that conflict or collapse to the same expression.
+- Stop substitution at a write to the merged destination.
+- Substitute recovered values through merge statements, register definitions, returns, indirect branches, and branch conditions.
+
 # Lens 0.6.552 — Fourier
 
 The decompiler now recovers differing constant values assigned on both sides of a direct conditional diamond and substitutes a C-style conditional expression at the merge. This produces a readable merged value while rejecting loop edges, extra predecessors, reassignment barriers, and conditions changed by either arm.
