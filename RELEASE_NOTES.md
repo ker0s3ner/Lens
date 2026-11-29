@@ -23,6 +23,7 @@
 - Cap call-graph expansion work at 128 recovered switch tables per function, and report when additional tables are omitted by the responsiveness limit.
 - Highlight bounded service creation/reconfiguration → startup call sequences, optionally prefixed by `OpenSCManager`, as heuristic Windows persistence evidence; traces do not prove API success or shared service-handle identity.
 - Highlight bounded registry key open/create → value write call sequences for review; traces omit key/value arguments, so they do not identify persistence locations or prove the write succeeded.
+- Parse `long`/`long int` as 32-bit for PE targets and 64-bit for LP64 targets; size pointer-width typedefs from the target, and persist record alignment/long width through aliases, nested layouts, debug types, and saved annotations.
 - Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.
 - Follow ARM-state inline `add pc, pc, index, lsl #2` branch-table stubs to validated case destinations instead of exposing each branch instruction as a separate switch case.
 - Reuse explicit or inferred return types from already-decompiled direct callees when typing calls in the current function; unknown architecture-width fallbacks are not propagated, and cached callers refresh when a new summary appears.

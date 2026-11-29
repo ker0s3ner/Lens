@@ -20,6 +20,7 @@
 <li>Limit call-graph expansion to 128 switch tables per function and disclose when further tables are omitted.</li>
 <li>Highlight bounded Windows service creation/reconfiguration followed by service startup, optionally including the service-manager open, as heuristic persistence evidence.</li>
 <li>Highlight registry key open/create followed by value-write calls as heuristic review context without claiming a known persistence location.</li>
+<li>Size C <code>long</code>/<code>long int</code> and pointer-width typedefs by the target ABI, retaining alignment metadata through nested and aliased layouts.</li>
 <li>Symbolize common Linux <code>ptrace</code> requests and report request-dependent results; PTRACE_PEEK returns data, so a value of -1 needs errno context.</li>
 <li>Correlate observed process enumeration with later targeted process-control APIs in bounded trace windows; highlight and export both sites as heuristic evidence.</li>
 <li>Lay out function flow graphs with a linear topological pass after classifying cycle edges across disconnected components; cull offscreen edges and avoid a duplicate point-buffer allocation while rendering large functions.</li>

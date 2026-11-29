@@ -251,7 +251,7 @@ impl LensApp {
         let p = self.p;
         let mut open = true;
         let cursor = self.nav.cursor;
-        let data = self.loaded().map(|l| (l.ann.structs.clone(), l.ann.applied.clone(), l.bin.arch.bits() / 8, l.bin.debug_structs.clone(), l.an.xrefs_to.clone()));
+        let data = self.loaded().map(|l| (l.ann.structs.clone(), l.ann.applied.clone(), l.bin.clone(), l.bin.debug_structs.clone(), l.an.xrefs_to.clone()));
         let mut add_def: Option<types::StructDef> = None;
         let mut import_debug = false;
         let mut remove: Option<usize> = None;
@@ -262,7 +262,7 @@ impl LensApp {
         let mut field_xrefs: Option<u64> = None;
         let mut msg = std::mem::take(&mut self.tools2.types.msg);
         egui::Window::new("Types").open(&mut open).default_size([560.0, 560.0]).show(ctx, |ui| {
-            let Some((structs, applied, ptr, debug_structs, xrefs_to)) = &data else {
+            let Some((structs, applied, bin, debug_structs, xrefs_to)) = &data else {
                 ui.label(RichText::new("Open a program to define structs, unions and enums.").color(p.muted));
                 return;
             };
@@ -273,7 +273,7 @@ impl LensApp {
             ui.add(TextEdit::multiline(&mut self.tools2.types.def).code_editor().desired_rows(5).desired_width(f32::INFINITY).hint_text("struct Header {\n  uint32_t magic;\n  char name[16];\n  void *next;\n};\n\nunion Value { uint32_t integer; float real; };\n\nenum State { IDLE, BUSY = 4, DONE };\n\ntypedef uint32_t HeaderSize;"));
             ui.horizontal(|ui| {
                 if ui.button("Add type").clicked() {
-                    match types::parse_c(&self.tools2.types.def, *ptr, structs) {
+                    match types::parse_c_for_binary(&self.tools2.types.def, bin, structs) {
                         Ok(s) => { add_def = Some(s); self.tools2.types.def.clear(); msg.clear(); }
                         Err(e) => msg = e,
                     }

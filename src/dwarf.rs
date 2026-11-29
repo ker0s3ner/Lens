@@ -32,6 +32,7 @@ fn section<'a>(file: &'a object::File<'a>, name: &str) -> Cow<'a, [u8]> {
 struct Ctx<'a> {
     dwarf: &'a gimli::Dwarf<R<'a>>,
     little_endian: bool,
+    long_size: u32,
 }
 
 fn attr_string<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, v: AttributeValue<R<'a>>) -> Option<String> {
@@ -326,13 +327,13 @@ fn type_defs<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, out: &mut Vec<String>, 
         if tag == gimli::DW_TAG_enumeration_type {
             let size = e.attr_value(gimli::DW_AT_byte_size)?.and_then(|v| v.udata_value()).and_then(|n| u32::try_from(n).ok()).unwrap_or(4);
             if !enum_values.is_empty() && (1..=8).contains(&size) {
-                parsed.push(crate::types::StructDef { name, fields: vec![], size, is_union: false, is_enum: true, enum_values, alias_of: None });
+                parsed.push(crate::types::StructDef { name, fields: vec![], size, alignment: size.min(8).max(1), long_size: c.long_size, is_union: false, is_enum: true, enum_values, alias_of: None });
             }
         } else {
             let size = record_size;
             if layout_ok && !fields.is_empty() {
                 if let Some(size) = size {
-                    parsed.push(crate::types::StructDef { name, fields, size, is_union: tag == gimli::DW_TAG_union_type, is_enum: false, enum_values: vec![], alias_of: None });
+                    parsed.push(crate::types::StructDef { name, fields, size, alignment: 0, long_size: c.long_size, is_union: tag == gimli::DW_TAG_union_type, is_enum: false, enum_values: vec![], alias_of: None });
                 }
             }
         }
@@ -368,7 +369,7 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
         return None;
     }
     let dwarf = read_all(&file, &data)?;
-    let c = Ctx { dwarf: &dwarf, little_endian: file.is_little_endian() };
+    let c = Ctx { dwarf: &dwarf, little_endian: file.is_little_endian(), long_size: if file.format() == object::BinaryFormat::Pe || !file.is_64() { 4 } else { 8 } };
     let mut functions = vec![];
     let mut protos = vec![];
     let mut types = vec![];
