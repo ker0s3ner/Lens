@@ -1166,8 +1166,9 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         (Fam::Rv, "fmin" | "fmax") if ops.len() >= 3 => {
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);
-            let operator = if base_mn == "fmin" { "<" } else { ">" };
-            set(dc, st, 0, Ex::Tern(Box::new(Ex::Bin(operator, Box::new(left.clone()), Box::new(right.clone()))), Box::new(left), Box::new(right)));
+            // Keep the IEEE minimumNumber/maximumNumber operation explicit:
+            // a comparison ternary mishandles NaNs and signed zeroes.
+            set(dc, st, 0, Ex::Call(Box::new(var(base_mn)), vec![left, right]));
         }
         (Fam::Rv, "fsgnj" | "fsgnjn" | "fsgnjx") if ops.len() >= 3 => {
             let left = dc.g_val(st, o(1), None);
