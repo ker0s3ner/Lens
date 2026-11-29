@@ -49,14 +49,16 @@ fn pdb_aliases(db: &mut pdb::PDB<std::fs::File>) -> Vec<(pdb::TypeIndex, pdb::Ty
 fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex, String>) -> Vec<String> {
     let Ok(info) = db.type_information() else { return Vec::new() };
     let mut iter = info.iter();
-    let mut lists: HashMap<pdb::TypeIndex, (Vec<(String, i64)>, Option<pdb::TypeIndex>)> = HashMap::new();
+    let mut lists: HashMap<pdb::TypeIndex, (Vec<(String, String)>, Option<pdb::TypeIndex>)> = HashMap::new();
     let mut enums = Vec::new();
     while let Ok(Some(item)) = iter.next() {
         let Ok(data) = item.parse() else { continue };
         match data {
             pdb::TypeData::FieldList(list) => {
                 let values = list.fields.iter().filter_map(|field| match field {
-                    pdb::TypeData::Enumerate(e) => e.value.to_string().parse().ok().map(|v| (e.name.to_string().into_owned(), v)),
+                    // Keep the full unsigned CodeView numeric range. Parsing
+                    // through i64 silently dropped U64 values above i64::MAX.
+                    pdb::TypeData::Enumerate(e) => Some((e.name.to_string().into_owned(), e.value.to_string())),
                     _ => None,
                 }).collect::<Vec<_>>();
                 lists.insert(item.index(), (values, list.continuation));
@@ -105,14 +107,23 @@ fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex,
         let Ok(data) = item.parse() else { continue };
         match data {
             pdb::TypeData::FieldList(list) => {
-                let fields = list.fields.iter().filter_map(|field| match field {
+                let mut fields = list.fields.iter().filter_map(|field| match field {
                     pdb::TypeData::Member(member) => Some((member.name.to_string().into_owned(), member.field_type, member.offset)),
                     _ => None,
-                }).collect();
+                }).collect::<Vec<_>>();
+                // Keep the statically placed vbptr visible even though the
+                // virtual base object's address is loaded from its vbtable
+                // and cannot be flattened into a fixed member offset.
+                fields.extend(list.fields.iter().filter_map(|field| match field {
+                    pdb::TypeData::VirtualBaseClass(base) => Some((
+                        "__vbptr".to_string(),
+                        base.base_pointer,
+                        base.base_pointer_offset as u64,
+                    )),
+                    _ => None,
+                }));
                 let bases = list.fields.iter().filter_map(|field| match field {
                     pdb::TypeData::BaseClass(base) => Some((base.base_class, base.offset as u64)),
-                    // Virtual-base layout needs runtime vbtable resolution; keep it out
-                    // rather than manufacturing a misleading static offset.
                     _ => None,
                 }).collect();
                 lists.insert(item.index(), (fields, list.continuation, bases));
@@ -192,7 +203,11 @@ fn collect_pdb_fields(
     if !seen.insert(index) { return; }
     let Some((part, next, bases)) = lists.get(&index) else { seen.remove(&index); return; };
     for (name, ty, offset) in part {
-        out.push((name.clone(), *ty, base_offset.saturating_add(*offset)));
+        let field_offset = base_offset.saturating_add(*offset);
+        if name == "__vbptr" && out.iter().any(|(existing, _, offset)| existing == "__vbptr" && *offset == field_offset) {
+            continue;
+        }
+        out.push((name.clone(), *ty, field_offset));
     }
     for (base, offset) in bases {
         if let Some(fields) = class_fields.get(base) {
@@ -298,6 +313,22 @@ fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
     })
 }
 
+/// Convert CodeView's cumulative byte extents into C array element counts.
+/// For example, `float[4][4]` is encoded as extents `[16, 64]`.
+fn pdb_array_dimensions(extents: &[u32], element_size: u32, element_stride: u32) -> Option<Vec<u32>> {
+    if element_size == 0 || element_stride < element_size { return None; }
+    let mut previous_extent = element_stride;
+    let mut dimensions = Vec::with_capacity(extents.len());
+    for extent in extents {
+        if *extent == 0 { return None; }
+        let count = extent.checked_div(previous_extent)?;
+        if count == 0 || extent % previous_extent != 0 { return None; }
+        dimensions.push(count);
+        previous_extent = *extent;
+    }
+    Some(dimensions)
+}
+
 fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIndex, String>, HashMap<pdb::TypeIndex, u32>) {
     let aliases = pdb_aliases(db);
     let Ok(info) = db.type_information() else { return (HashMap::new(), HashMap::new()) };
@@ -347,9 +378,11 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
                 let element = type_name(a.element_type, &out);
                 let element_size = type_sizes.get(&a.element_type).copied()
                     .or_else(|| pdb_type_size(&element, ptr)).unwrap_or(0);
-                let count = a.dimensions.last().copied().unwrap_or(0).checked_div(element_size).unwrap_or(0);
-                if element_size == 0 || count == 0 { continue; }
-                format!("{element}[{count}]")
+                let stride = a.stride.filter(|stride| *stride != 0).unwrap_or(element_size);
+                let Some(dimensions) = pdb_array_dimensions(&a.dimensions, element_size, stride) else { continue; };
+                if element_size == 0 || dimensions.is_empty() { continue; }
+                let suffix = dimensions.iter().map(|count| format!("[{count}]")).collect::<String>();
+                format!("{element}{suffix}")
             }
             pdb::TypeData::Procedure(p) => {
                 let ret = p.return_type.map(|i| type_name(i, &out)).unwrap_or_else(|| "void".into());

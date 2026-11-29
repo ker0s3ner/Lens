@@ -3,11 +3,12 @@
 <title>Lens what's new</title><meta name="theme-color" content="#efece4"><link rel="icon" href="favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"><style>h2[id] { scroll-margin-top: 5rem; }</style></head>
 <body><header class="bar"><div class="wrap"><a class="mark" href="./"><img src="logo.svg" alt="">Lens</a><nav><a href="docs.html">Documentation</a><a href="releases.html">Release archive</a><a class="btn sm" href="https://github.com/ker0s3ner/Lens/releases/latest">Download</a></nav></div></header>
 <main><div class="wrap docs"><article style="grid-column: 1 / -1"><p class="eyebrow">What's new</p><h1>Lens release notes.</h1><p class="lead">Mathematical codenames, with every build recorded in order.</p>
-<p class="note"><strong>Latest GitHub build</strong> · <a href="release-0.6.531.html">0.6.531 — Fourier</a> adds compressed RISC-V Zcb pseudocode and call-graph rendering safeguards.</p>
+<p class="note"><strong>Latest GitHub candidate</strong> · <a href="release-0.6.532.html">0.6.532 — Fourier</a> improves PDB array, enum, and virtual inheritance recovery; validation is pending.</p>
 
 <nav aria-labelledby="recent-releases">
 <h2 id="recent-releases">Recent releases</h2>
 <p>
+<a href="release-0.6.532.html">0.6.532</a> ·
 <a href="release-0.6.531.html">0.6.531</a> ·
 <a href="release-0.6.530.html">0.6.530</a> ·
 <a href="release-0.6.529.html">0.6.529</a> ·
@@ -75,6 +76,7 @@
 <a href="#v0.6.467">0.6.467</a>
 </p>
 </nav>
+<h2 id="v0.6.532">0.6.532 — Fourier (candidate)</h2><p class="mono">November 2026 · <a href="release-0.6.532.html">Candidate release notes</a></p><ul><li>Recover complete multidimensional and strided CodeView arrays with checked extents.</li><li>Preserve full-width unsigned enum values and expose fixed virtual-base pointers in PDB layouts.</li><li>GitHub Actions validation and packaging are pending; the 50% IDA Pro goal remains unmet.</li></ul>
 <h2 id="v0.6.531">0.6.531 — Fourier</h2><p class="mono">November 2026 · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.531">GitHub release</a> · <a href="release-0.6.531.html">Full release notes</a></p><ul><li>Lift compressed RISC-V negate, bitwise-not, multiply, and Zcb zero/sign-extension operations.</li><li>Bound call-graph demangling and labels, reduce shape submissions per edge, and hide unreadable labels at low zoom.</li><li>The 50% IDA Pro parity goal remains unmet; the last provisional source estimate is 44.2% from 0.6.529.</li></ul>
 <p>GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release-upload gates. Artifact SHA-256: <code>6a90cbdbf69f1878cc961f9060c857c9b9b29b237871f61b098201a1286f4022</code>. No local app build or installation was performed. The 44.2% provisional parity estimate is from 0.6.529 and has not been re-audited for this version; the 50% target remains unmet. <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.531">GitHub release</a>.</p>
 <h2 id="v0.6.530">0.6.530 — Fourier</h2><p class="mono">November 2026 · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.530">GitHub release</a> · <a href="release-0.6.530.html">Full release notes</a></p><ul><li>Expand RISC-V compressed ALU, CSR, and counter instruction recovery.</li><li>Track PowerPC record-form condition state and MIPS HI/LO behavior.</li><li>Recognize PDB pointer-to-array layouts through type navigation, xrefs, and pseudocode.</li><li>The 50% IDA Pro parity goal remains unmet; the last provisional source estimate is 44.2%.</li></ul>

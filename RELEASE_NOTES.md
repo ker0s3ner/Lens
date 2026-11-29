@@ -1,3 +1,21 @@
+# Lens 0.6.532 — Fourier
+
+- Recover every dimension from CodeView arrays, including non-square shapes whose byte extents are cumulative.
+- Use `LF_STRIDED_ARRAY` element spacing when deriving declared element counts.
+- Preserve total byte extents for imported PDB arrays so field bounds and storage sizes stay consistent.
+- Reject PDB array shapes with zero extents instead of emitting incomplete declarations.
+- Reject non-divisible cumulative array extents rather than rounding element counts.
+- Reject array strides smaller than the recovered element storage size.
+- Render multidimensional PDB types with all recovered C array dimensions instead of flattening them to one bound.
+- Retain unsigned CodeView enum values through the full `u64` range in generated enum declarations.
+- Keep PDB enum members whose values exceed `i64::MAX` instead of silently dropping those entries.
+- Recover the fixed `vbptr` member location from PDB virtual-base records.
+- Deduplicate a shared inherited `vbptr` at the same offset while preserving distinct virtual-base pointers.
+- Keep virtual base object placement dynamic; imported layouts do not invent a fixed base-subobject offset.
+
+GitHub Actions validation and Apple Silicon packaging are pending. No local app build or installation was performed. The 44.2% provisional IDA Pro estimate is from the 0.6.529 source review and has not been re-audited for this release; the 50% goal remains unmet.
+
+
 # Lens 0.6.531 — Fourier
 
 - Lift compressed RISC-V `c.not` as a bitwise complement of the destination's current value.
