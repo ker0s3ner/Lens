@@ -19,7 +19,7 @@
 - Cancel queued LLDB target commands, pending step-over results, and active trace stepping after the target exits or launch/resume fails, preventing stale stop-context reads against a dead process.
 - Preserve unnamed nonzero-width C bitfields as occupied storage in user-defined layouts while keeping them out of decompiler member-name recovery and symbol labels.
 - Display anonymous bitfield rows as `<unnamed>` in the type inspector without exposing them as selectable field labels or xref destinations; omit empty names when flattening nested record layouts.
-- Scope GCC `__attribute__((packed))` on individual fields to that member's alignment instead of incorrectly packing the entire record; record-level packed attributes remain record-wide.
+- Scope GCC `__attribute__((packed))` and `__attribute__((__packed__))` on individual fields to that member's alignment instead of incorrectly packing the entire record; record-level packed attributes remain record-wide.
 - Cap call-graph expansion work at 128 recovered switch tables per function, and report when additional tables are omitted by the responsiveness limit.
 - Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.
 - Follow ARM-state inline `add pc, pc, index, lsl #2` branch-table stubs to validated case destinations instead of exposing each branch instruction as a separate switch case.

@@ -12,7 +12,7 @@ The C-like type parser now retains unnamed nonzero-width integer bitfields as st
 
 The type inspector labels anonymous bitfield rows as `<unnamed>`; flattened nested layouts no longer produce empty or trailing-dot member paths.
 
-GCC field-level `__attribute__((packed))` now lowers alignment only for that member; record-level packed attributes continue to cap every member's alignment.
+GCC field-level `__attribute__((packed))` and `__attribute__((__packed__))` now lower alignment only for that member; record-level packed attributes continue to cap every member's alignment.
 
 Call-graph expansion now examines at most 128 switch tables per function and marks the graph truncated when further tables are left out.
 

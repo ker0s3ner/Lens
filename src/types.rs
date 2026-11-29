@@ -216,9 +216,16 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
         return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size: alias_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(aliased) });
     };
     let close = clean.rfind('}').ok_or("Missing closing brace")?;
-    let packed_attr = |text: &str| text.contains("__attribute__((packed))") || text.contains("__attribute__ ((packed))");
+    let packed_attributes = [
+        "__attribute__((packed))",
+        "__attribute__ ((packed))",
+        "__attribute__((__packed__))",
+        "__attribute__ ((__packed__))",
+    ];
+    let packed_attr = |text: &str| packed_attributes.iter().any(|attribute| text.contains(attribute));
+    let strip_packed_attrs = |text: &str| packed_attributes.iter().fold(text.to_string(), |cleaned, attribute| cleaned.replace(attribute, ""));
     let packed = packed_attr(&clean[..open]) || packed_attr(&clean[close + 1..]) || pack_align.is_some_and(|n| n == 1);
-    let head = clean[..open].replace("__attribute__((packed))", "").replace("__attribute__ ((packed))", "").replace("typedef", "");
+    let head = strip_packed_attrs(&clean[..open]).replace("typedef", "");
     let is_union = head.split_whitespace().any(|w| w == "union");
     let is_enum = head.split_whitespace().any(|w| w == "enum");
     let mut name = head.split_whitespace().filter(|w| !matches!(*w, "struct" | "union" | "enum" | "typedef")).last().unwrap_or("").to_string();
@@ -255,7 +262,7 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
     let mut bit_unit: Option<(u32, u32, u32, String)> = None; // address, bytes, used bits, type
     for decl in clean[open + 1..close].split(';') {
         let field_packed = packed_attr(decl);
-        let cleaned_decl = decl.replace("__attribute__((packed))", "").replace("__attribute__ ((packed))", "");
+        let cleaned_decl = strip_packed_attrs(decl);
         let d = cleaned_decl.trim();
         if d.is_empty() {
             continue;
