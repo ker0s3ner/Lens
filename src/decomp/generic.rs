@@ -339,6 +339,13 @@ fn split_ops(s: &str) -> Vec<String> {
     out
 }
 
+fn mips_fcc_index(ops: &[String]) -> u8 {
+    ops.iter().find_map(|op| {
+        let token = op.trim().trim_start_matches('$');
+        token.strip_prefix("fcc")?.parse::<u8>().ok().filter(|n| *n < 8)
+    }).unwrap_or(0)
+}
+
 #[derive(Clone, Debug)]
 struct M {
     base: R,
@@ -992,10 +999,7 @@ fn g_condition(dc: &mut Dc, st: &mut St, fm: Fam, mn: &str, ops: &[String]) -> E
         }
         Fam::Rv | Fam::Mips => {
             if fm == Fam::Mips && matches!(mn, "bc1t" | "bc1f") {
-                let cc = ops.iter().find_map(|op| {
-                    let token = op.trim().trim_start_matches('$');
-                    token.strip_prefix("fcc")?.parse::<u8>().ok().filter(|n| *n < 8)
-                }).unwrap_or(0);
+                let cc = mips_fcc_index(ops);
                 let condition = Ex::Var(format!("mips_fcc{cc}"));
                 return if mn == "bc1t" { condition } else { Ex::Un("!", Box::new(condition)) };
             }
@@ -1401,7 +1405,8 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         (Fam::Mips, "movt" | "movf") if ops.len() >= 3 => {
             let value = dc.g_val(st, o(1), None);
             let old = dc.g_val(st, o(0), None);
-            let cond = Ex::Raw(if base_mn == "movt" { "fp_condition".into() } else { "!fp_condition".into() });
+            let condition = Ex::Var(format!("mips_fcc{}", mips_fcc_index(ops)));
+            let cond = if base_mn == "movt" { condition } else { Ex::Un("!", Box::new(condition)) };
             set(dc, st, 0, Ex::Tern(Box::new(cond), Box::new(value), Box::new(old)));
         }
         (Fam::A64, "cset" | "csetm") if ops.len() >= 2 => {
