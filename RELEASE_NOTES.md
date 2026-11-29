@@ -1,3 +1,29 @@
+# Lens 0.6.533 — Fourier
+
+- Track RISC-V floating-point registers f0–f31 as independent decompiler state rather than dropping their writes.
+- Resolve RISC-V floating register ABI aliases ft0–ft7 and ft8–ft11 to their architectural registers.
+- Resolve RISC-V saved-register aliases fs0–fs11 to their architectural registers.
+- Resolve RISC-V argument aliases fa0–fa7 to their architectural registers.
+- Treat RISC-V floating registers as caller-clobbered across calls until ABI-specific preservation is modeled.
+- Preserve single- versus double-precision identity in RISC-V add, subtract, multiply, and divide expressions.
+- Retain explicit RISC-V rounding-mode operands for arithmetic and conversion instructions.
+- Lift RISC-V fused multiply-add, multiply-subtract, negated multiply-add, and negated multiply-subtract operations without losing fused semantics.
+- Lift RISC-V floating equality, less-than, less-or-equal, and Zfa quiet comparison forms.
+- Preserve precision and NaN behavior distinctions in RISC-V minimum and maximum operations, including Zfa minm/maxm.
+- Preserve precision in RISC-V sign-injection, negated sign-injection, and XOR sign-injection operations.
+- Lift RISC-V square root and retain its rounding mode.
+- Lift RISC-V floating classification as a 32-bit integer result.
+- Lift Zfa floating immediate loads as named floating constants instead of integer conversions.
+- Lift Zfa round-to-integral and round-to-integral-exact operations with their rounding mode.
+- Preserve bit-transfer semantics for RISC-V floating/integer moves, including RV64 high-half and paired-double forms.
+- Load RISC-V single- and double-precision values from memory at their correct widths.
+- Store RISC-V single- and double-precision values to memory at their correct widths.
+- Seed recovered RISC-V floating register types from the instruction precision and register aliases.
+- Retain existing MIPS floating-register type recovery while sharing the cross-architecture type-seeding path.
+
+Hard-float ABI parameter placement and full prototype recovery remain roadmap work. GitHub Actions release gates must pass before publication. No local app build or installation was performed.
+
+
 # Lens 0.6.532 — Fourier
 
 - Recover every dimension from CodeView arrays, including non-square shapes whose byte extents are cumulative.

@@ -3798,20 +3798,27 @@ fn function_return_summary_key(name: &str) -> String {
     format!("\u{1f}lens_function_return:{name}")
 }
 
-fn mips_float_register_types(bin: &Binary, function: &Function) -> HashMap<String, String> {
-    if !matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64) {
+fn float_register_types(bin: &Binary, function: &Function) -> HashMap<String, String> {
+    let mips = matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64);
+    let riscv = matches!(bin.arch, crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64);
+    if !mips && !riscv {
         return HashMap::new();
     }
     let mut types = HashMap::<String, Option<&'static str>>::new();
     for block in &function.blocks {
         for addr in &block.insns {
             let Some(ins) = crate::multiarch::one(bin, *addr) else { continue };
-            let ty = if ins.mnemonic.ends_with(".s") { "float" }
-                else if ins.mnemonic.ends_with(".d") { "double" }
+            let ty = if ins.mnemonic.ends_with(".s") || riscv && (ins.mnemonic.contains(".s.") || matches!(ins.mnemonic.as_str(), "flw" | "fsw" | "fmv.w.x" | "fmv.x.w")) { "float" }
+                else if ins.mnemonic.ends_with(".d") || riscv && (ins.mnemonic.contains(".d.") || matches!(ins.mnemonic.as_str(), "fld" | "fsd" | "fmv.d.x" | "fmv.x.d" | "fmvh.x.d" | "fmvp.d.x")) { "double" }
                 else { continue };
             for operand in ins.ops.split(',') {
                 let token = operand.trim().trim_start_matches('$');
-                let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) else { continue };
+                let index = if mips {
+                    token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32)
+                } else {
+                    crate::decomp::generic::rv_float_register_index(token)
+                };
+                let Some(index) = index else { continue };
                 types.entry(format!("f{index}"))
                     .and_modify(|current| if *current != Some(ty) { *current = None })
                     .or_insert(Some(ty));
@@ -4192,8 +4199,8 @@ fn decompile_inner(
             type_seeds.insert(argument_variable(index, &arg_regs), ty.trim().to_string());
         }
     }
-    let mips_fp_types = mips_float_register_types(bin, f);
-    for (register, ty) in &mips_fp_types {
+    let fp_register_types = float_register_types(bin, f);
+    for (register, ty) in &fp_register_types {
         type_seeds.entry(register.clone()).or_insert_with(|| ty.clone());
     }
     // PDB globals are expressions in the lifted body too. Seeding their
@@ -4483,7 +4490,7 @@ fn decompile_inner(
             }
         }
     }
-    sse_types.extend(mips_fp_types);
+    sse_types.extend(float_register_types(bin, f));
     decl_regs.retain(|name| {
         if let Some(ty) = sse_types.get(name) {
             typed.push((ty.clone(), name.clone()));

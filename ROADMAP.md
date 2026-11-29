@@ -2,6 +2,10 @@
 
 Published update: **Lens 0.6.532 — Fourier**. This release improves CodeView/PDB type recovery: it reconstructs all dimensions in cumulative array extents, honors strided arrays, rejects malformed extents and undersized strides, preserves unsigned enum values through u64, and imports statically located virtual-base pointers without inventing the runtime-adjusted base offset. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release-upload gates. Artifact SHA-256: `6fa2a43713ae2972fe3abaae7087ee87f9389531317ec1b767bbdac4254de396`. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; later versions have not been re-audited and the 50% goal remains unmet.
 
+## Active work: RISC-V floating-point decompiler coverage
+
+The current candidate adds register tracking and scalar floating-point lifting across the base F/D families and selected Zfa operations. Remaining work includes hard-float argument/return ABI placement, full rounding/NaN helper semantics, and verification against compiler-generated RISC-V binaries. Candidate work is not a published release or a new device build.
+
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
 DWARF variant parts with complete fieldless variants and explicit numeric discriminants now import as enum layouts. Payload-bearing, ranged, or incomplete variants remain outside the imported enum representation.
@@ -614,7 +618,7 @@ The release gains reflect bounded tail-call/switch recovery, CFG and type-propag
 - CodeView const/volatile modifiers now survive PDB prototype and layout recovery.
 - Enum-typed CodeView members now retain their underlying storage widths in imported PDB layouts.
 - CodeView C++ class/interface records now contribute supported explicit data members to imported layouts.
-- PDB class layouts with base-class records now retain validated direct members while intentionally omitting unsupported inherited/virtual-base fields.
+- PDB class layouts retain validated direct members and statically located virtual-base pointers; runtime-adjusted virtual-base offsets remain unresolved.
 - Direct nested struct/union members now use recovered PDB record sizes during layout import.
 - Typed enum return values now propagate into named constants in pseudocode.
 - Import-slot forwarding thunks now contribute caller edges to the call graph.
