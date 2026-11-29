@@ -353,6 +353,15 @@ fn unary_arithmetic_result_type(
     }
 }
 
+fn simple_object_pointer_pointee(ty: &str) -> Option<&str> {
+    let ty = ty.trim();
+    if ty.contains('(') || ty.contains('[') || ty.matches('*').count() != 1 {
+        return None;
+    }
+    let (target, suffix) = ty.rsplit_once('*')?;
+    suffix.trim().is_empty().then_some(target.trim())
+}
+
 fn merge_conditional_type(
     yes: Option<String>,
     no: Option<String>,
@@ -397,17 +406,10 @@ fn merge_conditional_type(
             // both conditional arms. Keep this limited to one literal pointer
             // level; aliases, callbacks and pointer-to-pointer conversions
             // have additional compatibility rules and remain unresolved.
-            let simple_target = |ty: &str| {
-                let ty = ty.trim();
-                if ty.contains('(') || ty.contains('[') || ty.matches('*').count() != 1 {
-                    return None;
-                }
-                ty.rsplit_once('*').map(|(target, suffix)| {
-                    (target.trim(), suffix.trim())
-                }).filter(|(_, suffix)| suffix.is_empty())
-            };
-            if let (Some((yes_pointee, _)), Some((no_pointee, _))) =
-                (simple_target(yes_type), simple_target(no_type))
+            if let (Some(yes_pointee), Some(no_pointee)) = (
+                simple_object_pointer_pointee(yes_type),
+                simple_object_pointer_pointee(no_type),
+            )
             {
                 let plain_object_targets = !crate::types::is_pointer_type(yes_pointee, structs)
                     && !crate::types::is_pointer_type(no_pointee, structs)
