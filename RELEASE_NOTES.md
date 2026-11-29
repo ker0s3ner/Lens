@@ -2,6 +2,7 @@
 
 - Add paused native macOS general-register snapshots for x86_64 and AArch64 local-child and attached sessions, using the matching Mach thread-state flavor.
 - Surface native register-capture failures in debugger events instead of silently showing an empty register pane.
+- Preserve each watched-call event's captured registers, stack words, and string previews in an expandable event detail and both JSON export paths.
 - Follow fork and vfork child processes in Linux native attach sessions; process-wide pause, termination, paused-memory reads, and detach include followed child process groups.
 - Highlight ordered image-unmap, memory-replacement, thread-context, and thread-resume calls as heuristic process-hollowing evidence; add typed NT unmap APIs and process-injection triage labels for the sequence stages.
 - Normalize runtime API names before dynamic sequence matching, so module-qualified, import-decorated, and case-varied APIs still correlate; include process-hollowing stages in targeted-process-control highlighting.

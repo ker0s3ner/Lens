@@ -640,6 +640,33 @@ fn runtime_arguments_json(arguments: &[RuntimeArgument]) -> Vec<serde_json::Valu
     }).collect()
 }
 
+fn runtime_event_json(
+    event: &DynamicEvent,
+    annotation: Option<&RuntimeEventAnnotation>,
+    arch: crate::loader::Arch,
+    format: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": event.id,
+        "category": runtime_event_category(event, annotation),
+        "api_call_state": api_call_state(event, annotation),
+        "trace_step": event.trace_step,
+        "return_value": event.return_value,
+        "return_outcome": event.return_outcome,
+        "api_stepped_over": event.api_stepped_over,
+        "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()),
+        "address": event.address,
+        "message": event.message,
+        "function": annotation.map(|annotation| annotation.function.as_str()),
+        "api": annotation.and_then(|annotation| annotation.api.as_deref()),
+        "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(),
+        "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, arch, format)),
+        "captured_registers": event.registers,
+        "captured_stack_words": event.stack_words,
+        "captured_string_arguments": event.string_arguments,
+    })
+}
+
 fn format_runtime_arguments(arguments: &[RuntimeArgument]) -> String {
     arguments.iter().map(|argument| {
         let label = if argument.ty == "?" { format!("{} [{}]={}", argument.name, argument.register, argument.value) }
@@ -2019,7 +2046,7 @@ impl LensApp {
                                 let observed_sequences = behavior_sequences.iter().map(|sequence| serde_json::json!({"kind": sequence.kind, "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "apis": sequence.apis, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
-                                    serde_json::json!({"id": event.id, "category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "trace_step": event.trace_step, "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
+                                    runtime_event_json(event, annotation, event_arch, &event_format)
                                 }).collect::<Vec<_>>();
                                 let event_counts = ["high", "medium", "info"].into_iter().map(|severity| (severity, d.dynamic_events.iter().filter(|event| {
                                     effective_event_severity(event, &runtime_event_lookup) == severity
@@ -2156,7 +2183,7 @@ impl LensApp {
                         if ui.small_button("Copy events JSON").clicked() {
                             let value = d.dynamic_events.iter().map(|event| {
                                 let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
-                                serde_json::json!({"id": event.id, "category": runtime_event_category(event, annotation), "api_call_state": api_call_state(event, annotation), "trace_step": event.trace_step, "return_value": event.return_value, "return_outcome": event.return_outcome, "severity": annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), "address": event.address, "message": event.message, "function": annotation.map(|annotation| annotation.function.as_str()), "api": annotation.and_then(|annotation| annotation.api.as_deref()), "heuristic_signals": annotation.map(|annotation| annotation.signals.clone()).unwrap_or_default(), "arguments": runtime_arguments_json(&runtime_event_arguments(event, annotation, event_arch, &event_format))})
+                                runtime_event_json(event, annotation, event_arch, &event_format)
                             }).collect::<Vec<_>>();
                             ui.ctx().copy_text(serde_json::to_string_pretty(&value).unwrap_or_default());
                         }
@@ -2185,6 +2212,22 @@ impl LensApp {
                             let arguments = runtime_event_arguments(event, annotation, event_arch, &event_format);
                             if !arguments.is_empty() {
                                 ui.label(RichText::new(format!("   Args: {}", format_runtime_arguments(&arguments))).small().monospace().color(p.muted));
+                            }
+                            if !event.registers.is_empty() || !event.stack_words.is_empty() || !event.string_arguments.is_empty() {
+                                egui::CollapsingHeader::new("Captured call state")
+                                    .id_salt(("runtime_event_state", event.id))
+                                    .show(ui, |ui| {
+                                        if !event.registers.is_empty() {
+                                            let values = event.registers.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("  ");
+                                            ui.label(RichText::new(format!("Registers: {values}")).small().monospace().color(p.muted));
+                                        }
+                                        if !event.stack_words.is_empty() {
+                                            ui.label(RichText::new(format!("Stack words: {}", event.stack_words.join("  "))).small().monospace().color(p.muted));
+                                        }
+                                        for (parameter, preview) in &event.string_arguments {
+                                            ui.label(RichText::new(format!("{parameter}: \"{preview}\"")).small().monospace().color(p.muted));
+                                        }
+                                    });
                             }
                             if !event.api_stepped_over && api_call_state(event, annotation) == Some("stopped_before_api_call")
                                 && event.address == d.pc && d.state == RunState::Stopped {
