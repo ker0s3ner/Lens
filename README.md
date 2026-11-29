@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.539 — Fourier**. Lens now infers target-width `ptrdiff_t` for pointer differences with known compatible complete object targets, and uses one reverse pass for CFG merge reaching definitions. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.539), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `71e36245cc76efdde546ad2c05eede2a3062c3c86cb757a45e3959d193210346`. No local app build or installation was performed.
+Latest published GitHub build: **0.6.539 — Fourier**. Lens now infers target-width `ptrdiff_t` for pointer differences with known compatible complete object targets, and uses one reverse pass for CFG merge reaching definitions. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.539), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `256f2f81b433d5bcfc6ec414553478561c8c4f4b60df4fa3bdd2fa73e5814774`. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 

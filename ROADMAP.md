@@ -1,10 +1,10 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.539 — Fourier** adds conservative pointer-difference type recovery and a linear reverse pass for CFG merge reaching definitions. GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `71e36245cc76efdde546ad2c05eede2a3062c3c86cb757a45e3959d193210346`. No local app build or installation was performed. A source-based audit through 0.6.539 estimates 45.6% weighted IDA Pro capability coverage (uncertainty range 42–49%); the 50% goal remains unmet.
+Published update: **Lens 0.6.539 — Fourier** adds conservative pointer-difference type recovery and a linear reverse pass for CFG merge reaching definitions. GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `256f2f81b433d5bcfc6ec414553478561c8c4f4b60df4fa3bdd2fa73e5814774`. No local app build or installation was performed. A source-based audit through 0.6.539 estimates 45.6% weighted IDA Pro capability coverage (uncertainty range 42–49%); the 50% goal remains unmet.
 
 ## Published release: 0.6.539 — Fourier
 
-This release recovers target-width `ptrdiff_t` for subtraction between pointers to compatible, known complete scalar, enum, struct, and union targets. It follows pointer aliases and cv qualifiers, while leaving void pointers, function pointers, incomplete records, and incompatible targets unresolved. CFG merge discovery now collects reaching assignments in one reverse pass shared by copy and constant propagation. GitHub Actions passed all release gates. Artifact SHA-256: `71e36245cc76efdde546ad2c05eede2a3062c3c86cb757a45e3959d193210346`. No local app build or installation was performed. The source audit estimates 45.6% weighted IDA Pro coverage; 50% remains unmet.
+This release recovers target-width `ptrdiff_t` for subtraction between pointers to compatible, known complete scalar, enum, struct, and union targets. It follows pointer aliases and cv qualifiers, while leaving void pointers, function pointers, incomplete records, and incompatible targets unresolved. CFG merge discovery now collects reaching assignments in one reverse pass shared by copy and constant propagation. GitHub Actions passed all release gates. Artifact SHA-256: `256f2f81b433d5bcfc6ec414553478561c8c4f4b60df4fa3bdd2fa73e5814774`. No local app build or installation was performed. The source audit estimates 45.6% weighted IDA Pro coverage; 50% remains unmet.
 
 ## Published release: 0.6.533 — Fourier
 
