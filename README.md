@@ -2,11 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.548 — Fourier**. DWARF-backed x86 pseudocode now shows supported stack-local names and types from frame-based debug info. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.548), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: db0af719348aa1a5eed0c4b184d648dbbbd74f62e1a761d3d8b591636b8de3db. No local app build or installation was performed.
+Latest published GitHub build: **0.6.549 — Fourier**. Optimized DWARF entries now inherit missing function, parameter, local, and frame-base attributes through bounded same-unit declaration references. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.549), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: f9fbb5cc8b39b940804fb67cc01974dc2a102bfcdaffaf011dc6c05aff76d11c. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
-0.6.548 applies supported DWARF stack-local names and types to x86 pseudocode.
+0.6.549 recovers optimized DWARF names and types through declaration references.
 
 0.6.545 structures multi-block jump-table cases with shared exits and safe fallthrough.
 
@@ -53,7 +53,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest incremental source audit through **0.6.548 estimates 47.1% weighted IDA Pro capability coverage**, with an approximate **43.6–50.6% uncertainty range**. This applies conservative rubric adjustments for 0.6.547's Objective-C/dyld prototypes and runtime-reflection behavior label, and 0.6.548's supported DWARF local names/types in x86 pseudocode. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The latest incremental source audit through **0.6.549 estimates 47.2% weighted IDA Pro capability coverage**, with an approximate **43.7–50.7% uncertainty range**. This applies conservative rubric adjustments for 0.6.547's Objective-C/dyld prototypes and runtime-reflection behavior label, 0.6.548's supported DWARF locals, and 0.6.549's inherited DWARF names and types. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
