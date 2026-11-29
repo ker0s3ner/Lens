@@ -305,9 +305,9 @@ fn behavior_api_category(api: &str) -> &'static str {
         "network"
     } else if ["loadlibrary", "ldrloaddll", "dlopen", "dlsym", "getprocaddress", "cfbundle", "nsbundle"].iter().any(|name| api.contains(name)) {
         "runtime-code-loading"
-    } else if ["virtualallocex", "virtualprotectex", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "ntallocvirtualmemory", "zwallocvirtualmemory", "ntprotectvirtualmemory", "createremotethread", "queueuserapc", "ntqueueapcthread"].iter().any(|name| api.contains(name)) {
+    } else if ["virtualallocex", "virtualprotectex", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid", "ntallocvirtualmemory", "zwallocvirtualmemory", "mach_vm_allocate", "mach_vm_map", "ntprotectvirtualmemory", "mach_vm_protect", "vm_protect", "createremotethread", "ntcreatethreadex", "zwcreatethreadex", "rtlcreateuserthread", "queueuserapc", "ntqueueapcthread", "zwqueueapcthread", "thread_create_running"].iter().any(|name| api.contains(name)) {
         "process-injection"
-    } else if ["virtualalloc", "virtualprotect", "virtualfree", "createfilemapping", "mapview", "ntmapviewofsection", "mmap", "mremap", "mprotect", "madvise", "mlock", "munlock", "mincore", "brk", "sbrk", "valloc", "pvalloc", "memfd_create", "memfd_secret", "shm_open", "shmget", "shmat", "shmdt", "shmctl", "shm_unlink", "aligned_alloc", "posix_memalign", "reallocarray", "heapalloc", "heapfree", "malloc", "calloc", "realloc", "free", "readprocessmemory"].iter().any(|name| api.contains(name)) {
+    } else if ["virtualalloc", "virtualprotect", "virtualfree", "createfilemapping", "mapview", "ntmapviewofsection", "process_vm_readv", "mach_vm_read", "task_read_for_pid", "mmap", "mremap", "mprotect", "madvise", "mlock", "munlock", "mincore", "brk", "sbrk", "valloc", "pvalloc", "memfd_create", "memfd_secret", "shm_open", "shmget", "shmat", "shmdt", "shmctl", "shm_unlink", "aligned_alloc", "posix_memalign", "reallocarray", "heapalloc", "heapfree", "malloc", "calloc", "realloc", "free", "readprocessmemory"].iter().any(|name| api.contains(name)) {
         "memory"
     } else if ["seccomp", "prctl", "landlock", "pledge", "unveil"].iter().any(|name| api.contains(name)) {
         "sandbox"

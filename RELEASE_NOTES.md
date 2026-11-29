@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Classify Linux `process_vm_writev`, macOS `mach_vm_*`/`task_*_for_pid`, and remote-thread control call sites as process-injection activity; keep cross-process reads in memory inspection.
 - Interpret `WriteFile` BOOL results separately from its written-byte output parameter.
 - Mark `WriteFileEx` as asynchronous submission and defer the final outcome to its completion callback.
 - Interpret `NtWriteFile`/`ZwWriteFile` NTSTATUS results and direct reviewers to `IO_STATUS_BLOCK` for completion and bytes written.
