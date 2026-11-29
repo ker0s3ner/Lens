@@ -177,7 +177,7 @@ fn parse_attach_event(line: &str) -> Option<AttachEvent> {
         .map(|error| AttachEvent::Error(error.to_string()))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
     use std::io::BufWriter;
     let stdout = std::io::stdout();
@@ -405,6 +405,609 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
             } else if result == -1 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
+                    let _ = send(&mut output, &format!("ERROR {error}"));
+                    return 1;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_thread_group(pid: libc::pid_t) -> io::Result<(libc::pid_t, Vec<libc::pid_t>)> {
+    const MAX_THREADS: usize = 4096;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let tgid = status
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Tgid:")?
+                .trim()
+                .parse::<libc::pid_t>()
+                .ok()
+        })
+        .filter(|tgid| *tgid > 1)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "could not resolve target thread group",
+            )
+        })?;
+    let mut tids = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{tgid}/task"))? {
+        let entry = entry?;
+        if let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        {
+            if tid > 1 {
+                tids.push(tid);
+                if tids.len() > MAX_THREADS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("target has more than {MAX_THREADS} threads; attach was refused"),
+                    ));
+                }
+            }
+        }
+    }
+    tids.sort_unstable();
+    tids.dedup();
+    Ok((tgid, tids))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_wait_stopped(tid: libc::pid_t) -> io::Result<Option<libc::c_int>> {
+    loop {
+        let mut status = 0;
+        // __WALL is required to receive ptrace stops from non-leader threads.
+        let result = unsafe { libc::waitpid(tid, &mut status, libc::WUNTRACED | libc::__WALL) };
+        if result == tid {
+            return Ok(libc::WIFSTOPPED(status).then_some(status));
+        }
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_trace_new_threads(tid: libc::pid_t) -> io::Result<()> {
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETOPTIONS,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            libc::PTRACE_O_TRACECLONE as usize as *mut libc::c_void,
+        )
+    };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_clone_child(tid: libc::pid_t) -> io::Result<libc::pid_t> {
+    let mut child: libc::c_ulong = 0;
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETEVENTMSG,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            (&mut child as *mut libc::c_ulong).cast(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    libc::pid_t::try_from(child).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned an invalid cloned thread ID",
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_detach_all(
+    tids: &[libc::pid_t],
+    focus: libc::pid_t,
+    signal: libc::c_int,
+) -> io::Result<()> {
+    let mut first_error = None;
+    for &tid in tids.iter().rev() {
+        match trace_detach(tid, if tid == focus { signal } else { 0 }) {
+            Ok(()) => (),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => (),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
+    use std::collections::HashSet;
+    use std::io::BufWriter;
+    let stdout = std::io::stdout();
+    let mut output = BufWriter::new(stdout.lock());
+    let send = |output: &mut BufWriter<std::io::StdoutLock<'_>>, message: &str| {
+        use std::io::Write as _;
+        writeln!(output, "{message}").and_then(|()| output.flush())
+    };
+    if pid <= 1 {
+        let _ = send(&mut output, "ERROR invalid process ID or thread ID");
+        return 2;
+    }
+    let (tgid, first_scan) = match linux_thread_group(pid) {
+        Ok(group) => group,
+        Err(error) => {
+            let _ = send(&mut output, &format!("ERROR {error}"));
+            return 1;
+        }
+    };
+    if tgid == unsafe { libc::getpid() } {
+        let _ = send(&mut output, "ERROR cannot attach Lens to its own process");
+        return 2;
+    }
+
+    let ptrace_error = |error: &io::Error| {
+        if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+            format!("{error} (Linux ptrace policy denied access; check the target user's permissions and kernel ptrace_scope)")
+        } else {
+            error.to_string()
+        }
+    };
+    let mut tids = Vec::new();
+    let mut stopped = HashSet::new();
+    let mut focus = pid;
+    let mut stable_scans = 0;
+    let mut scans = 0;
+    let max_scans = 8;
+    let mut candidate_tids = first_scan;
+    while stable_scans < 2 && scans < max_scans {
+        scans += 1;
+        let mut attached_any = false;
+        for tid in candidate_tids {
+            if tids.contains(&tid) {
+                continue;
+            }
+            match trace_attach(tid) {
+                Ok(()) => (),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(error) => {
+                    let _ = linux_detach_all(&tids, focus, 0);
+                    let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                    return 1;
+                }
+            }
+            match linux_wait_stopped(tid) {
+                Ok(Some(status)) => {
+                    tids.push(tid);
+                    stopped.insert(tid);
+                    if tid == pid || !tids.contains(&focus) {
+                        focus = tid;
+                    }
+                    if !libc::WIFSTOPPED(status) {
+                        continue;
+                    }
+                    attached_any = true;
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    tids.push(tid);
+                    let _ = linux_detach_all(&tids, focus, 0);
+                    let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                    return 1;
+                }
+            }
+        }
+        match linux_thread_group(tgid) {
+            Ok((_, next_scan)) => {
+                let unseen = next_scan.iter().any(|tid| !tids.contains(tid));
+                stable_scans = if unseen || attached_any {
+                    0
+                } else {
+                    stable_scans + 1
+                };
+                candidate_tids = next_scan;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => break,
+            Err(error) => {
+                let _ = linux_detach_all(&tids, focus, 0);
+                let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                return 1;
+            }
+        }
+    }
+    match linux_thread_group(tgid) {
+        Ok((_, final_scan)) if final_scan.iter().all(|tid| tids.contains(tid)) => (),
+        Ok(_) => {
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(
+                &mut output,
+                "ERROR target thread set kept changing during attach; retry after it settles",
+            );
+            return 1;
+        }
+        Err(error) => {
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+            return 1;
+        }
+    }
+    if tids.is_empty() {
+        let _ = send(
+            &mut output,
+            "ERROR target exited before any process thread could be attached",
+        );
+        return 1;
+    }
+    if !tids.contains(&focus) {
+        focus = tids[0];
+    }
+    // Every currently existing thread is stopped before enabling clone events,
+    // so no startup clone is mistaken for an already traced child.
+    for &tid in &tids {
+        if let Err(error) = linux_trace_new_threads(tid) {
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+            return 1;
+        }
+    }
+    let initial_signal = libc::SIGSTOP;
+    if send(&mut output, &format!("STOP {initial_signal}")).is_err() {
+        let _ = linux_detach_all(&tids, focus, 0);
+        return 1;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let _ = send_native_registers(focus, &mut output);
+
+    // All threads discovered during stable attach scans remain stopped.
+    // PTRACE_O_TRACECLONE keeps subsequently created threads in this session.
+    let fd = libc::STDIN_FILENO;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        let error = io::Error::last_os_error();
+        let _ = linux_detach_all(&tids, focus, 0);
+        let _ = send(&mut output, &format!("ERROR {error}"));
+        return 1;
+    }
+    let mut command_buffer = String::new();
+    let mut running = false;
+    let mut detach_pending = false;
+    let mut detach_signal = 0;
+    let mut pause_pending = false;
+    let mut step_active = false;
+    loop {
+        let mut bytes = [0_u8; 256];
+        let count = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if count > 0 {
+            command_buffer.push_str(&String::from_utf8_lossy(&bytes[..count as usize]));
+            while let Some(newline) = command_buffer.find('\n') {
+                let command = command_buffer.drain(..=newline).collect::<String>();
+                let mut parts = command.split_whitespace();
+                let action = parts.next().unwrap_or("");
+                let signal = parts
+                    .next()
+                    .and_then(|value| value.parse::<libc::c_int>().ok())
+                    .unwrap_or(0);
+                match action {
+                    "READ" => {
+                        let address = parts.next().and_then(|value| {
+                            u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+                        });
+                        if let Some(address) = address {
+                            if running {
+                                let _ = send(
+                                    &mut output,
+                                    &format!("MEMERR {address:016x} {}", libc::EBUSY),
+                                );
+                            } else {
+                                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                                if let Err(error) = send_native_memory(tgid, address, &mut output) {
+                                    let code = error.raw_os_error().unwrap_or(libc::EIO);
+                                    let _ =
+                                        send(&mut output, &format!("MEMERR {address:016x} {code}"));
+                                }
+                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                                let _ = send(
+                                    &mut output,
+                                    &format!("MEMERR {address:016x} {}", libc::ENOTSUP),
+                                );
+                            }
+                        } else {
+                            let _ = send(
+                                &mut output,
+                                &format!("MEMERR 0000000000000000 {}", libc::EINVAL),
+                            );
+                        }
+                    }
+                    "CONTINUE" => {
+                        pause_pending = false;
+                        step_active = false;
+                        let mut resumed = Vec::new();
+                        let mut exited = Vec::new();
+                        for &tid in &tids {
+                            if !stopped.contains(&tid) {
+                                continue;
+                            }
+                            match trace_continue(tid, if tid == focus { signal } else { 0 }) {
+                                Ok(()) => resumed.push(tid),
+                                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                                    exited.push(tid)
+                                }
+                                Err(error) => {
+                                    let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+                                    let _ = send(
+                                        &mut output,
+                                        &format!("ERROR {}", ptrace_error(&error)),
+                                    );
+                                    return 1;
+                                }
+                            }
+                        }
+                        for tid in resumed {
+                            stopped.remove(&tid);
+                        }
+                        for tid in exited {
+                            tids.retain(|candidate| *candidate != tid);
+                            stopped.remove(&tid);
+                        }
+                        running = !stopped.contains(&focus);
+                    }
+                    "STEP" => match trace_step(focus, signal) {
+                        Ok(()) => {
+                            pause_pending = false;
+                            step_active = true;
+                            stopped.remove(&focus);
+                            running = true;
+                        }
+                        Err(error) => {
+                            let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                            return 1;
+                        }
+                    },
+                    "PAUSE" => {
+                        if unsafe { libc::kill(tgid, libc::SIGSTOP) } == -1 {
+                            let error = io::Error::last_os_error();
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                        pause_pending = true;
+                        running = true;
+                    }
+                    "KILL" => {
+                        if unsafe { libc::kill(tgid, libc::SIGKILL) } == -1 {
+                            let error = io::Error::last_os_error();
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                        running = true;
+                    }
+                    "DETACH" => {
+                        if running {
+                            detach_pending = true;
+                            detach_signal = signal;
+                            let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+                        } else {
+                            match linux_detach_all(&tids, focus, signal) {
+                                Ok(()) => {
+                                    let _ = send(&mut output, "DETACHED");
+                                    return 0;
+                                }
+                                Err(error) => {
+                                    let _ = send(&mut output, &format!("ERROR {error}"));
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = send(&mut output, "ERROR unknown attach-helper command");
+                    }
+                }
+            }
+        } else if count == 0 {
+            if running {
+                let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+            }
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(&mut output, "DETACHED");
+            return 0;
+        } else {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) {
+                let _ = send(&mut output, &format!("ERROR {error}"));
+                return 1;
+            }
+        }
+
+        if running {
+            let mut status = 0;
+            let result = unsafe {
+                libc::waitpid(
+                    -1,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED | libc::__WALL,
+                )
+            };
+            if result > 0 {
+                let tid = result;
+                if libc::WIFSTOPPED(status) {
+                    stopped.insert(tid);
+                    focus = tid;
+                    let event = ((status as u32) >> 16) as libc::c_int;
+                    let mut clone_event = event == libc::PTRACE_EVENT_CLONE;
+                    if clone_event {
+                        match linux_clone_child(tid) {
+                            Ok(child) if child > 1 && !tids.contains(&child) => tids.push(child),
+                            Ok(_) => (),
+                            Err(error) => {
+                                let _ =
+                                    send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                                return 1;
+                            }
+                        }
+                    }
+                    // Stop peers before reporting a coherent process-wide pause.
+                    if stopped.len() < tids.len() {
+                        let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+                    }
+                    loop {
+                        if tids.iter().all(|candidate| stopped.contains(candidate)) {
+                            break;
+                        }
+                        let mut peer_status = 0;
+                        let peer = unsafe {
+                            libc::waitpid(-1, &mut peer_status, libc::WUNTRACED | libc::__WALL)
+                        };
+                        if peer > 0 {
+                            if libc::WIFSTOPPED(peer_status) {
+                                stopped.insert(peer);
+                                let peer_event = ((peer_status as u32) >> 16) as libc::c_int;
+                                if peer_event == libc::PTRACE_EVENT_CLONE {
+                                    clone_event = true;
+                                    match linux_clone_child(peer) {
+                                        Ok(child) if child > 1 && !tids.contains(&child) => {
+                                            tids.push(child)
+                                        }
+                                        Ok(_) => (),
+                                        Err(error) => {
+                                            let _ = send(
+                                                &mut output,
+                                                &format!("ERROR {}", ptrace_error(&error)),
+                                            );
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            } else if libc::WIFEXITED(peer_status) || libc::WIFSIGNALED(peer_status)
+                            {
+                                tids.retain(|candidate| *candidate != peer);
+                                stopped.remove(&peer);
+                            }
+                        } else if peer == -1
+                            && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                        {
+                            let error = io::Error::last_os_error();
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                    }
+                    if tids.is_empty() {
+                        let _ = send(&mut output, &format!("EXIT {status}"));
+                        return 0;
+                    }
+                    running = false;
+                    if clone_event {
+                        if detach_pending {
+                            match linux_detach_all(&tids, focus, detach_signal) {
+                                Ok(()) => {
+                                    let _ = send(&mut output, "DETACHED");
+                                    return 0;
+                                }
+                                Err(error) => {
+                                    let _ = send(&mut output, &format!("ERROR {error}"));
+                                    return 1;
+                                }
+                            }
+                        }
+                        if pause_pending {
+                            pause_pending = false;
+                            step_active = false;
+                            running = false;
+                            if send(&mut output, &format!("STOP {}", libc::SIGSTOP)).is_err() {
+                                return 1;
+                            }
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            let _ = send_native_registers(focus, &mut output);
+                            continue;
+                        }
+                        if step_active {
+                            if let Err(error) = trace_step(focus, 0) {
+                                let _ =
+                                    send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                                return 1;
+                            }
+                            stopped.remove(&focus);
+                            running = true;
+                            continue;
+                        }
+                        let mut exited = Vec::new();
+                        for &thread in &tids {
+                            if stopped.contains(&thread) {
+                                if let Err(error) = trace_continue(thread, 0) {
+                                    if error.raw_os_error() == Some(libc::ESRCH) {
+                                        exited.push(thread);
+                                    } else {
+                                        let _ = send(
+                                            &mut output,
+                                            &format!("ERROR {}", ptrace_error(&error)),
+                                        );
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                        for thread in exited {
+                            tids.retain(|candidate| *candidate != thread);
+                        }
+                        stopped.clear();
+                        if tids.is_empty() {
+                            let _ = send(&mut output, "EXIT 0");
+                            return 0;
+                        }
+                        running = true;
+                        continue;
+                    }
+                    if detach_pending {
+                        match linux_detach_all(&tids, focus, detach_signal) {
+                            Ok(()) => {
+                                let _ = send(&mut output, "DETACHED");
+                                return 0;
+                            }
+                            Err(error) => {
+                                let _ = send(&mut output, &format!("ERROR {error}"));
+                                return 1;
+                            }
+                        }
+                    }
+                    pause_pending = false;
+                    step_active = false;
+                    let signal = libc::WSTOPSIG(status);
+                    if send(&mut output, &format!("STOP {signal}")).is_err() {
+                        return 1;
+                    }
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    let _ = send_native_registers(focus, &mut output);
+                } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    tids.retain(|candidate| *candidate != tid);
+                    stopped.remove(&tid);
+                    if tids.is_empty() {
+                        let _ = send(&mut output, &format!("EXIT {status}"));
+                        return 0;
+                    }
+                }
+            } else if result == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted
+                    && error.raw_os_error() != Some(libc::ECHILD)
+                {
                     let _ = send(&mut output, &format!("ERROR {error}"));
                     return 1;
                 }
@@ -914,6 +1517,8 @@ impl NativeSession {
                 "enter a positive process ID other than Lens itself",
             ));
         }
+        #[cfg(target_os = "linux")]
+        let pid = linux_thread_group(pid)?.0;
         let executable = std::env::current_exe()?;
         let mut helper = Command::new(executable)
             .arg("--lens-native-attach-helper")
@@ -1652,7 +2257,7 @@ impl LensApp {
             let attach = ui.collapsing("Attach native debugger", |ui| {
                 ui.label("Attach requires OS permission and may be restricted by process tracing policy.");
                 #[cfg(target_os = "linux")]
-                ui.label("Linux currently traces only the selected PID/TID; other process threads are not attached.");
+                ui.label("Linux attaches all existing process threads from a PID or TID and follows new threads created while debugging.");
                 ui.horizontal(|ui| {
                     #[cfg(target_os = "macos")]
                     ui.label("Process ID");
