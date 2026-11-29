@@ -1,3 +1,36 @@
+# Lens 0.6.562 — Fourier
+
+Windows ACL and security-descriptor APIs now have typed prototypes for pseudocode and watched-call arguments. Static triage groups descriptor inspection and modification APIs; dynamic review adds an access-control category and highlights bounded object-security changes followed by process creation. Temporal order does not establish that the same object was changed, that an API succeeded, or that the activity is malicious.
+
+- Type `GetNamedSecurityInfoA/W` object names, object kinds, security flags, and returned descriptor components.
+- Type `SetNamedSecurityInfoA/W` object names, security flags, owner/group SIDs, and ACL arguments.
+- Type handle-based `GetSecurityInfo` and `SetSecurityInfo` calls.
+- Type `SetEntriesInAclA/W` explicit-entry arrays and old/new ACL pointers.
+- Type `AccessCheck` token, requested access, privilege-set buffers, granted mask, and result outputs.
+- Type `PrivilegeCheck` required-privilege input and result output.
+- Type ACL initialization, validation, information query, and ACE lookup APIs.
+- Type access-allowed and access-denied ACE insertion, including the extended flag variants.
+- Type `DeleteAce` ACL and entry-index arguments.
+- Type ANSI and wide SDDL-to-security-descriptor conversion APIs.
+- Type ANSI and wide security-descriptor-to-SDDL conversion APIs.
+- Type ANSI and wide SID-to-string and string-to-SID conversion APIs.
+- Type `GetFileSecurityA/W` descriptor-buffer and required-size outputs.
+- Type `SetFileSecurityA/W` security flags and descriptor inputs.
+- Type `SetKernelObjectSecurity` object handle, security flags, and descriptor.
+- Type native `Nt/ZwSetSecurityObject` object handles, flags, and descriptor pointers.
+- Type security-descriptor initialization and validation calls.
+- Type descriptor DACL, owner, and group getters/setters with presence/defaulted outputs.
+- Type relative/absolute descriptor conversion APIs and their size buffers.
+- Type generic access-mask mapping, well-known SID creation, and SID equality.
+- Add a dedicated static capability group and explainable access-control triage signal.
+- Categorize observed ACL, SID, and security-descriptor APIs in debugger trace review.
+- Correlate bounded object-security setter calls followed by process creation, retaining call-site and trace-step evidence.
+- Bound the new sequence to 32 intervening API calls and 256 trace steps.
+- Keep the sequence heuristic and preserve ambiguity about target-object identity and API success.
+- Keep descriptor/ACL structures as typed pointers; bounded string previews still require the existing opt-in.
+
+GitHub Actions build pending. No local build or installation was performed. No parity-score increment is claimed before candidate build and source review.
+
 # Lens 0.6.561 — Fourier
 
 Windows access-token and privilege APIs now have typed signatures for pseudocode and watched-call argument inspection. Static triage surfaces token security imports, and dynamic traces categorize observed token calls and correlate token-state changes followed by process creation. These are capability and timing clues; they do not prove privilege elevation, successful token changes, or causation.

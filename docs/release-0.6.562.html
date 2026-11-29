@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lens 0.6.562 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><header class="bar"><div class="wrap"><a class="mark" href="./"><img src="logo.svg" alt="">Lens</a><nav><a href="docs.html">Documentation</a><a href="releases.html">Release archive</a><a class="btn sm" href="https://github.com/ker0s3ner/Lens/releases/latest">Download</a></nav></div></header>
+<main><div class="wrap docs"><article style="grid-column:1 / -1"><p class="eyebrow">Lens release candidate</p><h1>0.6.562 — Fourier</h1><p class="lead">Windows ACL/security-descriptor type recovery and access-control behavior triage.</p><p>Windows ACL and security-descriptor APIs now have typed prototypes for pseudocode and watched-call arguments. Static triage groups descriptor inspection and modification APIs; dynamic review adds an access-control category and highlights bounded object-security changes followed by process creation. Temporal order does not establish that the same object was changed, that an API succeeded, or that the activity is malicious.</p><ul>
+<li>Type <code>GetNamedSecurityInfoA/W</code> object names, object kinds, security flags, and returned descriptor components.</li>
+<li>Type <code>SetNamedSecurityInfoA/W</code> object names, security flags, owner/group SIDs, and ACL arguments.</li>
+<li>Type handle-based <code>GetSecurityInfo</code> and <code>SetSecurityInfo</code> calls.</li>
+<li>Type <code>SetEntriesInAclA/W</code> explicit-entry arrays and old/new ACL pointers.</li>
+<li>Type <code>AccessCheck</code> token, requested access, privilege-set buffers, granted mask, and result outputs.</li>
+<li>Type <code>PrivilegeCheck</code> required-privilege input and result output.</li>
+<li>Type ACL initialization, validation, information query, and ACE lookup APIs.</li>
+<li>Type access-allowed and access-denied ACE insertion, including the extended flag variants.</li>
+<li>Type <code>DeleteAce</code> ACL and entry-index arguments.</li>
+<li>Type ANSI and wide SDDL-to-security-descriptor conversion APIs.</li>
+<li>Type ANSI and wide security-descriptor-to-SDDL conversion APIs.</li>
+<li>Type ANSI and wide SID-to-string and string-to-SID conversion APIs.</li>
+<li>Type <code>GetFileSecurityA/W</code> descriptor-buffer and required-size outputs.</li>
+<li>Type <code>SetFileSecurityA/W</code> security flags and descriptor inputs.</li>
+<li>Type <code>SetKernelObjectSecurity</code> object handle, security flags, and descriptor.</li>
+<li>Type native <code>Nt/ZwSetSecurityObject</code> object handles, flags, and descriptor pointers.</li>
+<li>Type security-descriptor initialization and validation calls.</li>
+<li>Type descriptor DACL, owner, and group getters/setters with presence/defaulted outputs.</li>
+<li>Type relative/absolute descriptor conversion APIs and their size buffers.</li>
+<li>Type generic access-mask mapping, well-known SID creation, and SID equality.</li>
+<li>Add a dedicated static capability group and explainable access-control triage signal.</li>
+<li>Categorize observed ACL, SID, and security-descriptor APIs in debugger trace review.</li>
+<li>Correlate bounded object-security setter calls followed by process creation, retaining call-site and trace-step evidence.</li>
+<li>Bound the new sequence to 32 intervening API calls and 256 trace steps.</li>
+<li>Keep the sequence heuristic and preserve ambiguity about target-object identity and API success.</li>
+<li>Keep descriptor/ACL structures as typed pointers; bounded string previews still require the existing opt-in.</li>
+</ul><p class="note">GitHub Actions build pending. No local build or installation was performed. No parity-score increment is claimed before candidate build and source review.</p></article></div></main></body></html>

@@ -226,6 +226,9 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     if let Some(c) = has("Access tokens and privileges") {
         out.push(ThreatSignal { severity: 2, name: "Access-token or privilege operations".into(), evidence: format!("imports: {}; token inspection or mutation APIs are present, which can be used by both legitimate security software and malware", c.apis.join(", ")) });
     }
+    if let Some(c) = has("ACL and security descriptors") {
+        out.push(ThreatSignal { severity: 1, name: "Access-control and security-descriptor operations".into(), evidence: format!("imports: {}; ACL and descriptor APIs have legitimate administrative uses; inspect the selected object and granted rights", c.apis.join(", ")) });
+    }
     if let Some(c) = has("File downloads") {
         out.push(ThreatSignal { severity: 2, name: "File download capability".into(), evidence: format!("imports: {}; review correlated network and file activity", c.apis.join(", ")) });
     }
@@ -773,6 +776,7 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Process and thread enumeration", &["CreateToolhelp32Snapshot", "Process32First", "Process32Next", "Thread32First", "Thread32Next", "Module32First", "Module32Next", "EnumProcesses", "EnumProcessModules", "GetModuleBaseName", "GetModuleFileNameEx"]),
     ("Process status queries", &["GetExitCodeProcess", "GetExitCodeThread"]),
     ("Access tokens and privileges", &["OpenProcessToken", "OpenThreadToken", "GetTokenInformation", "SetTokenInformation", "AdjustTokenPrivileges", "AdjustTokenGroups", "LookupPrivilegeValue", "LookupPrivilegeName", "LookupPrivilegeDisplayName", "CheckTokenMembership", "CreateRestrictedToken", "DuplicateToken", "ImpersonateLoggedOnUser", "ImpersonateSelf", "RevertToSelf", "SetThreadToken", "CreateProcessAsUser", "CreateProcessWithToken", "NtOpenProcessToken", "ZwOpenProcessToken", "NtOpenThreadToken", "ZwOpenThreadToken", "NtQueryInformationToken", "ZwQueryInformationToken", "NtSetInformationToken", "ZwSetInformationToken", "NtAdjustPrivilegesToken", "ZwAdjustPrivilegesToken", "NtDuplicateToken", "ZwDuplicateToken", "NtImpersonateThread", "ZwImpersonateThread"]),
+    ("ACL and security descriptors", &["GetNamedSecurityInfo", "SetNamedSecurityInfo", "GetSecurityInfo", "SetSecurityInfo", "SetEntriesInAcl", "AccessCheck", "PrivilegeCheck", "InitializeAcl", "AddAccessAllowedAce", "AddAccessDeniedAce", "DeleteAce", "GetAclInformation", "GetAce", "IsValidAcl", "ConvertStringSecurityDescriptor", "ConvertSecurityDescriptorToString", "ConvertStringSidToSid", "ConvertSidToStringSid", "GetFileSecurity", "SetFileSecurity", "SetKernelObjectSecurity", "NtSetSecurityObject", "ZwSetSecurityObject", "InitializeSecurityDescriptor", "GetSecurityDescriptor", "SetSecurityDescriptor", "MakeSelfRelativeSD", "MakeAbsoluteSD", "CreateWellKnownSid", "EqualSid"]),
     ("System information queries", &["NtQuerySystemInformation", "ZwQuerySystemInformation"]),
     ("Process control", &["TerminateProcess", "task_terminate", "NtSuspendProcess", "ZwSuspendProcess", "NtResumeProcess", "ZwResumeProcess", "OpenThread", "SuspendThread", "ResumeThread", "kill", "killpg", "tgkill", "pidfd_send_signal"]),
     ("File downloads", &["URLDownloadToFile", "URLDownloadToCacheFile", "InternetReadFile", "WinHttpReadData", "URLSessionDownloadTask"]),
