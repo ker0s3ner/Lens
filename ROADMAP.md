@@ -1,6 +1,6 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.538 — Fourier** deepens decompiler merge propagation and conditional pointer/function-pointer type recovery. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release publication. Artifact SHA-256: `0900a44ca5bc82177aa5c89ecee7292e2059cf6cf41d34e2cca1f5779cbbfa3f`. No local app build or installation was performed. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.538 have not been re-audited and the 50% goal remains unmet.
+Published update: **Lens 0.6.538 — Fourier** deepens decompiler merge propagation and conditional pointer/function-pointer type recovery. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release publication. Artifact SHA-256: `0900a44ca5bc82177aa5c89ecee7292e2059cf6cf41d34e2cca1f5779cbbfa3f`. No local app build or installation was performed. A fresh 0.6.538 source-based review estimates 45.4% weighted IDA Pro capability coverage (uncertainty range 42–49%); the 50% goal remains unmet.
 
 ## Published release: 0.6.533 — Fourier
 
@@ -25,7 +25,7 @@ This release adds explainable static filesystem-permission and replacement clues
 
 ## Active roadmap focus
 
-The 50% parity target remains unmet. The last weighted estimate, 44.2%, was based on the 0.6.529 source review and has not been re-audited for 0.6.530–0.6.536. Next work should prioritize measurable gains in decompiler/type recovery, reliable debugger behavior, processor semantics, and validation on real large binaries rather than treating the recent release count as parity progress.
+The 50% parity target remains unmet. A source review of 0.6.538 estimates 45.4% weighted capability coverage, with a 42–49% uncertainty range. Further gains should come from substantial decompiler/type-recovery work, broader processor semantics, debugger coverage, and real-binary validation rather than release count.
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
@@ -291,9 +291,9 @@ Release update: **Lens 0.6.438 — Fourier** adds source–destination-correct M
 
 Earlier baseline build: **Lens 0.6.437 — Fourier**. The golden corpus now checks ARM64 pseudocode for a recovered constant return. The CLI now maps m68k/68k/m68000 aliases to Motorola 68000 raw analysis. C++ vector-construction/destruction runtime prototypes are now built in. C++ thread-safe static-initialization guard prototypes are now built in. C++ exception begin/end/rethrow and pure-virtual runtime prototypes are now built in. C++ operator new[] and operator delete[] prototypes now resolve by their full names. Built-in C++ operator new/delete prototypes now parse and resolve by their full names. ARM64 min/max helper selection now has direct regression coverage. ARM64 scalar and vector fmin/fmax instructions now lift to explicit helpers. x86 scalar and packed SSE/AVX min/max instructions now lift to explicit fmin/fmax calls. Pseudocode now collapses identical conditional branches instead of printing redundant ternaries. Call-graph startup now renders a bounded one-hop neighborhood before optional deeper expansion. Call graph now opens at one hop for a responsive first frame, while deeper expansion remains available on demand. M68k size-suffixed arithmetic and compare mnemonics now dispatch through the generic semantic lifter, with suffix normalization regression coverage. Golden analysis now covers x64, ARM32, Thumb, ARM64, RISC-V, PowerPC, and MIPS metadata; M68k now has a dedicated generic-decompiler register and ABI family with common arithmetic, memory-form move, frame, address, teardown, register-transform, and stack-state lifting; call graphs now reuse indexed call analysis, identify named forwarding thunks, and deduplicate caller functions before responsiveness caps; vtable JSON, desktop database exports, Rhai snapshots, and the Lists view retain or show owning segment and file-offset source context; bitfield matching now normalizes const, volatile, and restrict qualifiers across equivalent signed storage types; enum identity now survives safe constant `+`/`-` arithmetic in typed comparisons; x86 switch case-index recovery now handles both add and subtract normalization idioms; enum types also propagate through locals, casts, reassignment, typed call results, flag decomposition, and constant expressions; ARM32 and Thumb register-based switch recovery now handles signed PC-relative and backward `sub reg, pc, #imm` table bases; RISC-V and ARM64 switch reconstruction now accept signed address adjustments; the parallel regression gate is deterministic; the 50% target remains unmet.
 
-Latest published build: **0.6.537 — Fourier**. The parity score below is a provisional source review of 0.6.529, not a fresh audit of 0.6.530–0.6.537. The 50% target remains unmet.
+Latest published build: **0.6.538 — Fourier**. The parity score below is a provisional source review of 0.6.538. The 50% target remains unmet.
 
-Status checked against the repository on 2026-11-29. The latest published GitHub build is **0.6.537 — Fourier**. The latest provisional source review (for 0.6.529) estimates coverage at **44.2% weighted** (plausible range: **40–48%**), compared with the last complete scored audit of **41.8% at 0.6.514**. No full re-audit has been completed for 0.6.530–0.6.537. This is a feature-coverage estimate, not an accuracy, reliability, performance, or production-readiness score. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release gates for 0.6.537. The latest Linux large-file gate is from 0.6.529; broad real-binary validation remains open. IDA's official product pages describe 70+ processor families and 15+ decompilers ([IDA Pro](https://hex-rays.com/ida-pro), [decompiler overview](https://hex-rays.com/decompiler)); Lens has six ISA families and substantially uneven decompiler depth. GitHub Actions' latest large-file gate analyzed a 104,865,792-byte synthetic ELF with 100 MiB file-backed data plus 128 MiB virtual zero-fill in 4.727 seconds at 213.40 MiB peak RSS. This synthetic measurement is not a broad real-binary benchmark. Each phase still needs validation against real binaries and targeted regression fixtures.
+Status checked against the repository on 2026-11-29. The latest published GitHub build is **0.6.538 — Fourier**. A manual source review estimates **45.4% weighted capability coverage** (uncertainty range **42–49%**), up from the 44.2% provisional review of 0.6.529 and the last complete scored audit of 41.8% at 0.6.514. The review includes source changes through 0.6.538 and evaluates feature coverage, not runtime accuracy, reliability, performance, or production readiness. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release gates for 0.6.538. The latest Linux large-file gate remains the 0.6.529 run: a 104,865,792-byte synthetic ELF with 100 MiB file-backed data and 128 MiB virtual zero-fill completed in 4.727 seconds at 213.40 MiB peak RSS; it is not a broad real-binary benchmark. IDA's current product pages list 70+ processor families and 15 decompilers ([IDA Pro](https://hex-rays.com/ida-pro), [decompiler overview](https://hex-rays.com/decompiler)); Lens exposes six ISA families with uneven semantic and decompiler depth.
 
 ## Published release: 0.6.532 — Fourier
 
@@ -313,16 +313,16 @@ This release broadens watched API argument-register capture to ARM32/Thumb, RISC
 
 | Capability area | Weight | Lens coverage estimate | Weighted contribution |
 | --- | ---: | ---: | ---: |
-| File formats and processor breadth | 20% | 27% | 5.4% |
-| Static analysis and navigation | 20% | 63% | 12.6% |
-| Decompiler and type recovery | 20% | 36% | 7.2% |
-| Type system and debug information | 10% | 47% | 4.7% |
-| Debugging and tracing | 10% | 51% | 5.1% |
+| File formats and processor breadth | 20% | 28% | 5.6% |
+| Static analysis and navigation | 20% | 64% | 12.8% |
+| Decompiler and type recovery | 20% | 38% | 7.6% |
+| Type system and debug information | 10% | 49% | 4.9% |
+| Debugging and tracing | 10% | 53% | 5.3% |
 | Workflow, scripting and interchange | 10% | 59% | 5.9% |
 | Reliability, performance and scale | 10% | 33% | 3.3% |
-| **Total** | **100%** |  | **44.2%** |
+| **Total** | **100%** |  | **45.4%** |
 
-The release gains reflect bounded tail-call/switch recovery, CFG and type-propagation improvements, target-aware/PDB type recovery, native debugger coverage and runtime evidence, plus graph-rendering work. Processor breadth remains unchanged at 27%: the source exposes six ISA families, compared with IDA's stated 70+ processor families and 15+ decompilers. Scores are engineering estimates, not a feature-count comparison; implementation presence does not prove equivalent accuracy. Lens still has a much shallower decompiler, a small type system, limited remote-debugger coverage, and limited broad real-binary validation for the latest release. The score remains below the 50% goal.
+The score rises from the 0.6.529 review because 0.6.530–0.6.538 add concrete processor semantics, typed RISC-V argument/return mapping, PDB layout recovery, CFG merge propagation, switch structuring, debugger sequence evidence, and cross-platform static/dynamic triage. The estimates remain conservative: Lens exposes six ISA families versus IDA's 70+ processor families and 15 decompilers; its decompiler lacks IDA's mature SSA/type reconstruction and broad compiler-idiom coverage; debugger platform coverage and broad real-binary validation remain limited. Scores estimate capability coverage, not feature counts or accuracy equivalence. The 45.4% point estimate has meaningful uncertainty and remains below the 50% target.
 
 ## Phase 1 - Reliability (first, everything else depends on it)
 - 0.6.529: Mach-O chained-fixup parsing now uses checked table/address arithmetic, bounds segment traversal, decodes multi-start overflow arrays with per-segment limits, and stops malformed pointer chains at page boundaries.
@@ -922,7 +922,7 @@ The release gains reflect bounded tail-call/switch recovery, CFG and type-propag
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current work: 0.6.538 extends decompiler merge propagation and conservative conditional pointer/function-pointer recovery. The next implementation queue remains open; parity remains unverified for 0.6.530 onward.
+Current work: 0.6.538 extends decompiler merge propagation and conservative conditional pointer/function-pointer recovery. The 0.6.538 source audit estimates 45.4% weighted parity; the next implementation queue remains open.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 

@@ -39,7 +39,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The last complete provisional score is **44.2% weighted capability coverage**, from a source review of 0.6.529. It has not been re-audited for 0.6.530–0.6.538. This estimates feature coverage, not runtime accuracy or reliability; the earlier plausible range was 40–48%. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
+The latest manual source review estimates **45.4% weighted IDA Pro capability coverage** for 0.6.538, with a **42–49% uncertainty range**. It weighs seven capability areas and reflects source changes through 0.6.538; it estimates feature coverage, not runtime accuracy or reliability. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
