@@ -22,7 +22,17 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Recover byte, halfword, word, and doubleword stack loads and stores.
 - Retain safe fallback behavior for unsupported BPF instructions and unresolved relocations.
 - Leave patching and native debugging unavailable for eBPF targets.
-- IDA Pro parity estimate remains 48.2% weighted capability coverage; the 50% target remains unmet.
+- Map supported AArch64 DWARF general/vector registers to the generic pseudocode register identities.
+- Map supported ARM32/Thumb DWARF general registers to generic pseudocode variables.
+- Map RISC-V DWARF integer and floating-point registers to their ABI-backed pseudocode variables.
+- Map MIPS and PowerPC DWARF general/floating-point register locals where the generic lifter tracks them.
+- Map Motorola 68000 DWARF data/address register locals to typed pseudocode variables.
+- Map eBPF DWARF `r0`–`r10` register locals to the BPF ABI variables.
+- Preserve a DWARF local name/type only when every recovered record for that register agrees.
+- Reject unmapped architecture registers and conflicting local names without replacing generated variables.
+- Carry accepted non-x86 DWARF local types into pseudocode declaration and expression type inference.
+- Keep DWARF stack-local recovery restricted to recognized x86 frame-pointer slots.
+- Provisional IDA Pro parity estimate is 48.4% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier

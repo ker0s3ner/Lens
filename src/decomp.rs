@@ -2256,6 +2256,49 @@ fn x86_dwarf_register_name(arch: crate::loader::Arch, dwarf_register: u16) -> Op
     Some(gpr.to_string())
 }
 
+/// Map DWARF register numbers to the shared pseudocode register names. The
+/// mappings below are limited to the architectural register sets Lens tracks;
+/// unsupported vector and control registers remain unnamed.
+fn dwarf_register_name(arch: crate::loader::Arch, register: u16) -> Option<String> {
+    use crate::loader::Arch;
+    match arch {
+        Arch::X64 | Arch::X86 | Arch::X16 => x86_dwarf_register_name(arch, register),
+        Arch::Arm64 => match register {
+            0..=28 => Some(format!("x{register}")),
+            29 => Some("fp".into()),
+            30 => Some("lr".into()),
+            31 => Some("sp".into()),
+            64..=95 => Some(format!("v{}", register - 64)),
+            _ => None,
+        },
+        Arch::Arm32 | Arch::Thumb => match register {
+            0..=10 => Some(format!("r{register}")),
+            11 => Some("fp".into()),
+            12 => Some("ip".into()),
+            13 => Some("sp".into()),
+            14 => Some("lr".into()),
+            15 => Some("pc".into()),
+            _ => None,
+        },
+        Arch::RiscV32 | Arch::RiscV64 => match register {
+            0..=31 => generic::abi_for(arch).names.get(register as usize).cloned(),
+            32..=63 => Some(format!("f{}", register - 32)),
+            _ => None,
+        },
+        Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 | Arch::M68k => {
+            if register < 32 {
+                generic::abi_for(arch).names.get(register as usize).cloned()
+            } else if matches!(arch, Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64) && (32..64).contains(&register) {
+                Some(format!("f{}", register - 32))
+            } else {
+                None
+            }
+        }
+        Arch::Bpf => (register <= 10).then(|| format!("r{register}")),
+        Arch::Other => None,
+    }
+}
+
 fn argument_variable(index: usize, registers: &[String]) -> String {
     registers.get(index).cloned().unwrap_or_else(|| format!("a{}", index + 1))
 }
@@ -4608,38 +4651,36 @@ fn decompile_inner(
         }).unwrap_or_default())
     };
     // Match DWARF stack/register locations to Lens variables. Stack offsets are
-    // accepted only for recognized frame-pointer functions; register locals
-    // use x86 DWARF numbering. If scopes reuse storage, keep conservative names.
+    // accepted only for recognized x86 frame-pointer functions. Register locals
+    // use architecture-specific DWARF numbering where Lens tracks that register.
     let mut debug_local_slots = BTreeMap::<String, Option<(String, String)>>::new();
-    if x86 {
-        for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
-            let slot = match local.location {
-                crate::dwarf::DebugLocalLocation::Stack(offset) if dc.fp && offset < 0 => {
-                    let slot = format!("var_{:X}", offset.unsigned_abs());
-                    if !dc.locals.contains_key(&slot) { continue; }
-                    slot
-                }
-                crate::dwarf::DebugLocalLocation::Register(register) => {
-                    let Some(register) = x86_dwarf_register_name(bin.arch, register) else { continue; };
-                    register
-                }
-                crate::dwarf::DebugLocalLocation::Stack(_) => continue,
-            };
-            let candidate = (local.name.clone(), local.ty.clone());
-            debug_local_slots.entry(slot).and_modify(|existing| {
-                if existing.as_ref() != Some(&candidate) { *existing = None; }
-            }).or_insert(Some(candidate));
-        }
-        let reserved = ["auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool"];
-        for (slot, candidate) in &debug_local_slots {
-            let Some((name, ty)) = candidate else { continue; };
-            if name.is_empty() || !name.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-                || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) || reserved.contains(&name.as_str())
-                || ty.starts_with("fn(") || rename.values().any(|existing| existing == name)
-                || own_proto.as_ref().is_some_and(|proto| proto.params.iter().any(|(_, parameter)| parameter == name))
-            { continue; }
-            rename.insert(slot.clone(), name.clone());
-        }
+    for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
+        let slot = match local.location {
+            crate::dwarf::DebugLocalLocation::Stack(offset) if x86 && dc.fp && offset < 0 => {
+                let slot = format!("var_{:X}", offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
+            crate::dwarf::DebugLocalLocation::Register(register) => {
+                let Some(register) = dwarf_register_name(bin.arch, register) else { continue; };
+                register
+            }
+            crate::dwarf::DebugLocalLocation::Stack(_) => continue,
+        };
+        let candidate = (local.name.clone(), local.ty.clone());
+        debug_local_slots.entry(slot).and_modify(|existing| {
+            if existing.as_ref() != Some(&candidate) { *existing = None; }
+        }).or_insert(Some(candidate));
+    }
+    let reserved = ["auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool"];
+    for (slot, candidate) in &debug_local_slots {
+        let Some((name, ty)) = candidate else { continue; };
+        if name.is_empty() || !name.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+            || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) || reserved.contains(&name.as_str())
+            || ty.starts_with("fn(") || rename.values().any(|existing| existing == name)
+            || own_proto.as_ref().is_some_and(|proto| proto.params.iter().any(|(_, parameter)| parameter == name))
+        { continue; }
+        rename.insert(slot.clone(), name.clone());
     }
     let debug_name_to_slot: HashMap<String, String> = debug_local_slots.iter().filter_map(|(slot, candidate)| {
         let (name, _) = candidate.as_ref()?;

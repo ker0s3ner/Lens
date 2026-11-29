@@ -2,11 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.553 — Fourier**. The next release candidate, **0.6.554 — Fourier**, adds initial eBPF ELF static analysis, including BPF control flow, selected ELF relocations, the BPF register ABI, and common stack/ALU pseudocode. It does not resolve CO-RE relocations or emulate kernel verification/runtime behavior. See [published GitHub releases](https://github.com/ker0s3ner/Lens/releases), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). Candidate changes have not been built or installed locally.
+Latest published GitHub build: **0.6.553 — Fourier**. The next release candidate, **0.6.554 — Fourier**, adds initial eBPF ELF static analysis and imports supported DWARF register-local names and types across the shared generic decompiler's processor families. It does not resolve CO-RE relocations or emulate kernel verification/runtime behavior. See [published GitHub releases](https://github.com/ker0s3ner/Lens/releases), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). Candidate changes have not been built or installed locally.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
-0.6.554 adds initial eBPF ELF static analysis, relocations, CFG edges, and generic register/stack pseudocode.
+0.6.554 adds initial eBPF ELF static analysis, relocations, CFG edges, and generic register/stack pseudocode. DWARF register-local names and types now map into shared pseudocode across supported non-x86 processors.
 
 0.6.553 recovers safe pure-expression values at two-arm CFG merges.
 
@@ -63,7 +63,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest incremental source estimate through **0.6.554 is 48.2% weighted IDA Pro capability coverage**, with an approximate **44.7–51.7% uncertainty range**. This applies conservative adjustments through 0.6.554, including supported eBPF ELF static analysis alongside DWARF/PDB local recovery and safe CFG merge reconstruction. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The provisional source estimate through release candidate **0.6.554 is 48.4% weighted IDA Pro capability coverage**, with an approximate **44.9–51.9% uncertainty range**. This applies conservative adjustments for supported eBPF ELF static analysis, DWARF register-local recovery across processor families, and safe CFG merge reconstruction. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
@@ -76,6 +76,7 @@ The latest incremental source estimate through **0.6.554 is 48.2% weighted IDA P
 - Cross-capability triage highlights static import combinations such as download plus runtime loading, capture plus network access, persistence plus downloads, and injection plus process control, with both evidence lists and a call-site review note.
 - Detect Electron `app.asar` archives and extract their JavaScript resources as source files.
 - Read function-start hints from ELF `.eh_frame`, dynamic `DT_INIT`/`DT_FINI` plus preinit/init/fini arrays, x64 PE `.pdata` (12-byte) and ARM/ARM64 PE `.pdata` (8-byte packed-unwind) records, PE TLS callbacks, and Mach-O `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, and `__unwind_info`. Mach-O embedded data ranges are excluded from code discovery. DWARF can supply function names and prototypes; PE files can import procedure/public symbols and global data names from an adjacent CodeView PDB.
+- Import supported DWARF register-local names/types into pseudocode for AArch64, ARM32/Thumb, RISC-V, MIPS, PowerPC, Motorola 68000, and eBPF. Conflicting or untracked register locations retain generated names; non-x86 stack locals remain unsupported.
 
 ### Analyze and navigate
 

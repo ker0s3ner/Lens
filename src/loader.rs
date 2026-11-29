@@ -170,7 +170,7 @@ pub struct Binary {
     pub debug_types: String,
     /// Struct/union/enum layouts reconstructed from DWARF member offsets.
     pub debug_structs: Vec<crate::types::StructDef>,
-    /// DWARF/PDB stack/register locals with supported x86 storage locations.
+    /// DWARF/PDB locals with supported x86 stack and architecture-mapped register locations.
     pub debug_locals: Vec<crate::dwarf::DebugLocal>,
 }
 
