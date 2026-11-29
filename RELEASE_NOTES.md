@@ -1,6 +1,7 @@
 # Lens 0.6.529 — Fourier
 
 - Add paused native macOS general-register snapshots for x86_64 and AArch64 local-child and attached sessions, using the matching Mach thread-state flavor.
+- Surface native register-capture failures in debugger events instead of silently showing an empty register pane.
 - Add bounded paused-target memory reads to native macOS local-child and attach sessions using Mach task ports and `mach_vm_read_overwrite`; report task-port permission failures to the analyst.
 - Model MIPS64's N64 eight-register argument convention and register aliases, while retaining MIPS32's four-register o32 convention for decompiler parameters and calls.
 - Correct MIPS and PowerPC decompiler stack-parameter numbering: stack home/linkage areas no longer get counted twice, so overflow parameters retain their ABI argument indices.

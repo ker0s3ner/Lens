@@ -72,6 +72,7 @@ struct NativeSession {
 enum AttachEvent {
     Stopped(libc::c_int),
     Registers(Vec<(String, u64)>),
+    RegisterError(String),
     #[cfg(any(
         target_os = "macos",
         all(
@@ -158,6 +159,16 @@ fn parse_attach_event(line: &str) -> Option<AttachEvent> {
     ))]
     if let Some(registers) = parse_native_registers(line) {
         return Some(AttachEvent::Registers(registers));
+    }
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if let Some(error) = line.strip_prefix("REGERR ") {
+        return Some(AttachEvent::RegisterError(error.to_string()));
     }
     #[cfg(any(
         target_os = "macos",
@@ -1324,7 +1335,14 @@ fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
     )
 ))]
 fn send_native_registers(pid: libc::pid_t, output: &mut impl Write) -> io::Result<()> {
-    let registers = read_native_registers(pid)?;
+    let registers = match read_native_registers(pid) {
+        Ok(registers) => registers,
+        Err(error) => {
+            let message = error.to_string().replace(['\r', '\n'], " ");
+            writeln!(output, "REGERR {message}")?;
+            return output.flush();
+        }
+    };
     write!(output, "REGS")?;
     for (name, value) in registers {
         write!(output, " {name}={value:016x}")?;
@@ -1688,7 +1706,10 @@ impl NativeSession {
             )
         ))]
         if !self.attached {
-            self.native_registers = read_native_registers(self.pid).unwrap_or_default();
+            match read_native_registers(self.pid) {
+                Ok(registers) => self.native_registers = registers,
+                Err(error) => self.record_event(format!("Register snapshot unavailable: {error}")),
+            }
         }
         let name = match signal {
             libc::SIGHUP => "SIGHUP",
@@ -1868,7 +1889,7 @@ impl NativeSession {
             .unwrap_or_else(|_| PathBuf::from(format!("<attached process {pid}>")));
         let (state, stop_signal) = match initial {
             AttachEvent::Stopped(signal) => (State::Paused, Some(signal)),
-            AttachEvent::Registers(_) => {
+            AttachEvent::Registers(_) | AttachEvent::RegisterError(_) => {
                 let _ = helper.kill();
                 let _ = helper.wait();
                 return Err(io::Error::new(
@@ -2117,6 +2138,7 @@ impl NativeSession {
             let mut detached = false;
             let mut helper_error = None;
             let mut registers = None;
+            let mut register_error = None;
             #[cfg(any(
                 target_os = "macos",
                 all(
@@ -2138,6 +2160,7 @@ impl NativeSession {
                     match events.try_recv() {
                         Ok(AttachEvent::Stopped(signal)) => stopped = Some(signal),
                         Ok(AttachEvent::Registers(snapshot)) => registers = Some(snapshot),
+                        Ok(AttachEvent::RegisterError(error)) => register_error = Some(error),
                         #[cfg(any(
                             target_os = "macos",
                             all(
@@ -2213,11 +2236,16 @@ impl NativeSession {
                 if let Some(snapshot) = registers {
                     self.native_registers = snapshot;
                 }
+                if let Some(error) = register_error {
+                    self.record_event(format!("Register snapshot unavailable: {error}"));
+                }
                 if self.detach_pending {
                     self.send_attach_command("DETACH")?;
                 }
             } else if let Some(snapshot) = registers {
                 self.native_registers = snapshot;
+            } else if let Some(error) = register_error {
+                self.record_event(format!("Register snapshot unavailable: {error}"));
             }
             #[cfg(any(
                 target_os = "macos",
