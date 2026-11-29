@@ -1203,21 +1203,22 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let value = if matches!(base_mn, "vmls" | "vnmls") { bin("-", accumulator, product) } else { bin("+", accumulator, product) };
             set(dc, st, 0, if matches!(base_mn, "vnmla" | "vnmls") { bin("-", Ex::Num(0), value) } else { value });
         }
-        (Fam::Ppc, "fmadd" | "fmsub" | "fnmadd" | "fnmsub" | "fmadds" | "fmsubs" | "fnmadds" | "fnmsubs") if ops.len() >= 4 => {
+        (Fam::Ppc | Fam::Rv, "fmadd" | "fmsub" | "fnmadd" | "fnmsub" | "fmadds" | "fmsubs" | "fnmadds" | "fnmsubs") if ops.len() >= 4 => {
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);
             let addend = dc.g_val(st, o(3), None);
-            // These PowerPC instructions perform one fused operation. Keep it
-            // explicit in pseudocode so it does not imply an intermediate
-            // rounding between the multiply and add/subtract.
-            let subtract_addend = matches!(base_mn, "fmsub" | "fnmsub" | "fmsubs" | "fnmsubs");
-            let negate_result = matches!(base_mn, "fnmadd" | "fnmsub" | "fnmadds" | "fnmsubs");
+            // These instructions perform one fused operation. Keep it explicit
+            // so pseudocode does not imply an intermediate multiply rounding.
+            let stem = base_mn.strip_suffix('s').unwrap_or(base_mn);
+            let subtract_addend = matches!(stem, "fmsub" | "fnmsub");
+            let negate_result = matches!(stem, "fnmadd" | "fnmsub");
             let addend = if subtract_addend {
                 Ex::Un("-", Box::new(addend))
             } else {
                 addend
             };
-            let helper = if base_mn.ends_with('s') { "fmaf" } else { "fma" };
+            let single_precision = base_mn.ends_with('s') || mn.ends_with(".s");
+            let helper = if single_precision { "fmaf" } else { "fma" };
             let fused = Ex::Call(Box::new(var(helper)), vec![left, right, addend]);
             set(dc, st, 0, if negate_result {
                 Ex::Un("-", Box::new(fused))
