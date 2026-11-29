@@ -369,6 +369,84 @@ fn resolve_x86_indirect_tail_target(
     None
 }
 
+/// Resolve ARM/Thumb register branches through short address-setup sequences
+/// commonly used by position-independent tail-call veneers.
+fn resolve_arm_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    if crate::multiarch::decode_info(bin, jump_addr)?.flow != Flow::IndirectJump { return None; }
+    let ops = jump.ops.to_ascii_lowercase();
+    let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+    let mut wanted = match jump.mnemonic.as_str() {
+        "bx" | "bxj" => parts.first()?.to_string(),
+        mnemonic if mnemonic.starts_with("mov") && parts.first() == Some(&"pc") => parts.get(1)?.to_string(),
+        mnemonic if mnemonic.starts_with("ldr") && parts.first() == Some(&"pc") => {
+            let pointer = arm_literal_pointer(bin, jump_addr, &ops)?;
+            return Some(pointer & !1);
+        }
+        _ => return None,
+    };
+    if matches!(wanted.as_str(), "pc" | "lr" | "sp") { return None; }
+    let mut offset = 0i64;
+    let mut movt_high = None;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let operands = instruction.ops.to_ascii_lowercase();
+        let fields: Vec<&str> = operands.split(',').map(str::trim).collect();
+        let Some(destination) = fields.first() else { continue };
+        if *destination != wanted { continue; }
+        let immediate = |text: &str| parse_riscv_signed(text);
+        match instruction.mnemonic.as_str() {
+            "movw" | "movw.w" if fields.len() >= 2 => {
+                let low = immediate(fields[1])? as u16 as u64;
+                return Some((((movt_high.unwrap_or(0) | low) as u32) as u64) & !1);
+            }
+            "movt" | "movt.w" if fields.len() >= 2 => {
+                movt_high = Some(((immediate(fields[1])? as u16 as u64) << 16) as u32 as u64);
+            }
+            "adr" | "adr.w" if fields.len() >= 2 => {
+                let base = immediate(fields[1])? as u32 as u64;
+                return Some((base.wrapping_add(offset as i32 as u32 as u64)) & !1);
+            }
+            "add" | "add.w" | "sub" | "sub.w" if fields.len() >= 3 => {
+                let delta = immediate(fields[2])?;
+                let delta = if instruction.mnemonic.starts_with("sub") { delta.checked_neg()? } else { delta };
+                offset = offset.checked_add(delta)?;
+                if fields[1] == "pc" {
+                    let pc = if bin.arch == Arch::Thumb { address.saturating_add(4) & !3 } else { address.saturating_add(8) };
+                    return Some((pc as u32).wrapping_add(offset as i32 as u32) as u64 & !1);
+                }
+                wanted = fields[1].to_string();
+            }
+            mnemonic if mnemonic.starts_with("ldr") => {
+                let pointer = arm_literal_pointer(bin, address, &operands)?;
+                return Some(pointer & !1);
+            }
+            mnemonic if mnemonic.starts_with("mov") && fields.len() >= 2 => {
+                if let Some(value) = immediate(fields[1]) {
+                    return Some((value as u32 as u64).wrapping_add(offset as i32 as u32 as u64) & !1);
+                }
+                wanted = fields[1].to_string();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn arm_literal_pointer(bin: &Binary, address: u64, operands: &str) -> Option<u64> {
+    let memory = operands.split_once('[')?.1.split(']').next()?;
+    let mut fields = memory.split(',').map(str::trim);
+    if fields.next()? != "pc" { return None; }
+    let offset = match fields.next() {
+        Some(value) => parse_riscv_signed(value)?,
+        None => 0,
+    };
+    let pc = if bin.arch == Arch::Thumb { address.checked_add(4)? & !3 } else { address.checked_add(8)? };
+    let pointer_address = pc.checked_add_signed(offset)?;
+    bin.read_ptr(pointer_address)
+}
+
 /// Resolve a BR register when a bounded ADR/ADRP + immediate ADD/SUB chain
 /// materializes its address inside the same basic block.
 fn resolve_arm64_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
@@ -2283,6 +2361,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let Some(&addr) = block.insns.last() else { continue };
             let target = if bin.arch.is_x86() {
                 resolve_x86_indirect_tail_target(bin, block, &import_slot)
+            } else if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) {
+                resolve_arm_indirect_tail_target(bin, block)
             } else if bin.arch == Arch::Arm64 {
                 resolve_arm64_indirect_tail_target(bin, block)
             } else if matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) {

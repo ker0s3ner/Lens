@@ -122,6 +122,9 @@ fn classify(arch: Arch, mn: &str, ops: &str) -> (Flow, u64) {
             if mn.starts_with("mov") && ops.trim_start().starts_with("pc,") && ops.contains("lr") {
                 return (Flow::Ret, 0);
             }
+            if mn.starts_with("mov") && first_reg(ops) == "pc" {
+                return (Flow::IndirectJump, 0);
+            }
             if mn.starts_with("ldr") && first_reg(ops) == "pc" {
                 return (Flow::IndirectJump, 0);
             }

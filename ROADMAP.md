@@ -278,6 +278,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - 0.6.529 candidate: Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables now resolve absolute or signed-relative entries with PC-derived ADR/ADD/SUB, literal-pool, and `movw`/`movt` bases; loaded Thumb mode bits are cleared before validating code addresses.
 - 0.6.529 candidate: x86/x64 indirect jump tables now resolve scaled-index memory forms with RIP-relative LEA or immediate-MOV base setup.
 - 0.6.529 candidate: x86/x64 indirect tail jumps now resolve targets built by bounded register MOV/LEA chains within the terminal basic block and add those known function/import edges to caller and xref data.
+- 0.6.529 candidate: ARM32 and Thumb indirect tail jumps now follow bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and PC-relative literal-load chains to validated function/import targets.
 - 0.6.529 candidate: ARM64 indirect tail jumps now resolve bounded ADR/ADRP plus immediate ADD/SUB chains, validating targets against known functions, executable symbols, and import slots.
 - 0.6.529 candidate: RISC-V indirect tail jumps now resolve bounded AUIPC/LUI plus ADDI chains, apply signed PC-relative offsets and JALR low-bit clearing, and classify JALR with x0/zero as a jump rather than a call.
 - 0.6.529 candidate: PowerPC `bctr` tails now resolve bounded `lis`/`addis`/`addi` or `lis`/`ori` values loaded into CTR when the result matches a known function, executable symbol, or import slot.
