@@ -371,7 +371,11 @@ fn resolve_x86_indirect_tail_target(
 
 /// Resolve ARM/Thumb register branches through short address-setup sequences
 /// commonly used by position-independent tail-call veneers.
-fn resolve_arm_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+fn resolve_arm_indirect_tail_target(
+    bin: &Binary,
+    block: &Block,
+    import_slot: &HashMap<u64, usize>,
+) -> Option<u64> {
     let (&jump_addr, preceding) = block.insns.split_last()?;
     let jump = crate::multiarch::one(bin, jump_addr)?;
     if crate::multiarch::decode_info(bin, jump_addr)?.flow != Flow::IndirectJump { return None; }
@@ -381,7 +385,7 @@ fn resolve_arm_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> 
         "bx" | "bxj" => parts.first()?.to_string(),
         mnemonic if mnemonic.starts_with("mov") && parts.first() == Some(&"pc") => parts.get(1)?.to_string(),
         mnemonic if mnemonic.starts_with("ldr") && parts.first() == Some(&"pc") => {
-            let pointer = arm_literal_pointer(bin, jump_addr, &ops)?;
+            let pointer = arm_literal_pointer(bin, jump_addr, &ops, import_slot)?;
             return Some(pointer & !1);
         }
         _ => return None,
@@ -419,7 +423,7 @@ fn resolve_arm_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> 
                 wanted = fields[1].to_string();
             }
             mnemonic if mnemonic.starts_with("ldr") => {
-                let pointer = arm_literal_pointer(bin, address, &operands)?;
+                let pointer = arm_literal_pointer(bin, address, &operands, import_slot)?;
                 return Some(pointer & !1);
             }
             mnemonic if mnemonic.starts_with("mov") && fields.len() >= 2 => {
@@ -434,7 +438,12 @@ fn resolve_arm_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> 
     None
 }
 
-fn arm_literal_pointer(bin: &Binary, address: u64, operands: &str) -> Option<u64> {
+fn arm_literal_pointer(
+    bin: &Binary,
+    address: u64,
+    operands: &str,
+    import_slot: &HashMap<u64, usize>,
+) -> Option<u64> {
     let memory = operands.split_once('[')?.1.split(']').next()?;
     let mut fields = memory.split(',').map(str::trim);
     if fields.next()? != "pc" { return None; }
@@ -444,7 +453,11 @@ fn arm_literal_pointer(bin: &Binary, address: u64, operands: &str) -> Option<u64
     };
     let pc = if bin.arch == Arch::Thumb { address.checked_add(4)? & !3 } else { address.checked_add(8)? };
     let pointer_address = pc.checked_add_signed(offset)?;
-    bin.read_ptr(pointer_address)
+    if import_slot.contains_key(&pointer_address) {
+        Some(pointer_address)
+    } else {
+        bin.read_ptr(pointer_address)
+    }
 }
 
 /// Resolve a BR register when a bounded ADR/ADRP + immediate ADD/SUB chain
@@ -2362,7 +2375,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let target = if bin.arch.is_x86() {
                 resolve_x86_indirect_tail_target(bin, block, &import_slot)
             } else if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) {
-                resolve_arm_indirect_tail_target(bin, block)
+                resolve_arm_indirect_tail_target(bin, block, &import_slot)
             } else if bin.arch == Arch::Arm64 {
                 resolve_arm64_indirect_tail_target(bin, block)
             } else if matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) {
