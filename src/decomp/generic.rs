@@ -301,6 +301,9 @@ fn parse_reg(f: Fam, tok: &str) -> Option<R> {
                 return None;
             }
             let t = t.trim_start_matches('$');
+            if let Some(i) = t.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) {
+                return Some(R { i: 64 + i, w: native_width });
+            }
             ABI.with(|abi| {
                 abi.borrow().as_ref().and_then(|a| a.names.iter().position(|n| n == t))
                     .or_else(|| MIPS.iter().position(|n| *n == t))

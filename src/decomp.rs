@@ -1856,6 +1856,9 @@ fn reg_by_name(n: &str) -> Option<u8> {
 }
 
 fn reg_name(i: u8) -> String {
+    if (64..96).contains(&i) {
+        return format!("f{}", i - 64);
+    }
     let custom = ABI.with(|a| a.borrow().as_ref().filter(|x| !x.x86).and_then(|x| x.names.get(i as usize).cloned()));
     if let Some(n) = custom {
         return n;
@@ -4301,7 +4304,9 @@ fn decompile_inner(
         }
         let is_reg = reg_by_name(k).is_some() || GPR.contains(&k.as_str())
             || (k.starts_with("xmm") && k[3..].chars().all(|c| c.is_ascii_digit()))
-            || (k.starts_with('v') && k[1..].chars().all(|c| c.is_ascii_digit()));
+            || (k.starts_with('v') && k[1..].chars().all(|c| c.is_ascii_digit()))
+            || (matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64)
+                && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()));
         let is_tmp = (k.starts_with('v') || k.starts_with('t')) && k.len() > 1 && k[1..].chars().all(|c| c.is_ascii_digit());
         if is_reg || is_tmp {
             used.insert(k.clone());
@@ -4430,6 +4435,21 @@ fn decompile_inner(
                         _ => ty,
                     };
                     sse_types.insert(reg_name(reg_index(r).unwrap()), actual.into());
+                }
+            }
+        }
+    }
+    if matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64) {
+        for block in &f.blocks {
+            for addr in &block.insns {
+                let Some(ins) = crate::multiarch::one(bin, *addr) else { continue };
+                let ty = if ins.mnemonic.ends_with(".s") { "float" }
+                    else if ins.mnemonic.ends_with(".d") { "double" }
+                    else { continue };
+                for operand in ins.ops.split(',') {
+                    let token = operand.trim().trim_start_matches('$');
+                    let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) else { continue };
+                    sse_types.insert(format!("f{index}"), ty.into());
                 }
             }
         }
