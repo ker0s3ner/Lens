@@ -288,7 +288,7 @@ int vasprintf(char **buf, const char *fmt, va_list ap); int asprintf(char **buf,
 int scanf(const char *fmt, ...); int sscanf(const char *s, const char *fmt, ...); int fscanf(FILE *f, const char *fmt, ...);
 int puts(const char *s); int putchar(int c); int fputs(const char *s, FILE *f); int fputc(int c, FILE *f); int getchar(void); int fgetc(FILE *f);
 char *fgets(char *buf, int n, FILE *f); FILE *fopen(const char *path, const char *mode); int fclose(FILE *f); size_t fread(void *buf, size_t size, size_t n, FILE *f);
-size_t fwrite(const void *buf, size_t size, size_t n, FILE *f); int fseek(FILE *f, long off, int whence); long ftell(FILE *f); int fflush(FILE *f);
+size_t fwrite(const void *buf, size_t size, size_t n, FILE *f); size_t fwrite_unlocked(const void *buf, size_t size, size_t n, FILE *f); int fseek(FILE *f, long off, int whence); long ftell(FILE *f); int fflush(FILE *f);
 int feof(FILE *f); int ferror(FILE *f); void perror(const char *s); int remove(const char *path); int rename(const char *from, const char *to);
 void err(int eval, const char *fmt, ...) noreturn; void errx(int eval, const char *fmt, ...) noreturn; void warn(const char *fmt, ...); void warnx(const char *fmt, ...);
 char *setlocale(int cat, const char *loc); int fchmod(int fd, mode_t mode); int rmdir(const char *path); int readlink(const char *path, char *buf, size_t n);
@@ -306,7 +306,7 @@ ssize_t splice(int fd_in, long long *off_in, int fd_out, long long *off_out, siz
 int landlock_create_ruleset(const void *attr, size_t size, unsigned flags); int landlock_add_rule(int ruleset_fd, int rule_type, const void *rule_attr, unsigned flags); int landlock_restrict_self(int ruleset_fd, unsigned flags);
 int pledge(const char *promises, const char *execpromises); int unveil(const char *path, const char *permissions);
 ssize_t pread(int fd, void *buf, size_t n, off_t off); ssize_t pwrite(int fd, const void *buf, size_t n, off_t off);
-ssize_t readv(int fd, const void *iov, int count); ssize_t writev(int fd, const void *iov, int count);
+ssize_t readv(int fd, const void *iov, int count); ssize_t writev(int fd, const void *iov, int count); ssize_t pwritev(int fd, const void *iov, int count, off_t offset); ssize_t pwritev2(int fd, const void *iov, int count, off_t offset, int flags);
 off_t lseek(int fd, off_t off, int whence); int stat(const char *path, void *st); int fstat(int fd, void *st); int unlink(const char *path); int access(const char *path, int mode);
 int mkdir(const char *path, mode_t mode); int chdir(const char *path); char *getcwd(char *buf, size_t n); int dup(int fd); int dup2(int from, int to); int pipe(int fds[2]);
 int fchmodat(int dirfd, const char *path, mode_t mode, int flags); int fchown(int fd, uid_t owner, gid_t group); int chown(const char *path, uid_t owner, gid_t group); mode_t umask(mode_t mask);
@@ -358,7 +358,7 @@ void objc_msgSend(void *self, const char *sel, ...); void *objc_alloc(void *cls)
 void *sel_registerName(const char *name); void CFRelease(const void *cf); const void *CFRetain(const void *cf); void NSLog(void *fmt, ...);
 // ---- Win32
 HANDLE CreateFile(LPCWSTR name, DWORD access, DWORD share, void *sec, DWORD disp, DWORD flags, HANDLE tmpl); BOOL ReadFile(HANDLE h, LPVOID buf, DWORD n, DWORD *read, void *ov);
-BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD n, DWORD *written, void *ov); BOOL CloseHandle(HANDLE h); HMODULE LoadLibrary(LPCWSTR name); void *GetProcAddress(HMODULE m, LPCSTR name);
+BOOL WriteFile(HANDLE h, LPCVOID buf, DWORD n, DWORD *written, void *ov); BOOL WriteFileEx(HANDLE h, LPCVOID buf, DWORD n, void *ov, void *completion); BOOL CloseHandle(HANDLE h); HMODULE LoadLibrary(LPCWSTR name); void *GetProcAddress(HMODULE m, LPCSTR name);
 HMODULE GetModuleHandle(LPCWSTR name); LPVOID VirtualAlloc(LPVOID addr, size_t n, DWORD type, DWORD prot); BOOL VirtualFree(LPVOID addr, size_t n, DWORD type);
 BOOL VirtualProtect(LPVOID addr, size_t n, DWORD prot, DWORD *old); void ExitProcess(UINT code) noreturn; void ExitThread(DWORD code) noreturn; void Sleep(DWORD ms);
 BOOL GetFileSizeEx(HANDLE h, void *size); BOOL SetFilePointerEx(HANDLE h, long long distance, long long *newpos, DWORD method); BOOL ReadFileEx(HANDLE h, LPVOID buf, DWORD n, void *offset, void *complete);
@@ -373,7 +373,9 @@ BOOL EnumProcesses(DWORD *process_ids, DWORD buffer_bytes, DWORD *bytes_needed);
 DWORD GetModuleBaseNameW(HANDLE process, HANDLE module, uint16_t *name, DWORD size); DWORD GetModuleBaseNameA(HANDLE process, HANDLE module, char *name, DWORD size); DWORD GetModuleFileNameExW(HANDLE process, HANDLE module, uint16_t *name, DWORD size); DWORD GetModuleFileNameExA(HANDLE process, HANDLE module, char *name, DWORD size);
 HANDLE CreateRemoteThread(HANDLE process, void *sec, size_t stack, void *start, void *arg, DWORD flags, DWORD *id); HANDLE CreateRemoteThreadEx(HANDLE process, void *sec, size_t stack, void *start, void *arg, DWORD flags, void *attrs, DWORD *id);
 BOOL QueueUserAPC(void *fn, HANDLE thread, uintptr_t data); BOOL SetThreadContext(HANDLE thread, const void *context);
-LONG NtWriteVirtualMemory(HANDLE process, LPVOID addr, const void *buf, size_t size, size_t *written); LONG NtCreateThreadEx(HANDLE *thread, DWORD access, void *attrs, HANDLE process, void *start, void *arg, DWORD flags, size_t zero_bits, size_t stack, size_t max_stack, void *attrs2);
+LONG NtWriteVirtualMemory(HANDLE process, LPVOID addr, const void *buf, size_t size, size_t *written); LONG ZwWriteVirtualMemory(HANDLE process, LPVOID addr, const void *buf, size_t size, size_t *written);
+LONG NtWriteFile(HANDLE file, HANDLE event, void *apc_routine, void *apc_context, void *io_status, const void *buffer, ULONG length, void *byte_offset, ULONG *key); LONG ZwWriteFile(HANDLE file, HANDLE event, void *apc_routine, void *apc_context, void *io_status, const void *buffer, ULONG length, void *byte_offset, ULONG *key);
+LONG NtCreateThreadEx(HANDLE *thread, DWORD access, void *attrs, HANDLE process, void *start, void *arg, DWORD flags, size_t zero_bits, size_t stack, size_t max_stack, void *attrs2);
 LONG NtReadVirtualMemory(HANDLE process, const void *addr, void *buf, size_t size, size_t *read); LONG ZwReadVirtualMemory(HANDLE process, const void *addr, void *buf, size_t size, size_t *read);
 LONG NtQueryVirtualMemory(HANDLE process, const void *addr, int info_class, void *info, size_t info_size, size_t *return_size); LONG ZwQueryVirtualMemory(HANDLE process, const void *addr, int info_class, void *info, size_t info_size, size_t *return_size);
 LONG NtQueryInformationProcess(HANDLE process, int info_class, void *info, DWORD info_size, DWORD *return_size); LONG ZwQueryInformationProcess(HANDLE process, int info_class, void *info, DWORD info_size, DWORD *return_size);
@@ -381,7 +383,7 @@ LONG NtQuerySystemInformation(int info_class, void *info, DWORD info_size, DWORD
 LONG NtOpenProcess(HANDLE *process, DWORD access, void *object_attrs, void *client_id); LONG ZwOpenProcess(HANDLE *process, DWORD access, void *object_attrs, void *client_id);
 LONG NtClose(HANDLE handle); LONG ZwClose(HANDLE handle); LONG NtDuplicateObject(HANDLE source_process, HANDLE source, HANDLE target_process, HANDLE *target, DWORD access, DWORD attributes, DWORD options); LONG ZwDuplicateObject(HANDLE source_process, HANDLE source, HANDLE target_process, HANDLE *target, DWORD access, DWORD attributes, DWORD options);
 LONG NtAllocateVirtualMemory(HANDLE process, LPVOID *base, uintptr_t zero_bits, size_t *size, DWORD type, DWORD prot); LONG NtProtectVirtualMemory(HANDLE process, LPVOID *base, size_t *size, DWORD prot, DWORD *old); LONG NtMapViewOfSection(HANDLE section, HANDLE process, LPVOID *base, uintptr_t zero_bits, size_t commit, uint64_t *offset, size_t *view_size, DWORD inherit, DWORD type, DWORD prot);
-LONG ZwWriteVirtualMemory(HANDLE process, LPVOID addr, const void *buf, size_t size, size_t *written); LONG ZwCreateThreadEx(HANDLE *thread, DWORD access, void *attrs, HANDLE process, void *start, void *arg, DWORD flags, size_t zero_bits, size_t stack, size_t max_stack, void *attrs2);
+LONG ZwCreateThreadEx(HANDLE *thread, DWORD access, void *attrs, HANDLE process, void *start, void *arg, DWORD flags, size_t zero_bits, size_t stack, size_t max_stack, void *attrs2);
 LONG ZwAllocateVirtualMemory(HANDLE process, LPVOID *base, uintptr_t zero_bits, size_t *size, DWORD type, DWORD prot); LONG ZwProtectVirtualMemory(HANDLE process, LPVOID *base, size_t *size, DWORD prot, DWORD *old); LONG ZwMapViewOfSection(HANDLE section, HANDLE process, LPVOID *base, uintptr_t zero_bits, size_t commit, uint64_t *offset, size_t *view_size, DWORD inherit, DWORD type, DWORD prot);
 LONG NtQueueApcThread(HANDLE thread, void *routine, void *arg1, void *arg2, void *arg3); LONG ZwQueueApcThread(HANDLE thread, void *routine, void *arg1, void *arg2, void *arg3);
 LONG NtSetContextThread(HANDLE thread, const void *context); LONG ZwSetContextThread(HANDLE thread, const void *context);

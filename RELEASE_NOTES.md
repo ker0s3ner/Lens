@@ -1,5 +1,12 @@
 # Lens 0.6.529 — Fourier
 
+- Interpret `WriteFile` BOOL results separately from its written-byte output parameter.
+- Mark `WriteFileEx` as asynchronous submission and defer the final outcome to its completion callback.
+- Interpret `NtWriteFile`/`ZwWriteFile` NTSTATUS results and direct reviewers to `IO_STATUS_BLOCK` for completion and bytes written.
+- Interpret `NtWriteVirtualMemory`/`ZwWriteVirtualMemory` status separately from the output byte count, including possible partial writes on failure.
+- Interpret `WriteProcessMemory` BOOL results separately from its bytes-written output parameter.
+- Summarize `fwrite`/`fwrite_unlocked` as element counts, while POSIX write and positional/vector writes retain byte-count semantics.
+- Add built-in prototypes for `WriteFileEx`, `NtWriteFile`/`ZwWriteFile`, `fwrite_unlocked`, `pwritev`, and `pwritev2` so runtime calls expose typed output and buffer arguments.
 - Read up to 128 bytes from a user-entered address in paused Linux x86_64 native sessions.
 - Prefill the memory address field from RIP when a native x86_64 register snapshot is available.
 - Read local child memory through `process_vm_readv` and keep attached-target reads inside the isolated ptrace helper.

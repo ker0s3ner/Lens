@@ -317,7 +317,7 @@ fn behavior_api_category(api: &str) -> &'static str {
         "process"
     } else if ["bcrypt", "ncrypt", "crypt", "evp_", "aes_", "rsa_", "sha256", "md5", "cc_sha", "cc_md5", "cccrypt", "seckey", "secrandom", "mbedtls", "sodium_", "gcry_"].iter().any(|name| api.contains(name)) {
         "cryptography"
-    } else if ["createfile", "ntcreatefile", "readfile", "ntreadfile", "writefile", "ntwritefile", "deletefile", "movefile", "copyfile", "copy_file_range", "splice", "fopen", "fread", "fwrite", "shm_open", "shm_unlink", "fallocate", "ftruncate", "openat2", "openat", "open", "read", "write", "unlinkat", "unlink", "renameat2", "renameat", "rename", "remove", "chmod", "mkdir"].iter().any(|name| api == *name || api.ends_with(name)) {
+    } else if ["createfile", "ntcreatefile", "readfile", "ntreadfile", "writefile", "writefileex", "ntwritefile", "deletefile", "movefile", "copyfile", "copy_file_range", "splice", "fopen", "fread", "fwrite_unlocked", "fwrite", "shm_open", "shm_unlink", "fallocate", "ftruncate", "openat2", "openat", "pwritev2", "pwritev", "writev", "pwrite64", "pwrite", "open", "read", "write", "unlinkat", "unlink", "renameat2", "renameat", "rename", "remove", "chmod", "mkdir"].iter().any(|name| api == *name || api.ends_with(name)) {
         "filesystem"
     } else if ["createprocess", "shellexecute", "winexec", "createproc", "fork", "exec", "posix_spawn", "pidfd_open", "pidfd_send_signal", "close_range", "popen", "createremotethread", "ntcreatethread", "openprocess", "terminateprocess", "ntterminateprocess", "waitforsingleobject"].iter().any(|name| api.contains(name)) || matches!(api, "system" | "_system") {
         "process"
@@ -409,6 +409,41 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         .or_else(|| value.parse::<i64>().ok().map(|value| value as u64))?;
     let signed = if numeric <= u32::MAX as u64 { (numeric as u32 as i32) as i64 } else { numeric as i64 };
     let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
+    if matches!(name.as_str(), "writefile" | "writefilea" | "writefilew" | "writefileex" | "writefileexa" | "writefileexw") {
+        return Some(if numeric == 0 {
+            "reported write submission failure (BOOL false); inspect GetLastError"
+        } else if name.contains("ex") {
+            "reported asynchronous write submission; completion callback reports final result"
+        } else {
+            "reported BOOL success; inspect the written-byte output parameter"
+        }.into());
+    }
+    if name == "writeprocessmemory" {
+        return Some(if numeric == 0 {
+            "reported remote-memory write failure; inspect GetLastError and bytes-written output"
+        } else {
+            "reported remote-memory write success; inspect bytes-written output"
+        }.into());
+    }
+    if matches!(name.as_str(), "ntwritefile" | "zwwritefile") {
+        return Some(if numeric == 0x103 {
+            "reported STATUS_PENDING; inspect IO_STATUS_BLOCK for completion"
+        } else if numeric & (1u64 << 31) == 0 {
+            "reported NT success status; inspect IO_STATUS_BLOCK for the byte count"
+        } else {
+            "reported NT failure status"
+        }.into());
+    }
+    if matches!(name.as_str(), "ntwritevirtualmemory" | "zwwritevirtualmemory") {
+        return Some(if numeric & (1u64 << 31) == 0 {
+            "reported NT success status; inspect the bytes-written output parameter"
+        } else {
+            "reported NT failure status; inspect the byte-count output because partial writes may occur"
+        }.into());
+    }
+    if matches!(name.as_str(), "fwrite" | "fwrite_unlocked") {
+        return Some("reported number of elements written; compare with the requested count and check ferror".into());
+    }
     if matches!(name.as_str(), "suspendthread" | "resumethread") {
         return Some(if signed == -1 {
             "reported thread control failure (DWORD -1)".into()
@@ -468,7 +503,7 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         if signed < 0 { "reported process creation failure" }
         else if signed == 0 { "reported child process" }
         else { "reported child process ID" }
-    } else if matches!(name.as_str(), "read" | "pread" | "pread64" | "readv" | "write" | "pwrite" | "pwrite64" | "writev" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto" | "sendmsg" | "copy_file_range" | "splice" | "getrandom") {
+    } else if matches!(name.as_str(), "read" | "pread" | "pread64" | "readv" | "write" | "pwrite" | "pwrite64" | "writev" | "pwritev" | "pwritev2" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto" | "sendmsg" | "copy_file_range" | "splice" | "getrandom") {
         if signed < 0 { "reported I/O failure (-1 or errno)" } else { "reported I/O byte count" }
     } else if matches!(name.as_str(), "close" | "connect" | "mprotect" | "munmap" | "ftruncate" | "unlink" | "unlinkat" | "rename" | "renameat" | "renameat2" | "chmod" | "fchmod" | "mkdir" | "mkdirat" | "rmdir" | "kill" | "ptrace" | "seccomp" | "prctl" | "pledge" | "unveil") {
         if signed == 0 { "reported success (status 0)" } else { "reported failure (-1 or errno)" }

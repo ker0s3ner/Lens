@@ -33,6 +33,9 @@
 <li>Export each matched API in order with first/last trace steps and call-site addresses, and include a cap/may-be-truncated indicator; label matches as heuristics, not proof of downloaded execution or API success.</li>
 <li>Correlate observed Windows, POSIX, and stdio write APIs with a later process launch or runtime code load within 32 calls and 256 trace steps.</li>
 <li>Export both ordered call sites, PCs, steps, and API names for write-to-execution sequences; generic descriptor writes may target sockets, and correlation does not prove a file path, success, or causation.</li>
+<li>Interpret Windows write BOOL results separately from their output byte counts, including <code>WriteProcessMemory</code> partial-write context.</li>
+<li>Identify <code>WriteFileEx</code> as asynchronous submission and defer completion to its callback; distinguish <code>NtWriteFile</code>/<code>ZwWriteFile</code> NTSTATUS from <code>IO_STATUS_BLOCK</code> results.</li>
+<li>Distinguish <code>fwrite</code> element counts from POSIX write byte counts and add typed prototypes for WriteFileEx, NT write APIs, and positional/vector writes.</li>
 <li>Interpret <code>exec</code>-family returns as failure or an unexpected return, since a successful exec replaces the process.</li>
 <li>Interpret <code>posix_spawn</code> and <code>posix_spawnp</code> zero/nonzero return codes separately from <code>errno</code>-style APIs.</li>
 <li>Apply the documented <code>WinExec</code> success threshold (<code>&gt; 31</code>) to reported return values.</li>
