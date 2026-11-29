@@ -269,7 +269,7 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
         "short" | "short int" | "signed short" | "signed short int" | "int16_t" | "i16" => (16, true),
         "unsigned short" | "unsigned short int" | "uint16_t" | "u16" | "char16_t" | "WORD" | "USHORT" | "WCHAR" | "ATOM" => (16, false),
         "int" | "signed" | "signed int" | "int32_t" | "i32" | "INT32" | "HRESULT" | "LSTATUS" | "NTSTATUS" | "long32" | "LONG32" | "pid_t" | "INT" | "LONG" | "BOOL" => (32, true),
-        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "UINT32" | "char32_t" | "DWORD" | "DWORD32" | "ULONG" | "ULONG32" | "socklen_t" | "socklen" | "UINT" | "mode_t" | "ACCESS_MASK" | "REGSAM" => (32, false),
+        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "UINT32" | "char32_t" | "DWORD" | "DWORD32" | "ULONG" | "ULONG32" | "socklen_t" | "UINT" | "mode_t" | "ACCESS_MASK" | "REGSAM" => (32, false),
         "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "INT64" | "i64" | "LONGLONG" | "LONG64" => (64, true),
         "unsigned long long" | "unsigned long long int" | "uint64_t" | "UINT64" | "u64" | "QWORD" | "ULONGLONG" | "DWORD64" | "ULONG64" => (64, false),
         "__int128" | "__int128_t" | "int128_t" => (128, true),

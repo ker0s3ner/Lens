@@ -37,6 +37,8 @@ The **0.6.534 — Fourier** release reads the RISC-V ELF floating-point ABI and 
 
 The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument recovery for incoming parameters and direct calls, retaining prototype order across integer registers, floating-point registers, and stack slots. GitHub Actions passed the release gates. Artifact SHA-256: `87060b46b59fbd7cc6b140f7762226e3308115a6b884704e328587b9f0c8ed58`. The 50% parity goal remains unmet; the 44.2% provisional estimate is still based on the 0.6.529 source review and has not yet been re-audited.
 
+Next GitHub release in progress: **0.6.540 — Fourier** focuses on integer type recovery, enum ranges, and Windows/POSIX scalar coverage.
+
 ## IDA Pro parity status
 
 The latest manual source review estimates **45.6% weighted IDA Pro capability coverage** for 0.6.539, with a **42–49% uncertainty range**. It weighs seven capability areas and reflects source changes through 0.6.539; it estimates feature coverage, not runtime accuracy or reliability. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
