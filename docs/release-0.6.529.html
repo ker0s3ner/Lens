@@ -22,6 +22,7 @@
 <li>Render PDB pointers to fixed arrays with correct C pointer-to-array precedence and pointer-sized field layout.</li>
 <li>Preserve callback parameters in PDB procedure prototypes by parsing the outer function signature with balanced parentheses.</li>
 <li>Recover x86/x64 indirect jump tables whose scaled index uses a base from RIP-relative <code>LEA</code> or immediate <code>MOV</code>.</li>
+<li>Structure jump-table switches with adjacent forward case fallthrough and preserve their control flow.</li>
 <li>Type remote-debugger checks, thread-information controls, and debug-output calls; report debugger-presence results with API-specific context.</li>
 <li>Highlight <code>Nt/ZwQueryInformationThread</code> as anti-debugging behavior and name common information classes, including hide-from-debugger and break-on-termination.</li>
 <li>Type process-image path inspection APIs and distinguish BOOL query results from character-count returns.</li>

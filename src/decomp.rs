@@ -3411,14 +3411,21 @@ impl Emit<'_> {
                 cases.push((block, vec![case_value]));
             }
         }
+        cases.sort_by_key(|(block, _)| *block);
+        let case_blocks: HashSet<usize> = cases.iter().map(|(block, _)| *block).collect();
 
         let mut common_exit = None;
-        for (block, _) in &cases {
+        for (position, (block, _)) in cases.iter().enumerate() {
             match &self.outs[*block].term {
                 Term::Ret(_) => {}
                 Term::Jmp(target) | Term::Fall(target) => {
-                    if common_exit.is_some_and(|known| known != *target) { return None; }
-                    common_exit = Some(*target);
+                    let target_block = self.idx.get(target).copied();
+                    if target_block.is_some_and(|target| case_blocks.contains(&target)) {
+                        if cases.get(position + 1).is_none_or(|(next, _)| Some(*next) != target_block) { return None; }
+                    } else {
+                        if common_exit.is_some_and(|known| known != *target) { return None; }
+                        common_exit = Some(*target);
+                    }
                 }
                 _ => return None,
             }
@@ -3426,43 +3433,49 @@ impl Emit<'_> {
         let exit_block = if let Some(exit) = common_exit {
             let Some(&block) = self.idx.get(&exit) else { return None };
             block
-        } else if cases.iter().all(|(block, _)| matches!(self.outs[*block].term, Term::Ret(_))) {
+        } else if cases.last().is_some_and(|(block, _)| matches!(self.outs[*block].term, Term::Ret(_))) {
             cases.iter().map(|(block, _)| *block).max()?.saturating_add(1)
         } else {
             return None;
         };
         if exit_block <= dispatch || cases.iter().any(|(block, _)| *block == exit_block) { return None; }
-        let case_blocks: HashSet<usize> = cases.iter().map(|(block, _)| *block).collect();
         if (dispatch + 1..exit_block).any(|block| !case_blocks.contains(&block)) { return None; }
 
-        // A case block with another incoming edge cannot be moved into the
-        // switch body without changing the function's control flow.
+        // External incoming edges change the dispatch semantics. Forward
+        // fallthrough from one adjacent case block to the next is preserved.
         let case_starts: HashSet<u64> = cases.iter().map(|(block, _)| self.f.blocks[*block].start).collect();
         for (source, block) in self.f.blocks.iter().enumerate() {
             if source == dispatch { continue; }
-            if block.succs.iter().any(|(target, _)| case_starts.contains(target)) {
-                return None;
+            let incoming_cases = block.succs.iter().filter_map(|(target, _)| case_starts.contains(target).then_some(*target)).collect::<Vec<_>>();
+            if !incoming_cases.is_empty() {
+                let Some(position) = cases.iter().position(|(case_block, _)| *case_block == source) else { return None };
+                let Some((next, _)) = cases.get(position + 1) else { return None };
+                if incoming_cases.iter().any(|target| self.f.blocks[*next].start != *target) {
+                    return None;
+                }
             }
         }
 
         self.line(ind, addr, format!("switch ({}) {{", self.fmt.at(expression, 3)));
-        for (block, values) in cases {
+        for (position, (block, values)) in cases.iter().enumerate() {
             for case_value in values {
                 let label = enum_ty.as_ref()
-                    .and_then(|ty| self.enum_constants.get(ty).and_then(|known| known.get(&case_value).map(|member| format!("{ty}::{member}"))))
+                    .and_then(|ty| self.enum_constants.get(ty).and_then(|known| known.get(case_value).map(|member| format!("{ty}::{member}"))))
                     .unwrap_or_else(|| case_value.to_string());
                 self.line(ind + 1, addr, format!("case {label}:"));
             }
-            self.block_stmts(block, ind + 2);
-            let case_term = self.outs[block].term.clone();
-            let case_addr = self.outs[block].term_addr;
+            self.block_stmts(*block, ind + 2);
+            let case_term = self.outs[*block].term.clone();
+            let case_addr = self.outs[*block].term_addr;
             match case_term {
                 Term::Ret(Some(value)) => self.line(ind + 2, case_addr, format!("return {};", self.fmt.show(&value))),
                 Term::Ret(None) => self.line(ind + 2, case_addr, "return;".into()),
+                Term::Jmp(target) | Term::Fall(target)
+                    if cases.get(position + 1).is_some_and(|(next, _)| self.f.blocks[*next].start == target) => {}
                 Term::Jmp(_) | Term::Fall(_) => self.line(ind + 2, case_addr, "break;".into()),
                 _ => unreachable!("switch case terms were validated above"),
             }
-            self.done.insert(block);
+            self.done.insert(*block);
         }
         self.line(ind, addr, "}".into());
         Some(exit_block)

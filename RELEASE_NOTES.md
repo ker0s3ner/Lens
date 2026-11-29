@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Structure jump-table switches whose cases fall through to the next adjacent case block, preserving the original fallthrough behavior.
 - Symbolize `QueryFullProcessImageName` flags as Win32 or native device-path requests in dynamic call arguments.
 - Add typed `QueryFullProcessImageNameA/W` and `GetProcessImageFileNameA/W` inspection calls, process-event categories, and API-specific BOOL/character-count result summaries.
 - Add typed `Nt/ZwQueryInformationThread` events and symbolize common thread-information classes, including `ThreadHideFromDebugger` and `ThreadBreakOnTermination`.
