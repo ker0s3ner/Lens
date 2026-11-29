@@ -2,9 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.550 — Fourier**. DWARF local recovery now reads supported stack and x86 register locations from bounded legacy and DWARF 5 location lists. The analyzer imports names and types only when the supported ranges agree on storage; ambiguous and unsupported locations keep conservative fallbacks. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.550), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed the unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, regression, and large-file gates. Artifact SHA-256: a9302b42e325a160c90bb2e809e25e1e734cd164458a48871caf9f4f140b38bf. No local app build or installation was performed.
+Latest published GitHub build: **0.6.551 — Fourier**. PE files with an adjacent PDB now import supported frame-relative and register-resident x86/x64 local names and types into pseudocode. Local records are associated with their containing procedure and use conservative storage-conflict handling. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.551), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed the unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, regression, and large-file gates. Artifact SHA-256: f2d6920564a89acbde470645160b82dd28a1e7ed77c455c58f4ffc404afaf35d. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
+
+0.6.551 imports PDB-backed stack and register locals into x86/x64 pseudocode.
 
 0.6.550 imports supported stack and x86 register locals from bounded DWARF location lists.
 
@@ -55,7 +57,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest incremental source audit through **0.6.550 estimates 47.4% weighted IDA Pro capability coverage**, with an approximate **43.9–50.9% uncertainty range**. This applies conservative rubric adjustments through 0.6.550, including DWARF-backed stack and register locals from location lists. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The latest incremental source audit through **0.6.551 estimates 47.6% weighted IDA Pro capability coverage**, with an approximate **44.1–51.1% uncertainty range**. This applies conservative rubric adjustments through 0.6.551, including DWARF- and PDB-backed stack/register locals. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
