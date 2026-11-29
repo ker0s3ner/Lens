@@ -267,6 +267,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 
 ## Phase 2 - Analysis depth
 - 0.6.529 candidate: PDB pointer-to-procedure types now use C function-pointer declarators and retain their return pointer depth; struct field sizing recognizes these declarators as pointers.
+- 0.6.529 candidate: PDB pointer-to-array types now retain valid C declarator precedence and pointer-size layout.
 - Extend switch/jump-table recovery beyond x86, ARM64 and basic Thumb TBB/TBH tables to additional ARM/Thumb patterns, RISC-V, MIPS and PowerPC; common absolute-table forms and Thumb register-based PC tables are implemented, while more compiler idioms and corpus validation remain.
 - Vtable, RTTI and Objective-C / Swift metadata recovery. Itanium RTTI names are available; 0.6.521 names simple MSVC PE vftables using validated Complete Object Locator and type-descriptor records. Template and other unsupported decorated names remain open.
 - Extend function-boundary recovery beyond ELF `.eh_frame`, PE `.pdata` and Mach-O `LC_FUNCTION_STARTS` / `__unwind_info`; add more robust malformed-table handling and additional format-specific tables. The 0.6.529 candidate now also reads uncompressed ELF DWARF `.debug_frame` FDEs, including DWARF32/64 record lengths, target endianness/address size, and bounded section-relative CIE references; relocatable objects and nonzero segment-selector layouts remain excluded.

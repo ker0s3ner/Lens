@@ -193,20 +193,22 @@ fn primitive_name(p: pdb::PrimitiveType) -> String {
 }
 
 fn pdb_pointer_type(underlying: &str) -> String {
-    let Some(args) = underlying.strip_prefix("fn(") else {
-        return format!("{underlying} *");
-    };
-    let mut nested = 0usize;
-    for (index, ch) in args.char_indices() {
-        match ch {
-            '(' => nested += 1,
-            ')' if nested > 0 => nested -= 1,
-            ')' => {
-                let Some(ret) = args[index + 1..].strip_prefix(" -> ") else { break };
-                return format!("{ret} (*)({})", &args[..index]);
+    if let Some(args) = underlying.strip_prefix("fn(") {
+        let mut nested = 0usize;
+        for (index, ch) in args.char_indices() {
+            match ch {
+                '(' => nested += 1,
+                ')' if nested > 0 => nested -= 1,
+                ')' => {
+                    let Some(ret) = args[index + 1..].strip_prefix(" -> ") else { break };
+                    return format!("{ret} (*)({})", &args[..index]);
+                }
+                _ => {}
             }
-            _ => {}
         }
+    }
+    if let Some(open) = underlying.find('[') {
+        return format!("{} (*){}", underlying[..open].trim_end(), &underlying[open..]);
     }
     format!("{underlying} *")
 }
