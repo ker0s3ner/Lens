@@ -1,6 +1,7 @@
 # Lens 0.6.529 — Fourier
 
 - Carry identical constants through convergent control-flow merges into target-block register definitions, stopping at target-block reassignment barriers.
+- Include final CFG-edge register definitions in expression type inference, so those values contribute to downstream member and cast recovery.
 - Classify Linux `process_vm_writev`, macOS `mach_vm_*`/`task_*_for_pid`, and remote-thread control call sites as process-injection activity; keep cross-process reads in memory inspection.
 - Interpret `WriteFile` BOOL results separately from its written-byte output parameter.
 - Mark `WriteFileEx` as asynchronous submission and defer the final outcome to its completion callback.

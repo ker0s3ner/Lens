@@ -4418,6 +4418,12 @@ fn infer_render_types_with_seeds(
                 assignments.push((name.clone(), rhs.clone()));
             }
         }
+        // Final register definitions are materialized at CFG edges after the
+        // statement pass. Include them so their inferred types can guide
+        // downstream member access, casts, and pseudocode formatting.
+        assignments.extend(out.defs.iter().map(|(register, value)| {
+            (reg_name(*register), value.clone())
+        }));
     }
     for _ in 0..assignments.len().max(1) {
         let mut candidates = HashMap::<String, String>::new();
