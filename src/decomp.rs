@@ -1963,7 +1963,11 @@ fn enum_var_source(e: &Ex, vars: &HashMap<String, String>, current_name: &str, e
 
 fn infer_enum_vars(outs: &[BlockOut], seed: &HashMap<String, String>, current_name: &str, enum_return: Option<&str>) -> HashMap<String, String> {
     let mut vars = seed.clone();
-    let max_passes = outs.iter().map(|block| block.stmts.len()).sum::<usize>().max(1);
+    let max_passes = outs
+        .iter()
+        .map(|block| block.stmts.len().saturating_add(block.defs.len()))
+        .sum::<usize>()
+        .max(1);
     for _ in 0..max_passes {
         let mut definitions: HashMap<String, Vec<Option<String>>> = HashMap::new();
         for block in outs {
@@ -1972,6 +1976,11 @@ fn infer_enum_vars(outs: &[BlockOut], seed: &HashMap<String, String>, current_na
                     let source = enum_var_source(rhs, &vars, current_name, enum_return);
                     definitions.entry(dst.clone()).or_default().push(source);
                 }
+            }
+            for (register, value) in &block.defs {
+                let dst = reg_name(*register);
+                let source = enum_var_source(value, &vars, current_name, enum_return);
+                definitions.entry(dst).or_default().push(source);
             }
         }
         let mut inferred = seed.clone();

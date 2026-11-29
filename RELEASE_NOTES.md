@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Carry enum identity through final CFG-edge register definitions when all inferred assignments agree.
 - Infer a common C scalar return type when return paths produce compatible but differently signed or sized scalars; preserve conservative fallback for enum, pointer, and incompatible results.
 - Carry identical constants through convergent control-flow merges into target-block register definitions, stopping at target-block reassignment barriers.
 - Include final CFG-edge register definitions in expression type inference, so those values contribute to downstream member and cast recovery.
