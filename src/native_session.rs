@@ -137,7 +137,10 @@ fn trace_detach(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 
 fn parse_attach_event(line: &str) -> Option<AttachEvent> {
     let line = line.trim_end_matches(['\r', '\n']);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if let Some(registers) = parse_native_registers(line) {
         return Some(AttachEvent::Registers(registers));
     }
@@ -207,7 +210,10 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
         if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
             return 1;
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let _ = send_native_registers(pid, &mut output);
     } else {
         let _ = send(&mut output, &format!("EXIT {status}"));
@@ -372,7 +378,10 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                     if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
                         return 1;
                     }
-                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ))]
                     let _ = send_native_registers(pid, &mut output);
                 } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                     let _ = send(&mut output, &format!("EXIT {status}"));
@@ -562,7 +571,48 @@ fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
     ])
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
+    // Linux arm64 NT_PRSTATUS is user_pt_regs: x0-x30, SP, PC, and PSTATE.
+    let mut raw = [0_u64; 34];
+    let mut registers = libc::iovec {
+        iov_base: raw.as_mut_ptr().cast(),
+        iov_len: std::mem::size_of_val(&raw),
+    };
+    // SAFETY: pid is a traced, stopped process; the kernel writes at most the
+    // declared register-set length into the initialized buffer.
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid,
+            1_usize as *mut libc::c_void, // NT_PRSTATUS
+            (&mut registers as *mut libc::iovec).cast::<libc::c_void>(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if registers.iov_len < std::mem::size_of_val(&raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "kernel returned a short arm64 register set",
+        ));
+    }
+    let mut values = (0..31)
+        .map(|index| (format!("x{index}"), raw[index]))
+        .collect::<Vec<_>>();
+    values.extend([
+        ("sp".into(), raw[31]),
+        ("pc".into(), raw[32]),
+        ("pstate".into(), raw[33]),
+    ]);
+    Ok(values)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn send_native_registers(pid: libc::pid_t, output: &mut impl Write) -> io::Result<()> {
     let registers = read_native_registers(pid)?;
     write!(output, "REGS")?;
@@ -573,7 +623,10 @@ fn send_native_registers(pid: libc::pid_t, output: &mut impl Write) -> io::Resul
     output.flush()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn parse_native_registers(line: &str) -> Option<Vec<(String, u64)>> {
     let payload = line.trim().strip_prefix("REGS ")?;
     let mut registers = Vec::new();
@@ -699,7 +752,10 @@ impl NativeSession {
         self.memory_snapshot = None;
         self.memory_error = None;
         self.memory_pending = false;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         if !self.attached {
             self.native_registers = read_native_registers(self.pid).unwrap_or_default();
         }
@@ -1663,7 +1719,10 @@ impl LensApp {
         });
         if !session.native_registers.is_empty() {
             ui.horizontal(|ui| {
+                #[cfg(target_arch = "x86_64")]
                 ui.label("General registers · Linux x86_64");
+                #[cfg(target_arch = "aarch64")]
+                ui.label("General registers · Linux AArch64");
                 if ui.small_button("Copy registers").clicked() {
                     ui.ctx().copy_text(
                         session

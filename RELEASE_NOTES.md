@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- The native Linux debugger now captures AArch64 general registers for both local-child tracing and isolated process attach, alongside the existing x86_64 register snapshots.
 - Preserve RISC-V `fmin`/`fmax` and Zfa `fminm`/`fmaxm` as explicit pseudocode calls, retaining their distinct NaN behavior and the architectural `-0.0 < +0.0` rule instead of approximating them with comparison ternaries.
 - Preserve single- and double-precision PowerPC and RISC-V `fmadd`, `fmsub`, `fnmadd`, and `fnmsub` instructions as fused `fmaf()`/`fma()` expressions in pseudocode, including addend and result negation, instead of implying a separately rounded multiply and add/subtract.
 - Resolve PowerPC <code>bctr</code> tail transfers through bounded <code>lis</code>/<code>addis</code>/<code>addi</code>, <code>ori</code>, and <code>mtctr</code> setup when they yield a known function/import address.
