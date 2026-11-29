@@ -19,7 +19,9 @@
 - Hide call-graph subtitles and no-return labels below 0.75× zoom to reduce dense-view drawing work.
 - Keep a useful bounded function name in hover tooltips when the on-box label is shortened.
 
-The provisional 44.2% IDA Pro estimate is from the 0.6.529 source review and has not been re-audited for this candidate. The 50% goal remains unmet.
+GitHub Actions passed unit tests, the analysis smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `6a90cbdbf69f1878cc961f9060c857c9b9b29b237871f61b098201a1286f4022`. No local app build or installation was performed.
+
+The provisional 44.2% IDA Pro estimate is from the 0.6.529 source review and has not been re-audited for this release. The 50% goal remains unmet.
 
 
 # Lens 0.6.530 — Fourier
