@@ -16,6 +16,7 @@
 <li>Resolve return and argument signatures through typed dereferenced function-pointer slots, pointer-offset targets, conditional targets, and pointer-returning calls.</li>
 <li>Propagate side-effect-free conditional expressions through convergent control-flow merges.</li>
 <li>Bound iterative pseudocode type recovery by distinct destination variables in functions with repeated writes.</li>
+<li>Structure natural loops in larger functions using immediate dominators with linear CFG storage and bounded loop-region scans.</li>
 <li>Reuse explicit or inferred return types from direct callees already decompiled in the current session; unknown architecture-width fallback types are not propagated, and cached callers refresh when a summary becomes available.</li>
 <li>Reduce call-graph curve tessellation at high edge counts as well as low zoom, cutting per-frame drawing work when exploring dense graphs.</li>
 <li>Attach Linux native debugging to all existing threads in the selected process, including when the user enters one TID; follow later-created threads with ptrace clone events and suppress those internal stops.</li>

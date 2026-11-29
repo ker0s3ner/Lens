@@ -3143,6 +3143,111 @@ impl PipeNonEmpty for String {
     }
 }
 
+fn cfg_dominator_intersection(
+    mut left: usize,
+    mut right: usize,
+    immediate: &[Option<usize>],
+    rpo_index: &[usize],
+) -> usize {
+    while left != right {
+        while rpo_index[left] > rpo_index[right] {
+            let Some(parent) = immediate[left] else { return 0 };
+            if parent == left { return 0; }
+            left = parent;
+        }
+        while rpo_index[right] > rpo_index[left] {
+            let Some(parent) = immediate[right] else { return 0 };
+            if parent == right { return 0; }
+            right = parent;
+        }
+    }
+    left
+}
+
+/// Compute immediate dominators with the Cooper-Harvey-Kennedy algorithm.
+/// Storage is linear in the CFG size, unlike materializing one full dominator
+/// set per block; the resulting tree gives constant-time dominance checks.
+fn cfg_dominators(
+    successors: &[Vec<usize>],
+    predecessors: &[Vec<usize>],
+) -> (Vec<Option<usize>>, Vec<usize>, Vec<usize>) {
+    let count = successors.len();
+    let mut visited = vec![false; count];
+    let mut postorder = Vec::with_capacity(count);
+    if count == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    visited[0] = true;
+    let mut dfs = vec![(0usize, 0usize)];
+    while !dfs.is_empty() {
+        let last = dfs.len() - 1;
+        let node = dfs[last].0;
+        if dfs[last].1 < successors[node].len() {
+            let next = successors[node][dfs[last].1];
+            dfs[last].1 += 1;
+            if next < count && !visited[next] {
+                visited[next] = true;
+                dfs.push((next, 0));
+            }
+        } else {
+            postorder.push(node);
+            dfs.pop();
+        }
+    }
+    postorder.reverse();
+    let mut rpo_index = vec![usize::MAX; count];
+    for (order, &node) in postorder.iter().enumerate() {
+        rpo_index[node] = order;
+    }
+
+    let mut immediate = vec![None; count];
+    immediate[0] = Some(0);
+    loop {
+        let mut changed = false;
+        for &node in postorder.iter().skip(1) {
+            let mut known = predecessors[node]
+                .iter()
+                .copied()
+                .filter(|pred| immediate[*pred].is_some());
+            let Some(mut next) = known.next() else { continue };
+            for pred in known {
+                next = cfg_dominator_intersection(next, pred, &immediate, &rpo_index);
+            }
+            if immediate[node] != Some(next) {
+                immediate[node] = Some(next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut children = vec![Vec::new(); count];
+    for (node, parent) in immediate.iter().enumerate().skip(1) {
+        if let Some(parent) = parent {
+            children[*parent].push(node);
+        }
+    }
+    let mut entered = vec![usize::MAX; count];
+    let mut exited = vec![usize::MAX; count];
+    let mut timer = 0usize;
+    let mut walk = vec![(0usize, false)];
+    while let Some((node, leaving)) = walk.pop() {
+        if leaving {
+            exited[node] = timer;
+            continue;
+        }
+        entered[node] = timer;
+        timer += 1;
+        walk.push((node, true));
+        for &child in children[node].iter().rev() {
+            walk.push((child, false));
+        }
+    }
+    (immediate, entered, exited)
+}
+
 // ------------------------------------------------------------------ structuring
 
 struct Emit<'a> {
@@ -3891,101 +3996,81 @@ fn decompile_inner(
     }
     // A loop back edge must return to a block that dominates its source.
     // Address order alone also matches ordinary backward gotos and can turn
-    // them into false while/do structures. Bound the quadratic dominator sets;
-    // functions above 512 blocks keep explicit goto control flow.
+    // them into false while/do structures. Immediate dominators keep this
+    // analysis linear in storage and available for larger functions.
     let mut loops: HashMap<usize, Vec<usize>> = HashMap::new();
-    if n <= 512 {
-        let mut reachable = vec![false; n];
-        let mut reach_work = vec![0usize];
-        reachable[0] = true;
-        while let Some(block) = reach_work.pop() {
-            for successor in &succ_idx[block] {
-                if !reachable[*successor] {
-                    reachable[*successor] = true;
-                    reach_work.push(*successor);
-                }
+    let mut predecessors = vec![Vec::new(); n];
+    for (block, successors) in succ_idx.iter().enumerate() {
+        for successor in successors {
+            predecessors[*successor].push(block);
+        }
+    }
+    for incoming in &mut predecessors {
+        incoming.sort_unstable();
+        incoming.dedup();
+    }
+    let (immediate, dom_enter, dom_exit) = cfg_dominators(&succ_idx, &predecessors);
+    // Collect natural-loop members for each dominating back edge, then
+    // structure only a contiguous region without entries into its body.
+    // Forward-address loops and irreducible regions remain explicit gotos.
+    let mut back_edges: HashMap<usize, Vec<usize>> = HashMap::new();
+    for b in 0..n {
+        if immediate[b].is_none() {
+            continue;
+        }
+        for s in &succ_idx[b] {
+            let s = *s;
+            if s <= b
+                && dom_enter[s] != usize::MAX
+                && dom_enter[b] >= dom_enter[s]
+                && dom_exit[b] <= dom_exit[s]
+            {
+                back_edges.entry(s).or_default().push(b);
             }
         }
-        let mut predecessors = vec![Vec::new(); n];
-        for (block, successors) in succ_idx.iter().enumerate() {
-            for successor in successors {
-                predecessors[*successor].push(block);
-            }
-        }
-        for incoming in &mut predecessors {
-            incoming.sort_unstable();
-            incoming.dedup();
-        }
-        let mut dominators: Vec<BTreeSet<usize>> = (0..n)
-            .map(|block| {
-                if reachable[block] {
-                    (0..n).filter(|candidate| reachable[*candidate]).collect()
-                } else {
-                    BTreeSet::from([block])
-                }
-            })
-            .collect();
-        dominators[0] = BTreeSet::from([0]);
-        loop {
-            let mut changed = false;
-            for block in 1..n {
-                if !reachable[block] {
-                    continue;
-                }
-                let mut preds = predecessors[block]
-                    .iter()
-                    .copied()
-                    .filter(|pred| reachable[*pred]);
-                let Some(first) = preds.next() else { continue };
-                let mut next = dominators[first].clone();
-                for pred in preds {
-                    next.retain(|candidate| dominators[pred].contains(candidate));
-                }
-                next.insert(block);
-                if next != dominators[block] {
-                    dominators[block] = next;
-                    changed = true;
-                }
-            }
-            if !changed {
+    }
+    let mut loop_analysis_budget = 1_000_000usize;
+    'loop_candidates: for (head, mut latches) in back_edges {
+        latches.sort_unstable();
+        latches.dedup();
+        let mut members = BTreeSet::from([head]);
+        let mut work = latches.clone();
+        let mut budget_exceeded = false;
+        while let Some(block) = work.pop() {
+            if loop_analysis_budget == 0 {
+                budget_exceeded = true;
                 break;
             }
-        }
-        // Collect natural-loop members for each dominating back edge, then
-        // structure only a contiguous region without entries into its body.
-        // Forward-address loops and irreducible regions remain explicit gotos.
-        let mut back_edges: HashMap<usize, Vec<usize>> = HashMap::new();
-        for b in 0..n {
-            if !reachable[b] {
+            loop_analysis_budget -= 1;
+            if block == head || !members.insert(block) {
                 continue;
             }
-            for s in &succ_idx[b] {
-                if *s <= b && dominators[b].contains(s) {
-                    back_edges.entry(*s).or_default().push(b);
-                }
-            }
+            work.extend(
+                predecessors[block]
+                    .iter()
+                    .copied()
+                    .filter(|pred| immediate[*pred].is_some()),
+            );
         }
-        for (head, mut latches) in back_edges {
-            latches.sort_unstable();
-            latches.dedup();
-            let mut members = BTreeSet::from([head]);
-            let mut work = latches.clone();
-            while let Some(block) = work.pop() {
-                if block == head || !members.insert(block) {
-                    continue;
-                }
-                work.extend(predecessors[block].iter().copied().filter(|pred| reachable[*pred]));
-            }
-            let end = *latches.last().unwrap();
-            let contiguous = members.iter().all(|block| *block >= head && *block <= end)
-                && (head..=end).all(|block| members.contains(&block));
-            let no_body_entries = (head + 1..=end).all(|block| {
-                members.contains(&block)
-                    && predecessors[block].iter().all(|pred| !reachable[*pred] || members.contains(pred))
-            });
-            if contiguous && no_body_entries {
-                loops.insert(head, latches);
-            }
+        if budget_exceeded {
+            break 'loop_candidates;
+        }
+        let end = *latches.last().unwrap();
+        let span_cost = end.saturating_sub(head).saturating_add(1).saturating_mul(2);
+        if span_cost > loop_analysis_budget {
+            break 'loop_candidates;
+        }
+        loop_analysis_budget -= span_cost;
+        let contiguous = members.iter().all(|block| *block >= head && *block <= end)
+            && (head..=end).all(|block| members.contains(&block));
+        let no_body_entries = (head + 1..=end).all(|block| {
+            members.contains(&block)
+                && predecessors[block]
+                    .iter()
+                    .all(|pred| immediate[*pred].is_none() || members.contains(pred))
+        });
+        if contiguous && no_body_entries {
+            loops.insert(head, latches);
         }
     }
     // Remove dead temporary chains to a fixed point. Recount after each pass:
