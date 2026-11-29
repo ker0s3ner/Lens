@@ -130,7 +130,10 @@ fn size_align(ty: &str, ptr: u32, long_size: u32, wchar_size: u32, known: &[Stru
 }
 
 fn size_align_inner(ty: &str, ptr: u32, long_size: u32, wchar_size: u32, known: &[StructDef], depth: usize) -> Option<(u32, u32)> {
-    if depth > known.len() { return None; }
+    // Alias traversal is bounded by the number of known types, but declarator
+    // wrappers (arrays and qualifiers) also consume depth without indicating
+    // a cycle. Leave a small fixed allowance for those wrappers.
+    if depth > known.len().saturating_add(8) { return None; }
     if let Some(open) = ty.find('[') {
         let element = ty[..open].trim();
         let extents = parse_array_extents(&ty[open..], ty).ok()?;
