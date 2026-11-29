@@ -16,6 +16,25 @@ const ZERO: u8 = 254;
 const MIPS_HI: u8 = 252;
 const MIPS_LO: u8 = 253;
 
+pub(super) fn rv_float_register_index(name: &str) -> Option<u8> {
+    if let Some(index) = name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) {
+        return Some(index);
+    }
+    let (prefix, suffix) = if let Some(n) = name.strip_prefix("ft") { ("ft", n) }
+        else if let Some(n) = name.strip_prefix("fs") { ("fs", n) }
+        else if let Some(n) = name.strip_prefix("fa") { ("fa", n) }
+        else { return None; };
+    let index = suffix.parse::<u8>().ok()?;
+    match prefix {
+        "ft" if index < 8 => Some(index),
+        "ft" if (8..=11).contains(&index) => Some(index + 20),
+        "fs" if index < 2 => Some(index + 8),
+        "fs" if (2..=11).contains(&index) => Some(index + 16),
+        "fa" if index < 8 => Some(index + 10),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct R {
     i: u8,
@@ -225,7 +244,11 @@ pub fn abi_for(arch: Arch) -> Abi {
             n.extend(["fp", "ip", "sp", "lr", "pc"].map(String::from));
             (n, 0, 13, (0..4).collect(), vec![0, 1, 2, 3, 12], (4..=11).chain([14]).collect())
         }
-        Fam::Rv => (RV.map(String::from).to_vec(), 10, 2, (10..18).collect(), [1, 5, 6, 7, 28, 29, 30, 31].into_iter().chain(10..18).collect(), [8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27].to_vec()),
+        Fam::Rv => {
+            let mut names = RV.map(String::from).to_vec();
+            names.extend((0..32).map(|i| format!("f{i}")));
+            (names, 10, 2, (10..18).collect(), [1, 5, 6, 7, 28, 29, 30, 31].into_iter().chain(10..18).chain(64..96).collect(), [8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27].to_vec())
+        }
         Fam::Mips => {
             let mut n = MIPS.map(String::from).to_vec();
             let args = if arch == Arch::Mips64 {
@@ -295,7 +318,9 @@ fn parse_reg(f: Fam, tok: &str) -> Option<R> {
             "sb" => Some(R { i: 9, w: 4 }),
             _ => num("r", 15).map(|i| R { i, w: 4 }),
         },
-        Fam::Rv => RV.iter().position(|n| *n == t).map(|i| R { i: if i == 0 { ZERO } else { i as u8 }, w: native_width }).or_else(|| if t == "fp" { Some(R { i: 8, w: native_width }) } else { num("x", 31).map(|i| R { i: if i == 0 { ZERO } else { i }, w: native_width }) }),
+        Fam::Rv => RV.iter().position(|n| *n == t).map(|i| R { i: if i == 0 { ZERO } else { i as u8 }, w: native_width })
+            .or_else(|| rv_float_register_index(t).map(|i| R { i: 64 + i, w: 8 }))
+            .or_else(|| if t == "fp" { Some(R { i: 8, w: native_width }) } else { num("x", 31).map(|i| R { i: if i == 0 { ZERO } else { i }, w: native_width }) }),
         Fam::Mips => {
             if !t.starts_with('$') {
                 return None;
@@ -1189,7 +1214,15 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let op = match base_mn { "vadd" | "fadd" => "+", "vsub" | "fsub" => "-", "vmul" | "fmul" => "*", _ => "/" };
             arith(dc, st, op, false);
         }
-        (Fam::Rv | Fam::Mips, "fadd" | "fsub" | "fmul" | "fdiv") => {
+        (Fam::Rv, "fadd" | "fsub" | "fmul" | "fdiv") if ops.len() >= 3 => {
+            let left = dc.g_val(st, o(1), None);
+            let right = dc.g_val(st, o(2), None);
+            let format = if mn.ends_with(".s") { "s" } else { "d" };
+            let mut args = vec![left, right];
+            if let Some(rounding) = ops.get(3) { args.push(Ex::Raw(rounding.clone())); }
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{base_mn}_{format}"))), args));
+        }
+        (Fam::Mips, "fadd" | "fsub" | "fmul" | "fdiv") => {
             let op = match base_mn { "fadd" => "+", "fsub" => "-", "fmul" => "*", _ => "/" };
             arith(dc, st, op, false);
         }
@@ -1198,10 +1231,10 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let value = match base_mn { "fneg" => bin("-", Ex::Num(0), value), "fabs" => Ex::Call(Box::new(var("fabs")), vec![value]), _ => value };
             set(dc, st, 0, value);
         }
-        (Fam::Rv, "feq" | "flt" | "fle") if ops.len() >= 3 => {
+        (Fam::Rv, "feq" | "flt" | "fle" | "fltq" | "fleq") if ops.len() >= 3 => {
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);
-            let operator = match base_mn { "feq" => "==", "flt" => "<", _ => "<=" };
+            let operator = match base_mn { "feq" => "==", "flt" | "fltq" => "<", _ => "<=" };
             set(dc, st, 0, Ex::Bin(operator, Box::new(left), Box::new(right)));
         }
         (Fam::Rv, "fmin" | "fmax") if ops.len() >= 3 => {
@@ -1209,23 +1242,61 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let right = dc.g_val(st, o(2), None);
             // Keep the IEEE minimumNumber/maximumNumber operation explicit:
             // a comparison ternary mishandles NaNs and signed zeroes.
-            set(dc, st, 0, Ex::Call(Box::new(var(base_mn)), vec![left, right]));
+            let format = if mn.ends_with(".s") { "s" } else { "d" };
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{base_mn}_{format}"))), vec![left, right]));
         }
         (Fam::Rv, "fminm" | "fmaxm") if ops.len() >= 3 => {
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);
             // Zfa minimum/maximum propagate NaN if either input is NaN, unlike
             // the base minimumNumber/maximumNumber instructions above.
-            set(dc, st, 0, Ex::Call(Box::new(var(base_mn)), vec![left, right]));
+            let format = if mn.ends_with(".s") { "s" } else { "d" };
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{base_mn}_{format}"))), vec![left, right]));
         }
         (Fam::Rv, "fsgnj" | "fsgnjn" | "fsgnjx") if ops.len() >= 3 => {
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);
-            set(dc, st, 0, Ex::Call(Box::new(var(base_mn)), vec![left, right]));
+            let format = if mn.ends_with(".s") { "s" } else { "d" };
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{base_mn}_{format}"))), vec![left, right]));
         }
         (Fam::Rv, m) if m.starts_with("fcvt") && ops.len() >= 2 => {
             let value = dc.g_val(st, o(1), None);
-            set(dc, st, 0, Ex::Call(Box::new(var(m)), vec![value]));
+            let mut args = vec![value];
+            if let Some(rounding) = ops.get(2) { args.push(Ex::Raw(rounding.clone())); }
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{}", mn.replace('.', "_")))), args));
+        }
+        (Fam::Rv, _) if matches!(mn, "fsqrt.s" | "fsqrt.d") && ops.len() >= 2 => {
+            let value = dc.g_val(st, o(1), None);
+            let mut args = vec![value];
+            if let Some(rounding) = ops.get(2) { args.push(Ex::Raw(rounding.clone())); }
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{}", mn.replace('.', "_")))), args));
+        }
+        (Fam::Rv, _) if matches!(mn, "fclass.s" | "fclass.d") && ops.len() >= 2 => {
+            let value = dc.g_val(st, o(1), None);
+            let format = if mn.ends_with(".s") { "s" } else { "d" };
+            let class = Ex::Call(Box::new(var(&format!("riscv_fclass_{format}"))), vec![value]);
+            set(dc, st, 0, Ex::Cast("uint32_t", Box::new(class)));
+        }
+        (Fam::Rv, _) if matches!(mn, "fli.s" | "fli.d") && ops.len() >= 2 => {
+            // Keep the assembler's exact named or decimal constant. Zfa's
+            // immediate is a fixed table index, not an integer conversion.
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{}", mn.replace('.', "_")))), vec![Ex::Raw(o(1).to_string())]));
+        }
+        (Fam::Rv, _) if matches!(mn, "fround.s" | "fround.d" | "froundnx.s" | "froundnx.d") && ops.len() >= 2 => {
+            let value = dc.g_val(st, o(1), None);
+            let mut args = vec![value];
+            if let Some(rounding) = ops.get(2) { args.push(Ex::Raw(rounding.clone())); }
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{}", mn.replace('.', "_")))), args));
+        }
+        (Fam::Rv, _) if matches!(mn, "fmv.x.w" | "fmv.x.d" | "fmv.w.x" | "fmv.d.x" | "fmvh.x.d") && ops.len() >= 2 => {
+            let value = dc.g_val(st, o(1), None);
+            let helper = format!("riscv_{}", mn.replace('.', "_"));
+            set(dc, st, 0, Ex::Call(Box::new(var(&helper)), vec![value]));
+        }
+        (Fam::Rv, _) if mn == "fmvp.d.x" && ops.len() >= 3 => {
+            let low = dc.g_val(st, o(1), None);
+            let high = dc.g_val(st, o(2), None);
+            set(dc, st, 0, Ex::Call(Box::new(var("riscv_fmvp_d_x")), vec![low, high]));
         }
         (Fam::Mips, m) if m.starts_with("cvt") && ops.len() >= 2 => {
             let value = dc.g_val(st, o(1), None);
@@ -1295,7 +1366,15 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let value = if matches!(base_mn, "vmls" | "vnmls") { bin("-", accumulator, product) } else { bin("+", accumulator, product) };
             set(dc, st, 0, if matches!(base_mn, "vnmla" | "vnmls") { bin("-", Ex::Num(0), value) } else { value });
         }
-        (Fam::Ppc | Fam::Rv, "fmadd" | "fmsub" | "fnmadd" | "fnmsub" | "fmadds" | "fmsubs" | "fnmadds" | "fnmsubs") if ops.len() >= 4 => {
+        (Fam::Rv, "fmadd" | "fmsub" | "fnmadd" | "fnmsub") if ops.len() >= 4 => {
+            let left = dc.g_val(st, o(1), None);
+            let right = dc.g_val(st, o(2), None);
+            let addend = dc.g_val(st, o(3), None);
+            let mut args = vec![left, right, addend];
+            if let Some(rounding) = ops.get(4) { args.push(Ex::Raw(rounding.clone())); }
+            set(dc, st, 0, Ex::Call(Box::new(var(&format!("riscv_{}", mn.replace('.', "_")))), args));
+        }
+        (Fam::Ppc, "fmadd" | "fmsub" | "fnmadd" | "fnmsub" | "fmadds" | "fmsubs" | "fnmadds" | "fnmsubs") if ops.len() >= 4 => {
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);
             let addend = dc.g_val(st, o(3), None);
@@ -2661,6 +2740,18 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 let value = reg(0).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
                 dc.g_store(st, value, reg(0), &mm, width, addr);
                 st.flags = Flags::Op(Ex::Num(0));
+            }
+        }
+        (Fam::Rv, "flw" | "fld") => {
+            if let Some((memory, _)) = parse_mem(fm, ops, 1) {
+                dc.g_load(st, reg(0), &memory, if base_mn == "flw" { 4 } else { 8 }, false, addr);
+            }
+        }
+        (Fam::Rv, "fsw" | "fsd") => {
+            if let Some((memory, _)) = parse_mem(fm, ops, 1) {
+                let source = reg(0);
+                let value = source.map(|register| dc.g_rd(st, register)).unwrap_or(Ex::Num(0));
+                dc.g_store(st, value, source, &memory, if base_mn == "fsw" { 4 } else { 8 }, addr);
             }
         }
         (Fam::Rv | Fam::Mips | Fam::Ppc, m) if matches!(m.trim_start_matches("c."), "lw" | "ld" | "lb" | "lbu" | "lh" | "lhu" | "lwu" | "lwz" | "lbz" | "lhz" | "lha" | "lwa" | "lwzu" | "lbzu" | "ldu" | "lwsp" | "ldsp" | "ll" | "lwl" | "lwr") => {
