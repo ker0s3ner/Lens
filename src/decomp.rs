@@ -353,6 +353,15 @@ fn unary_arithmetic_result_type(
     }
 }
 
+fn simple_object_pointer_pointee(ty: &str) -> Option<&str> {
+    let ty = ty.trim();
+    if ty.contains('(') || ty.contains('[') || ty.matches('*').count() != 1 {
+        return None;
+    }
+    let (target, suffix) = ty.rsplit_once('*')?;
+    suffix.trim().is_empty().then_some(target.trim())
+}
+
 fn merge_conditional_type(
     yes: Option<String>,
     no: Option<String>,
@@ -393,6 +402,46 @@ fn merge_conditional_type(
             object_pointer_target(yes_type),
             object_pointer_target(no_type),
         ) {
+            // For a simple object pointer, C combines pointee qualifiers from
+            // both conditional arms. Keep this limited to one literal pointer
+            // level; aliases, callbacks and pointer-to-pointer conversions
+            // have additional compatibility rules and remain unresolved.
+            if let (Some(yes_pointee), Some(no_pointee)) = (
+                simple_object_pointer_pointee(yes_type),
+                simple_object_pointer_pointee(no_type),
+            )
+            {
+                let plain_object_targets = !crate::types::is_pointer_type(yes_pointee, structs)
+                    && !crate::types::is_pointer_type(no_pointee, structs)
+                    && function_pointer_proto_with_aliases(yes_pointee, structs).is_none()
+                    && function_pointer_proto_with_aliases(no_pointee, structs).is_none();
+                if plain_object_targets
+                    && unqualified_type(yes_pointee) == unqualified_type(no_pointee)
+                {
+                    let mut qualifiers = type_qualifiers(yes_pointee);
+                    qualifiers.extend(type_qualifiers(no_pointee));
+                    let base = unqualified_type(yes_pointee);
+                    let pointee = if qualifiers.is_empty() {
+                        base.to_string()
+                    } else {
+                        format!("{} {base}", qualifiers.into_iter().collect::<Vec<_>>().join(" "))
+                    };
+                    return Some(format!("{pointee} *"));
+                }
+                if plain_object_targets
+                    && (unqualified_type(yes_pointee) == "void"
+                        || unqualified_type(no_pointee) == "void")
+                {
+                    let mut qualifiers = type_qualifiers(yes_pointee);
+                    qualifiers.extend(type_qualifiers(no_pointee));
+                    let target = if qualifiers.is_empty() {
+                        "void".to_string()
+                    } else {
+                        format!("{} void", qualifiers.into_iter().collect::<Vec<_>>().join(" "))
+                    };
+                    return Some(format!("{target} *"));
+                }
+            }
             if yes_target.trim() == no_target.trim() {
                 return yes;
             }
