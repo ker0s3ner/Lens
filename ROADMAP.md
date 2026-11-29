@@ -1,6 +1,6 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Candidate update: **Lens 0.6.538 — Fourier** deepens decompiler merge propagation and conditional pointer/function-pointer type recovery. The changes are pending GitHub CI and release publication. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.538 have not been re-audited and the 50% goal remains unmet.
+Published update: **Lens 0.6.538 — Fourier** deepens decompiler merge propagation and conditional pointer/function-pointer type recovery. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release publication. Artifact SHA-256: `6b843bcdba9e9e70ebfbd5c5dcf304fdf4a5d698c7687fc1d27e250268beaec7`. No local app build or installation was performed. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.538 have not been re-audited and the 50% goal remains unmet.
 
 ## Published release: 0.6.533 — Fourier
 
@@ -922,7 +922,7 @@ The release gains reflect bounded tail-call/switch recovery, CFG and type-propag
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current work: 0.6.537 extends static and dynamic filesystem/process triage with bounded ordered API evidence. The next implementation queue remains open; parity remains unverified for 0.6.530 onward.
+Current work: 0.6.538 extends decompiler merge propagation and conservative conditional pointer/function-pointer recovery. The next implementation queue remains open; parity remains unverified for 0.6.530 onward.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 

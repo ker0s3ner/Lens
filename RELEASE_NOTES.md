@@ -18,7 +18,9 @@ Decompiler dataflow and pointer typing now retain more valid information across 
 - Recover typed dereferences through conditional pointer expressions.
 - Recover return types for calls through conditional function-pointer expressions when both signatures agree.
 
-This release is being validated by GitHub Actions. No local app build or installation is performed.
+GitHub Actions passed unit tests, smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, artifact upload, and release publication. Artifact SHA-256: `6b843bcdba9e9e70ebfbd5c5dcf304fdf4a5d698c7687fc1d27e250268beaec7`. No local app build or installation was performed.
+
+[GitHub release](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.538)
 
 # Lens 0.6.537 — Fourier
 

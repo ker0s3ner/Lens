@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest GitHub candidate: **0.6.538 — Fourier**. Decompiler dataflow now carries valid copy and constant values through merge blocks with harmless trailing statements; conditional object and function pointers retain types only when their target qualifiers or signatures are compatible. [Read What's New](docs/whats-new.html) or browse the [complete GitHub Pages release archive](docs/releases.html). The release will be considered published after GitHub Actions passes and attaches the artifact; no local app build or installation is performed.
+Latest published GitHub build: **0.6.538 — Fourier**. Decompiler dataflow now carries valid copy and constant values through merge blocks with harmless trailing statements; conditional object and function pointers retain types only when their target qualifiers or signatures are compatible. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.538), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `6b843bcdba9e9e70ebfbd5c5dcf304fdf4a5d698c7687fc1d27e250268beaec7`. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
