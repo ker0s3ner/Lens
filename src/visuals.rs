@@ -16,6 +16,7 @@ const CALL_GRAPH_MAX_NODES: usize = 120;
 const CALL_GRAPH_MAX_NEIGHBORS: usize = 24;
 const CALL_GRAPH_MAX_EDGES: usize = 2048;
 const CALL_GRAPH_MAX_CALLEE_TARGETS: usize = CALL_GRAPH_MAX_NEIGHBORS * 8;
+const CALL_GRAPH_MAX_SWITCH_TABLES_PER_FUNCTION: usize = 128;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1146,8 +1147,10 @@ fn callees_of(l: &Loaded, f: u64) -> (Vec<u64>, bool) {
         .filter(|target| l.an.functions.contains_key(target))
         .collect();
     let switch_addresses = l.an.switches_by_function.get(&f).map(Vec::as_slice).unwrap_or(&[]);
+    let switch_table_count = switch_addresses.len().min(CALL_GRAPH_MAX_SWITCH_TABLES_PER_FUNCTION);
+    truncated |= switch_addresses.len() > switch_table_count;
     let mut switch_target_budget = CALL_GRAPH_MAX_CALLEE_TARGETS.saturating_sub(direct_count);
-    for &address in switch_addresses {
+    for &address in switch_addresses.iter().take(switch_table_count) {
         if switch_target_budget == 0 {
             truncated = true;
             break;

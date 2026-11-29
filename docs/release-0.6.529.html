@@ -17,6 +17,7 @@
 <li>Retain unnamed nonzero-width C bitfields in type layouts as occupied storage without generating synthetic decompiler member names.</li>
 <li>Show anonymous bitfields as <code>&lt;unnamed&gt;</code> in the type inspector while excluding them from field navigation and xref destinations.</li>
 <li>Honor GCC field-level <code>packed</code> attributes without incorrectly packing the entire record.</li>
+<li>Limit call-graph expansion to 128 switch tables per function and disclose when further tables are omitted.</li>
 <li>Symbolize common Linux <code>ptrace</code> requests and report request-dependent results; PTRACE_PEEK returns data, so a value of -1 needs errno context.</li>
 <li>Correlate observed process enumeration with later targeted process-control APIs in bounded trace windows; highlight and export both sites as heuristic evidence.</li>
 <li>Lay out function flow graphs with a linear topological pass after classifying cycle edges across disconnected components; cull offscreen edges and avoid a duplicate point-buffer allocation while rendering large functions.</li>

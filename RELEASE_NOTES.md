@@ -20,6 +20,7 @@
 - Preserve unnamed nonzero-width C bitfields as occupied storage in user-defined layouts while keeping them out of decompiler member-name recovery and symbol labels.
 - Display anonymous bitfield rows as `<unnamed>` in the type inspector without exposing them as selectable field labels or xref destinations; omit empty names when flattening nested record layouts.
 - Scope GCC `__attribute__((packed))` on individual fields to that member's alignment instead of incorrectly packing the entire record; record-level packed attributes remain record-wide.
+- Cap call-graph expansion work at 128 recovered switch tables per function, and report when additional tables are omitted by the responsiveness limit.
 - Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.
 - Follow ARM-state inline `add pc, pc, index, lsl #2` branch-table stubs to validated case destinations instead of exposing each branch instruction as a separate switch case.
 - Reuse explicit or inferred return types from already-decompiled direct callees when typing calls in the current function; unknown architecture-width fallbacks are not propagated, and cached callers refresh when a new summary appears.
