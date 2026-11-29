@@ -807,6 +807,12 @@ fn fixed_array_shape(ty: &str) -> Option<(String, Vec<i64>)> {
     (!dimensions.is_empty() && suffix.is_empty()).then(|| (element.to_string(), dimensions))
 }
 
+fn flexible_array_element(ty: &str) -> Option<&str> {
+    let ty = unqualified_type(ty);
+    let open = ty.find('[')?;
+    (ty[open..].trim() == "[]").then(|| ty[..open].trim()).filter(|element| !element.is_empty())
+}
+
 fn fixed_array_indices(relative: i64, element_size: i64, dimensions: &[i64]) -> Option<(String, i64)> {
     if relative < 0 || element_size <= 0 || dimensions.is_empty() { return None; }
     let total = dimensions.iter().try_fold(1_i64, |total, count| total.checked_mul(*count))?;
@@ -943,17 +949,39 @@ impl Fmt<'_> {
         })
     }
 
+    fn flexible_element_size(&self, owner: &crate::types::StructDef, ty: &str) -> Option<i64> {
+        let ty = unqualified_type(ty).trim();
+        let scalar = ty.trim_start_matches("unsigned ").trim_start_matches("signed ").trim();
+        match scalar {
+            "long" | "long int" => Some(owner.long_size as i64),
+            "wchar_t" => Some(owner.wchar_size as i64),
+            _ => self.type_size(ty),
+        }
+    }
+
     fn resolve_struct_path(&self, def: &crate::types::StructDef, offset: i64, depth: usize) -> Option<String> {
         if depth > self.structs.len() { return None; }
         if def.is_union && def.fields.len() > 1 { return None; }
         let mut fields = def.fields.iter().filter(|field| {
             if field.name.is_empty() { return false; }
             let end = field.off as i64 + field.size as i64;
-            offset >= field.off as i64 && offset < end
+            offset >= field.off as i64 && (offset < end || flexible_array_element(&field.ty).is_some())
         });
         let field = fields.next()?;
         if fields.next().is_some() { return None; }
         let relative = offset - field.off as i64;
+        if let Some(element_type) = flexible_array_element(&field.ty) {
+            let element_size = self.flexible_element_size(def, element_type)?;
+            if element_size <= 0 || relative < 0 { return None; }
+            let index = relative / element_size;
+            let within = relative % element_size;
+            if let Some(element_def) = self.struct_def(element_type) {
+                if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
+                    return Some(format!("{}[{index}].{path}", field.name));
+                }
+            }
+            return (within == 0).then(|| format!("{}[{index}]", field.name));
+        }
         if relative == 0 && !field.ty.contains('[') { return Some(field.name.clone()); }
         let ty = unqualified_type(&field.ty);
         let named = ty.strip_prefix("struct ").or_else(|| ty.strip_prefix("union ")).unwrap_or(ty);
@@ -989,11 +1017,25 @@ impl Fmt<'_> {
         let mut fields = def.fields.iter().filter(|field| {
             if field.name.is_empty() { return false; }
             let start = field.off as i64;
-            offset >= start && offset < start + field.size as i64
+            offset >= start && (offset < start + field.size as i64 || flexible_array_element(&field.ty).is_some())
         });
         let field = fields.next()?;
         if fields.next().is_some() { return None; }
         let relative = offset - field.off as i64;
+        if let Some(element_type) = flexible_array_element(&field.ty) {
+            let element_size = self.flexible_element_size(def, element_type)?;
+            if element_size <= 0 || relative < 0 { return None; }
+            let index_bias = relative / element_size;
+            let within = relative % element_size;
+            let element_field = if let Some(element_def) = self.struct_def(element_type) {
+                Some(self.resolve_struct_path(element_def, within, depth + 1)?)
+            } else if within == 0 {
+                None
+            } else {
+                return None;
+            };
+            return Some((field.name.clone(), element_size, index_bias, element_field));
+        }
         if let (Some(open), Some(close)) = (field.ty.rfind('['), field.ty.rfind(']')) {
             if close > open {
                 let count = field.ty[open + 1..close].trim().parse::<i64>().ok()?;
@@ -1239,17 +1281,29 @@ impl Fmt<'_> {
                 }
                 _ => return None,
             };
-            if scaled_index.is_some() || *sign != 1 && *sign != -1 || element_size != def.size as i64 {
+            if scaled_index.is_some() || *sign != 1 && *sign != -1 {
                 return None;
             }
             scaled_index = Some(((*index).clone(), *sign, element_size));
         };
-        if def.size == 0 || displacement < 0 || displacement >= def.size as i64 { return None; }
+        let flexible_offset = displacement >= 0 && def.fields.iter().any(|field| {
+            flexible_array_element(&field.ty).is_some() && displacement >= field.off as i64
+        });
+        if def.size == 0 || displacement < 0 || (displacement >= def.size as i64 && !flexible_offset) { return None; }
         let (index, sign, element_size) = scaled_index?;
         let base = &terms[base_index].0;
         let rendered_base = self.at(base, 3);
         let rendered_base = if matches!(base, Ex::Tern(_, _, _)) { format!("({rendered_base})") } else { rendered_base };
         let index = if sign < 0 { Ex::Un("-", Box::new(index)) } else { index };
+        if flexible_offset {
+            let (path, array_element_size, index_bias, element_field) = self.resolve_struct_array_path(def, displacement, 0)?;
+            if element_size != array_element_size { return None; }
+            let index = if index_bias == 0 { index } else {
+                Ex::Bin("+", Box::new(index), Box::new(Ex::Num(index_bias)))
+            };
+            let nested = element_field.map(|field| format!(".{field}")).unwrap_or_default();
+            return Some(format!("{rendered_base}->{path}[{}]{nested}", self.at(&index, 99)));
+        }
         if element_size == def.size as i64 {
             let field = self.resolve_struct_path(def, displacement, 0)?;
             return Some(format!("{rendered_base}[{}].{field}", self.at(&index, 99)));
