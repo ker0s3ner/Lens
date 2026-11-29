@@ -317,10 +317,13 @@ struct RuntimeEventAnnotation {
 
 fn behavior_api_category(api: &str) -> &'static str {
     let api = api.rsplit(|character| character == '!' || character == ':').next().unwrap_or(api).to_ascii_lowercase();
-    let api = api.trim_start_matches("__imp_").trim_start_matches("imp_");
+    // Mach-O C imports carry one ABI-leading underscore (for example
+    // `_ptrace` and `_objc_release`); normalize it so the same API family
+    // labels work for Mach-O and ELF/PE symbols.
+    let api = api.trim_start_matches('_').trim_start_matches("imp_");
     if ["isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess", "ntqueryinformationthread", "ntsetinformationthread", "outputdebugstring", "ptrace", "sysctl"].iter().any(|name| api.contains(name)) {
         "anti-debugging"
-    } else if ["ntquerysysteminformation", "zwquerysysteminformation"].iter().any(|name| api.contains(name)) {
+    } else if ["ntquerysysteminformation", "zwquerysysteminformation", "dyld_get_image", "dyld_image_count"].iter().any(|name| api.contains(name)) {
         "system-information"
     } else if ["regopen", "regcreate", "regset", "regquery", "reggetvalue", "regdelete", "regenum", "ntopenkey", "ntsetvalue", "ntqueryvalue", "ntdeletekey", "ntdeletevalue", "ntenumeratekey", "ntenumeratevalue"].iter().any(|name| api.contains(name)) {
         "registry"
@@ -328,7 +331,9 @@ fn behavior_api_category(api: &str) -> &'static str {
         "persistence"
     } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup", "curl", "cfnetwork", "cfwritestreamwrite", "nsurlsession", "nsurlconnection", "urlsession", "ssl_"].iter().any(|name| api.contains(name)) {
         "network"
-    } else if ["loadlibrary", "ldrloaddll", "dlopen", "dlsym", "getprocaddress", "cfbundle", "nsbundle"].iter().any(|name| api.contains(name)) {
+    } else if api.starts_with("objc_") || api.starts_with("class_get") || api.starts_with("class_copy") || api.starts_with("method_get") || api.starts_with("method_copy") || api.starts_with("sel_") {
+        "runtime-reflection"
+    } else if ["loadlibrary", "ldrloaddll", "dlopen", "dlopen_preflight", "dlsym", "getprocaddress", "cfbundle", "nsbundle", "dyld_register_func_for_add_image", "dyld_register_func_for_remove_image"].iter().any(|name| api.contains(name)) {
         "runtime-code-loading"
     } else if ["virtualallocex", "virtualprotectex", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid", "ntallocvirtualmemory", "zwallocvirtualmemory", "mach_vm_allocate", "mach_vm_map", "ntmapviewofsection", "zwmapviewofsection", "ntunmapviewofsection", "zwunmapviewofsection", "ntprotectvirtualmemory", "mach_vm_protect", "vm_protect", "createremotethread", "ntcreatethreadex", "zwcreatethreadex", "rtlcreateuserthread", "queueuserapc", "ntqueueapcthread", "zwqueueapcthread", "setthreadcontext", "ntsetcontextthread", "zwsetcontextthread", "resumethread", "ntresumethread", "zwresumethread", "ntalertresumethread", "thread_create_running", "thread_set_state"].iter().any(|name| api.contains(name)) {
         "process-injection"
@@ -2409,7 +2414,7 @@ impl LensApp {
                             .selected_text(if ui_state.event_category_filter.is_empty() { "All behavior categories" } else { ui_state.event_category_filter.as_str() })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut ui_state.event_category_filter, String::new(), "All behavior categories");
-                                for category in ["process", "system-information", "filesystem", "registry", "persistence", "memory", "network", "runtime-code-loading", "process-injection", "anti-debugging", "sandbox", "credentials", "cryptography", "behavior-callsite", "fault", "signal", "breakpoint", "memory-watch", "process-exit", "stop"] {
+                                for category in ["process", "system-information", "filesystem", "registry", "persistence", "memory", "network", "runtime-reflection", "runtime-code-loading", "process-injection", "anti-debugging", "sandbox", "credentials", "cryptography", "behavior-callsite", "fault", "signal", "breakpoint", "memory-watch", "process-exit", "stop"] {
                                     ui.selectable_value(&mut ui_state.event_category_filter, category.to_string(), category);
                                 }
                             });
