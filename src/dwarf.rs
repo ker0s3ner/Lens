@@ -594,7 +594,7 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                 }
                 gimli::DW_TAG_variable if cur.is_some() && depth > fdepth => {
                     let Some(frame_base) = local_frame_base else { continue; };
-                    if e.attr_value(gimli::DW_AT_artificial).ok().flatten().and_then(|value| value.flag_value()) == Some(true) {
+                    if matches!(e.attr_value(gimli::DW_AT_artificial).ok().flatten(), Some(AttributeValue::Flag(true))) {
                         continue;
                     }
                     let Some(name) = e.attr_value(gimli::DW_AT_name).ok().flatten().and_then(|value| attr_string(&c, &unit, value)) else { continue; };
