@@ -369,6 +369,52 @@ fn resolve_x86_indirect_tail_target(
     None
 }
 
+/// Resolve a BR register when a bounded ADR/ADRP + immediate ADD/SUB chain
+/// materializes its address inside the same basic block.
+fn resolve_arm64_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    if !matches!(jump.mnemonic.as_str(), "br" | "braa" | "braaz" | "brab" | "brabz") { return None; }
+    let normalize_reg = |register: &str| {
+        register.trim().to_ascii_lowercase().trim_start_matches('w').trim_start_matches('x').to_string()
+    };
+    let mut wanted = normalize_reg(jump.ops.split(',').next()?);
+    if wanted.is_empty() || wanted == "zr" || wanted == "sp" { return None; }
+    let mut offset = 0i64;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let parts: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        let Some(destination) = parts.first() else { continue };
+        if normalize_reg(destination) != wanted { continue; }
+        match instruction.mnemonic.as_str() {
+            "adr" | "adrp" => {
+                let literal = parts.last()?.trim_start_matches('#');
+                let base = if let Some(hex) = literal.strip_prefix("0x") {
+                    u64::from_str_radix(hex, 16).ok()?
+                } else {
+                    literal.parse::<u64>().ok()?
+                };
+                return base.checked_add_signed(offset);
+            }
+            "add" | "sub" if parts.len() >= 3 => {
+                let source = normalize_reg(parts[1]);
+                let mut immediate = parse_riscv_signed(parts[2])?;
+                if parts.len() >= 4 {
+                    let shift = parts[3].strip_prefix("lsl")?.trim();
+                    let shift = u32::try_from(parse_riscv_signed(shift)?).ok()?;
+                    immediate = immediate.checked_shl(shift)?;
+                }
+                if instruction.mnemonic == "sub" { immediate = immediate.checked_neg()?; }
+                offset = offset.checked_add(immediate)?;
+                wanted = source;
+            }
+            "mov" if parts.len() >= 2 => wanted = normalize_reg(parts[1]),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn itanium_type_name(symbol: &str) -> Option<String> {
     let s = symbol.trim_start_matches('_');
     let mut rest = s.strip_prefix("ZTI")?;
@@ -2010,20 +2056,25 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 tail_calls.push((addr, insn.target));
             }
         }
-        if bin.arch.is_x86() {
-            for block in &f.blocks {
-                let Some(&addr) = block.insns.last() else { continue };
-                let Some(target) = resolve_x86_indirect_tail_target(bin, block, &import_slot) else { continue };
-                let known_code = function_starts.contains(&target) || (sym_at.contains_key(&target) && bin.is_exec(target));
-                if target == f.start || !(known_code || import_slot.contains_key(&target)) {
-                    continue;
-                }
-                if !f.calls.contains(&target) {
-                    f.calls.push(target);
-                    f.calls.sort_unstable();
-                }
-                tail_calls.push((addr, target));
+        for block in &f.blocks {
+            let Some(&addr) = block.insns.last() else { continue };
+            let target = if bin.arch.is_x86() {
+                resolve_x86_indirect_tail_target(bin, block, &import_slot)
+            } else if bin.arch == Arch::Arm64 {
+                resolve_arm64_indirect_tail_target(bin, block)
+            } else {
+                None
+            };
+            let Some(target) = target else { continue };
+            let known_code = function_starts.contains(&target) || (sym_at.contains_key(&target) && bin.is_exec(target));
+            if target == f.start || !(known_code || import_slot.contains_key(&target)) {
+                continue;
             }
+            if !f.calls.contains(&target) {
+                f.calls.push(target);
+                f.calls.sort_unstable();
+            }
+            tail_calls.push((addr, target));
         }
         let padding = |addr: u64| {
             let Some((decoded, _)) = decode_at(bin, addr) else { return false };
