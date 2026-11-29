@@ -1,3 +1,21 @@
+# Lens 0.6.535 — Fourier
+
+- Track SP-relative outgoing stack stores within a basic block for typed RISC-V calls.
+- Recover nested frame-plus-displacement expressions with checked addition and subtraction so stack operands resolve to stable offsets.
+- Assign supported scalar arguments beyond the available RISC-V integer and floating-point register banks to aligned stack slots.
+- Preserve the typed prototype's argument order while reading values from integer registers, FPRs, and stack slots.
+- Render incoming RISC-V hard-float stack parameters from a dedicated stack-argument variable namespace.
+- Keep stack parameter variables distinct from register parameter names when mixed signatures consume both register banks.
+- Apply prototype names and types to recovered stack parameters in pseudocode.
+- Clear cached outgoing stack values after each call so later calls cannot reuse stale arguments.
+- Keep variadic named parameters type-mapped and collect trailing variadic register arguments using the integer convention.
+- Recognize nested SP-relative offsets with checked arithmetic instead of losing nonzero displacements.
+- Omit guessed call arguments and emit an explanatory pseudocode comment when a typed scalar layout needs unsupported multi-register placement.
+- Decline automatic aggregate placement until imported field layouts are available to the ABI classifier.
+
+The mapper still does not reconstruct split multi-register scalars, homogeneous floating aggregates, stack arguments set up in predecessor blocks, or indirect-call prototypes. GitHub Actions release gates must pass before publication. No local app build or installation was performed.
+
+
 # Lens 0.6.534 — Fourier
 
 - Read the RISC-V floating-point ABI selection from the ELF `e_flags` field.

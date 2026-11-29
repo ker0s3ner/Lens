@@ -10,6 +10,10 @@ RISC-V FPR tracking and aliases now flow through scalar arithmetic, fused operat
 
 This release reads ELF float-ABI flags and uses typed scalar signatures to map parameter, direct-call argument, and return registers. Homogeneous aggregates, stack-passed typed arguments, indirect-call prototype recovery, and a compiler-generated RISC-V validation corpus remain incomplete. GitHub Actions passed all release gates. Artifact SHA-256: `3797ffc01ace9d754437cdaab2d7c80291a0292b816e56a1febbdf0dc629ec1a`. No local app build or installation was performed.
 
+## Active work: typed RISC-V stack arguments
+
+The 0.6.535 candidate tracks SP-relative stack writes in a block and applies typed scalar stack locations to direct calls and incoming stack parameters. Split multi-register scalars, aggregate flattening, stack setup across basic-block boundaries, and indirect prototypes remain unsupported. The candidate is not yet published.
+
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
 DWARF variant parts with complete fieldless variants and explicit numeric discriminants now import as enum layouts. Payload-bearing, ranged, or incomplete variants remain outside the imported enum representation.
