@@ -16,6 +16,17 @@ pub struct DebugInfo {
     pub types: String,
     /// Structs, unions and enums with member offsets taken directly from DWARF.
     pub parsed_types: Vec<crate::types::StructDef>,
+    /// Unambiguous stack locals whose DWARF frame-base location maps to the
+    /// frame-pointer slots used by the decompiler.
+    pub locals: Vec<DebugLocal>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DebugLocal {
+    pub function: u64,
+    pub stack_offset: i64,
+    pub name: String,
+    pub ty: String,
 }
 
 type R<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
@@ -257,6 +268,42 @@ fn member_byte_offset(location: AttributeValue<R<'_>>, encoding: gimli::Encoding
     location.udata_value().or_else(|| u64::try_from(location.sdata_value()?).ok())
 }
 
+#[derive(Clone, Copy)]
+enum FrameBase {
+    Register(u16),
+    CallFrameCfa(i64),
+}
+
+fn frame_base(entry: &gimli::DebuggingInformationEntry<'_, '_, R<'_>>, encoding: gimli::Encoding, address_size: u8) -> Option<FrameBase> {
+    let AttributeValue::Exprloc(expression) = entry.attr_value(gimli::DW_AT_frame_base).ok().flatten()? else { return None; };
+    let mut operations = expression.operations(encoding);
+    let base = match operations.next().ok()?? {
+        gimli::Operation::Register { register } => FrameBase::Register(register.0),
+        gimli::Operation::CallFrameCFA => FrameBase::CallFrameCfa(i64::from(address_size).checked_mul(2)?),
+        _ => return None,
+    };
+    operations.next().ok()?.is_none().then_some(base)
+}
+
+fn frame_local_offset(
+    entry: &gimli::DebuggingInformationEntry<'_, '_, R<'_>>,
+    encoding: gimli::Encoding,
+    frame_base: FrameBase,
+) -> Option<i64> {
+    let AttributeValue::Exprloc(expression) = entry.attr_value(gimli::DW_AT_location).ok().flatten()? else { return None; };
+    let mut operations = expression.operations(encoding);
+    let offset = match operations.next().ok()?? {
+        gimli::Operation::FrameOffset { offset } => match frame_base {
+            FrameBase::Register(_) => offset,
+            FrameBase::CallFrameCfa(delta) => offset.checked_add(delta)?,
+        },
+        gimli::Operation::RegisterOffset { register, offset, .. }
+            if matches!(frame_base, FrameBase::Register(base) if register.0 == base) => offset,
+        _ => return None,
+    };
+    operations.next().ok()?.is_none().then_some(offset)
+}
+
 /// Full C text for struct / union / enum definitions.
 fn type_defs<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, out: &mut Vec<String>, parsed: &mut Vec<crate::types::StructDef>) -> gimli::Result<()> {
     let mut entries = unit.entries();
@@ -488,12 +535,14 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
     let mut protos = vec![];
     let mut types = vec![];
     let mut parsed_types = vec![];
+    let mut debug_locals = vec![];
     let mut units = dwarf.units();
     while let Ok(Some(header)) = units.next() {
         let Ok(unit) = dwarf.unit(header) else { continue };
         let _ = type_defs(&c, &unit, &mut types, &mut parsed_types);
         let mut entries = unit.entries();
         let mut cur: Option<(u64, String, String, Vec<(String, String)>, bool)> = None;
+        let mut local_frame_base = None;
         let mut depth = 0isize;
         let mut fdepth = 0isize;
         while let Ok(Some((d, e))) = entries.next_dfs() {
@@ -506,6 +555,7 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                     let mut all = plist;
                     if var { all.push("...".into()); }
                     protos.push(format!("{} {}({});", tidy(&r), n, if all.is_empty() { "void".to_string() } else { all.join(", ") }));
+                    local_frame_base = None;
                 }
             }
             match e.tag() {
@@ -527,6 +577,7 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                             };
                             cur = Some((low, name, ret, vec![], false));
                             fdepth = depth;
+                            local_frame_base = frame_base(e, unit.encoding(), unit.header.address_size());
                         }
                     }
                 }
@@ -540,6 +591,22 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                 }
                 gimli::DW_TAG_unspecified_parameters if cur.is_some() && depth == fdepth + 1 => {
                     if let Some(f) = cur.as_mut() { f.4 = true; }
+                }
+                gimli::DW_TAG_variable if cur.is_some() && depth > fdepth => {
+                    let Some(frame_base) = local_frame_base else { continue; };
+                    if matches!(e.attr_value(gimli::DW_AT_artificial).ok().flatten(), Some(AttributeValue::Flag(true))) {
+                        continue;
+                    }
+                    let Some(name) = e.attr_value(gimli::DW_AT_name).ok().flatten().and_then(|value| attr_string(&c, &unit, value)) else { continue; };
+                    if name.is_empty() { continue; }
+                    let Some(stack_offset) = frame_local_offset(e, unit.encoding(), frame_base).filter(|offset| *offset < 0) else { continue; };
+                    let ty = match e.attr_value(gimli::DW_AT_type).ok().flatten() {
+                        Some(AttributeValue::UnitRef(offset)) => tidy(&type_name(&c, &unit, Some(offset), 0)),
+                        _ => continue,
+                    };
+                    if ty == "void" { continue; }
+                    let function = cur.as_ref().unwrap().0;
+                    debug_locals.push(DebugLocal { function, stack_offset, name, ty });
                 }
                 _ => {}
             }
@@ -559,7 +626,7 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
     types.dedup();
     parsed_types.sort_by(|a, b| a.name.cmp(&b.name));
     parsed_types.dedup_by(|a, b| a.name == b.name);
-    Some(DebugInfo { functions, protos: protos.join("\n"), types: types.join("\n"), parsed_types })
+    Some(DebugInfo { functions, protos: protos.join("\n"), types: types.join("\n"), parsed_types, locals: debug_locals })
 }
 
 /// Looks for DWARF in the program itself, then in a .dSYM bundle next to it.
@@ -602,10 +669,11 @@ pub fn apply(bin: &mut Binary) {
                 n += 1;
             }
         }
-        bin.notes.push(format!("Debug info (DWARF): {} functions, {} recoverable type layouts ({} functions named from it).", d.functions.len(), d.parsed_types.len(), n));
+        bin.notes.push(format!("Debug info (DWARF): {} functions, {} recoverable type layouts, {} frame-based locals ({} functions named from it).", d.functions.len(), d.parsed_types.len(), d.locals.len(), n));
         bin.debug_protos = d.protos;
         bin.debug_types = d.types;
         bin.debug_structs = d.parsed_types;
+        bin.debug_locals = d.locals;
     }
 }
 

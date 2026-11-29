@@ -166,6 +166,8 @@ pub struct Binary {
     pub debug_types: String,
     /// Struct/union/enum layouts reconstructed from DWARF member offsets.
     pub debug_structs: Vec<crate::types::StructDef>,
+    /// Frame-based DWARF locals from functions using a recognized frame base.
+    pub debug_locals: Vec<crate::dwarf::DebugLocal>,
 }
 
 fn is_elf_function_type(ty: u8) -> bool {
@@ -406,6 +408,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         debug_noreturn: vec![],
         debug_types: String::new(),
         debug_structs: vec![],
+        debug_locals: vec![],
     };
     match Object::parse(&bytes) {
         Ok(Object::Elf(elf)) => {
@@ -1558,6 +1561,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         debug_noreturn: vec![],
         debug_types: String::new(),
         debug_structs: vec![],
+        debug_locals: vec![],
     };
     for (i, (start, data)) in spec.segs.iter().enumerate() {
         bin.segments.push(Segment {
