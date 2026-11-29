@@ -20,6 +20,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 
 const DONE: &str = "@@LENS_PROMPT@@";
+const MAX_DEBUG_WATCHES: usize = 32;
+const MAX_DEBUG_WATCH_EXPRESSION_BYTES: usize = 256;
+const MAX_DEBUG_WATCH_OUTPUT_BYTES: usize = 512;
+const MAX_DEBUG_CONSOLE_LINES: usize = 1000;
 type BehaviorCallSite = (u64, u64, String, Vec<String>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,7 +131,7 @@ pub struct Dbg {
     trace_active: bool,
     trace_remaining: usize,
     watch_exprs: Vec<String>,
-    pub console: Vec<String>,
+    pub console: VecDeque<String>,
     bp_ids: HashMap<u64, u32>,
     bp_conditions: HashMap<u64, String>,
     pending_bps: Vec<u64>,
@@ -185,6 +189,27 @@ mod tests {
 
 fn clean(line: &str) -> String {
     line.replace("(lldb) ", "").trim_end().to_string()
+}
+
+fn bounded_watch_output(lines: &[String]) -> String {
+    let mut output = String::new();
+    let mut truncated = false;
+    'lines: for line in lines.iter().filter(|line| !line.trim().is_empty()) {
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        for character in line.chars() {
+            if output.len() + character.len_utf8() > MAX_DEBUG_WATCH_OUTPUT_BYTES {
+                truncated = true;
+                break 'lines;
+            }
+            output.push(character);
+        }
+    }
+    if truncated {
+        output.push_str(" …");
+    }
+    output
 }
 
 fn parse_hex_after(s: &str, key: &str) -> Option<u64> {
@@ -1419,7 +1444,7 @@ impl Dbg {
             trace_active: false,
             trace_remaining: 0,
             watch_exprs: vec![],
-            console: vec![],
+            console: VecDeque::new(),
             bp_ids: HashMap::new(),
             bp_conditions: conditions.clone(),
             pending_bps: bps.to_vec(),
@@ -1445,9 +1470,22 @@ impl Dbg {
         self.queue.push_back(Req { kind, cmd: cmd.to_string() });
     }
 
+    fn log_console(&mut self, line: String) {
+        if self.console.len() >= MAX_DEBUG_CONSOLE_LINES {
+            self.console.pop_front();
+        }
+        self.console.push_back(line);
+    }
+
+    fn log_console_lines(&mut self, lines: impl IntoIterator<Item = String>) {
+        for line in lines {
+            self.log_console(line);
+        }
+    }
+
     pub fn command(&mut self, cmd: &str) {
         self.push(Kind::Plain, cmd);
-        self.console.push(format!("> {cmd}"));
+        self.log_console(format!("> {cmd}"));
     }
 
     pub fn resume(&mut self, cmd: &str) {
@@ -1549,7 +1587,7 @@ impl Dbg {
         let ok = writeln!(self.stdin, "{}", r.cmd).is_ok() && self.stdin.flush().is_ok();
         if !ok {
             self.state = RunState::Exited;
-            self.console.push("lldb stopped responding.".into());
+            self.log_console("lldb stopped responding.".into());
             return;
         }
         if matches!(r.kind, Kind::Resume | Kind::TraceStep | Kind::Launch) {
@@ -1588,9 +1626,23 @@ impl Dbg {
     }
 
     pub fn set_watches(&mut self, expressions: Vec<String>) {
-        let expressions: Vec<String> = expressions.into_iter().map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.contains(['\n', '\r']))
-            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut normalized = Vec::new();
+        for expression in expressions {
+            let expression = expression.trim();
+            if expression.is_empty()
+                || expression.len() > MAX_DEBUG_WATCH_EXPRESSION_BYTES
+                || expression.chars().any(char::is_control)
+            {
+                continue;
+            }
+            let expression = expression.to_string();
+            if seen.insert(expression.clone()) {
+                normalized.push(expression);
+                if normalized.len() == MAX_DEBUG_WATCHES { break; }
+            }
+        }
+        let expressions = normalized;
         if expressions == self.watch_exprs { return; }
         self.watch_exprs = expressions;
         self.watch_values.retain(|expr, _| self.watch_exprs.contains(expr));
@@ -1628,7 +1680,7 @@ impl Dbg {
             } else if self.inflight.is_some() {
                 self.buf.push(l);
             } else {
-                self.console.push(l);
+                self.log_console(l);
             }
         }
         if let Ok(Some(status)) = self.child.try_wait() {
@@ -1636,7 +1688,7 @@ impl Dbg {
                 self.mark_target_exited();
                 self.ready = false;
                 self.inflight = None;
-                self.console.push(format!("lldb exited{}.", status.code().map(|code| format!(" with status {code}")).unwrap_or_default()));
+                self.log_console(format!("lldb exited{}.", status.code().map(|code| format!(" with status {code}")).unwrap_or_default()));
             }
         }
         self.send_next();
@@ -1658,11 +1710,11 @@ impl Dbg {
                 if self.state != RunState::Exited {
                     self.state = RunState::Stopped;
                 }
-                self.console.extend(lines);
+                self.log_console_lines(lines);
                 self.after_stop();
             }
             Kind::Launch | Kind::Resume | Kind::TraceStep => {
-                self.console.extend(lines.iter().cloned());
+                self.log_console_lines(lines.iter().cloned());
                 if let Some(reason) = lines.iter().find(|line| line.contains("stop reason")) {
                     self.retain_dynamic_event(reason.clone());
                 }
@@ -1821,7 +1873,7 @@ impl Dbg {
             Kind::Memory => self.memory = lines,
             Kind::Bt => self.bt = lines,
             Kind::Watch(expression) => {
-                let value = lines.iter().filter(|line| !line.trim().is_empty()).cloned().collect::<Vec<_>>().join(" ");
+                let value = bounded_watch_output(&lines);
                 if self.watch_exprs.contains(&expression) {
                     self.watch_values.insert(expression, if value.is_empty() { "<no value>".into() } else { value });
                 }
@@ -1834,13 +1886,9 @@ impl Dbg {
                         self.set_condition(addr, &condition);
                     }
                 }
-                self.console.extend(lines);
+                self.log_console_lines(lines);
             }
-            Kind::Plain => self.console.extend(lines),
-        }
-        if self.console.len() > 800 {
-            let k = self.console.len() - 800;
-            self.console.drain(..k);
+            Kind::Plain => self.log_console_lines(lines),
         }
         None
     }
@@ -2146,8 +2194,8 @@ impl LensApp {
                                     format!("{:06}  {address:016X}  hits={}{}", first_step.saturating_add(i as u64), hits.get(address).copied().unwrap_or(1), annotation)
                                 }).collect::<Vec<_>>().join("\n");
                                 match std::fs::write(&path, format!("# Lens instruction trace\n# columns: step address hits function signal\n{text}\n")) {
-                                    Ok(_) => d.console.push(format!("trace exported to {}", path.display())),
-                                    Err(error) => d.console.push(format!("trace export failed: {error}")),
+                                    Ok(_) => d.log_console(format!("trace exported to {}", path.display())),
+                                    Err(error) => d.log_console(format!("trace export failed: {error}")),
                                 }
                             }
                         }
@@ -2223,8 +2271,8 @@ impl LensApp {
                                 });
                                 let value = serde_json::json!({"schema": "lens.dynamic-trace.v1", "entries": d.trace.len(), "unique_addresses": unique_addresses, "hot_addresses": hot_addresses, "max_hits": max_hits, "flagged_addresses": flagged_addresses, "flagged_functions": flagged_functions, "flagged_function_names": flagged_function_names, "heuristic_matches": heuristic_matches, "signal_names": signal_names, "signal_counts": signal_counts, "signal_hit_counts": signal_hit_counts, "observed_call_count": observed_calls.len(), "observed_calls": observed_calls, "observed_behavior_sequence_count": observed_sequences.len(), "observed_behavior_sequence_limit": 256, "observed_behavior_sequences_may_be_truncated": behavior_sequences.len() >= 256, "observed_behavior_sequences": observed_sequences, "event_count": d.dynamic_events.len(), "event_capacity": 512, "event_severity_counts": event_counts, "event_category_counts": event_category_counts, "events": d.dynamic_events.iter().map(|event| event.message.clone()).collect::<Vec<_>>(), "runtime_events": runtime_events, "records": records});
                                 match std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap_or_default()) {
-                                    Ok(_) => d.console.push(format!("trace JSON exported to {}", path.display())),
-                                    Err(error) => d.console.push(format!("trace JSON export failed: {error}")),
+                                    Ok(_) => d.log_console(format!("trace JSON exported to {}", path.display())),
+                                    Err(error) => d.log_console(format!("trace JSON export failed: {error}")),
                                 }
                             }
                         }
@@ -2514,17 +2562,23 @@ impl LensApp {
                 if d.state == RunState::Running { d.interrupt(); }
             }
             if let Some(count) = trace_instructions {
-                if let Err(error) = d.trace_instructions(count) { d.console.push(error); }
+                if let Err(error) = d.trace_instructions(count) { d.log_console(error); }
             }
             if read_memory {
                 if let Err(error) = d.read_memory(&self.tools2.dbg.memory_address) {
-                    d.console.push(error);
+                    d.log_console(error);
                 }
             }
             if let Some(i) = remove_watch { if i < self.tools2.dbg.watches.len() { self.tools2.dbg.watches.remove(i); } }
             if add_watch {
                 let expression = self.tools2.dbg.new_watch.trim().to_string();
-                if !expression.is_empty() && !expression.contains(['\n', '\r']) && !self.tools2.dbg.watches.contains(&expression) {
+                if expression.is_empty() || expression.len() > MAX_DEBUG_WATCH_EXPRESSION_BYTES || expression.chars().any(char::is_control) {
+                    d.log_console(format!("Watch expressions must be 1–{MAX_DEBUG_WATCH_EXPRESSION_BYTES} bytes and contain no control characters."));
+                } else if self.tools2.dbg.watches.contains(&expression) {
+                    d.log_console("That watch expression is already listed.".into());
+                } else if self.tools2.dbg.watches.len() >= MAX_DEBUG_WATCHES {
+                    d.log_console(format!("Lens supports at most {MAX_DEBUG_WATCHES} watch expressions per session."));
+                } else {
                     self.tools2.dbg.watches.push(expression);
                 }
                 self.tools2.dbg.new_watch.clear();

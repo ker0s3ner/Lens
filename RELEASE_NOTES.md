@@ -1,3 +1,29 @@
+# Lens 0.6.543 — Fourier
+
+Decompiler conditionals now retain compatible object-pointer qualifiers, and debugger watch evaluation and console history have explicit bounds. These changes improve typed pointer expressions while keeping long tracing sessions responsive.
+
+- Merge simple conditional pointers to the same base object type.
+- Preserve `const` when either branch's pointee is const-qualified.
+- Preserve `volatile` when either branch's pointee is volatile-qualified.
+- Preserve `restrict` when either branch's pointee carries that qualifier.
+- Combine pointee qualifiers from both arms regardless of branch order.
+- Recover a qualified `void *` for compatible object-pointer/void-pointer conditionals.
+- Keep callback and function-pointer conditional merges conservative.
+- Keep pointer-to-pointer conditional merges conservative.
+- Keep typedef-based pointer conversions on the conservative fallback path.
+- Reuse the conditional type for local declarations and return-type inference.
+- Limit debugger watch lists to 32 expressions per session.
+- Reject watch expressions longer than 256 bytes.
+- Reject control characters in watch expressions.
+- Ignore duplicate expressions while preserving the original order.
+- Bound watch normalization so it stops after the configured limit.
+- Explain rejected, duplicate, and over-limit watches in the debugger console.
+- Keep the latest 1,000 debugger console lines in a rolling buffer.
+- Evict the oldest console entry when the buffer reaches its limit.
+- Route LLDB output and command feedback through the bounded console buffer.
+- Retain recent trace output and errors while preventing unbounded console growth.
+- Cap displayed watch results at 512 bytes while retaining a readable preview.
+
 # Lens 0.6.542 — Fourier
 
 Lens now validates complete file-backed ranges before accepting loader sections and metadata. Truncated or overflowing ranges are skipped with bounded diagnostics instead of being silently clipped into partial segments.
