@@ -423,6 +423,13 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
             "reported API success; inspect the debugger-present output parameter"
         }.into());
     }
+    if name == "ptrace" {
+        return Some(if signed == -1 {
+            "reported -1; inspect errno (PTRACE_PEEK* can also return -1 as data)"
+        } else {
+            "reported request-specific result; PTRACE_PEEK* returns data while other requests use request-specific status"
+        }.into());
+    }
     if matches!(name.as_str(), "queryfullprocessimagenamea" | "queryfullprocessimagenamew") {
         return Some(if numeric == 0 { "reported image-path query failure; inspect GetLastError" } else { "reported image-path query success; inspect the output buffer and character count" }.into());
     }

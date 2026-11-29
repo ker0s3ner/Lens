@@ -329,6 +329,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - 0.6.529 candidate: import typed process-image path APIs and summarize BOOL success separately from returned character counts during runtime review.
 - 0.6.529 candidate: symbolize process-image path format flags as Win32 or native device paths.
 - 0.6.529 candidate: correlate observed process enumeration with later targeted process-control calls inside bounded trace windows; highlight and export both call sites, while labeling the match heuristic because PID identity and API success are not established.
+- 0.6.529 candidate: symbolize Linux `ptrace` request codes and report request-dependent return semantics, including PTRACE_PEEK data results and errno ambiguity for -1.
 - Watched API events record whether the analyst stepped over the call; when its prototype is non-void, Lens captures the ABI return register only after execution reaches the validated next instruction.
 - Dynamic trace review now correlates adjacent PCs at call instructions to known callees, matches those callees to explainable static behavior signals, and highlights observed caller-to-callee transitions in order for defensive review.
 - 0.6.523: correlate observed memory-write APIs followed within 256 trace instructions by remote-thread/APC-control APIs; highlight both call sites in the debugger and export the sequence with PCs/steps as explicitly heuristic evidence.
