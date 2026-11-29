@@ -743,6 +743,12 @@ pub fn load(bin: &Binary) -> Option<DebugInfo> {
     })
 }
 
+fn prototype_name(prototype: &str) -> Option<&str> {
+    prototype
+        .split_once('(')
+        .and_then(|(declaration, _)| declaration.split_whitespace().last())
+}
+
 /// Names the functions found in the debug info and keeps their prototypes for the decompiler.
 pub fn apply(bin: &mut Binary) {
     if let Some(d) = load(bin) {
@@ -757,10 +763,6 @@ pub fn apply(bin: &mut Binary) {
         bin.notes.push(format!("Debug info (DWARF): {} functions, {} recoverable type layouts, {} frame-based locals ({} functions named from it).", d.functions.len(), d.parsed_types.len(), d.locals.len(), n));
         let btf_protos = std::mem::take(&mut bin.debug_protos);
         bin.debug_protos = d.protos;
-        let prototype_name = |prototype: &str| {
-            prototype.split_once('(')
-                .and_then(|(declaration, _)| declaration.split_whitespace().last())
-        };
         for prototype in btf_protos.lines() {
             let Some(name) = prototype_name(prototype) else { continue; };
             if bin.debug_protos.lines().any(|known| prototype_name(known) == Some(name)) {

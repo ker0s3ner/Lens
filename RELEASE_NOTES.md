@@ -49,7 +49,7 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Keep unsupported BTF kinds and invalid or unmapped records out of imported type data.
 - Leave CO-RE relocations, `.BTF.ext`, split BTF, verifier semantics, and kernel runtime debugging unsupported.
 - Provisional IDA Pro parity estimate is 48.8% weighted capability coverage; the 50% target remains unmet.
-- GitHub Actions built the Apple Silicon candidate in PR #26; unit, smoke-corpus, golden-analysis, and packaging checks passed. Artifact SHA-256: `efd2395fc32f60ad16dc115f04cc30ca6d84bc39b8a7bbd66630da49ad07eb94`. The release is not published yet; no local app build or installation was performed.
+- GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier
 
