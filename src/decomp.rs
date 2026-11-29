@@ -264,14 +264,14 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
     }
     let (bits, signed) = match name {
         "bool" | "_Bool" => (1, false),
-        "char" | "signed char" | "int8_t" | "i8" => (8, true),
-        "unsigned char" | "uint8_t" | "u8" | "char8_t" | "BYTE" | "byte" | "BOOLEAN" => (8, false),
+        "char" | "signed char" | "int8_t" | "i8" | "CHAR" => (8, true),
+        "unsigned char" | "uint8_t" | "u8" | "char8_t" | "BYTE" | "byte" | "BOOLEAN" | "UCHAR" => (8, false),
         "short" | "short int" | "signed short" | "signed short int" | "int16_t" | "i16" => (16, true),
-        "unsigned short" | "unsigned short int" | "uint16_t" | "u16" | "char16_t" | "WORD" => (16, false),
-        "int" | "signed" | "signed int" | "int32_t" | "i32" | "HRESULT" | "long32" | "pid_t" | "INT" | "LONG" | "BOOL" => (32, true),
-        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "char32_t" | "DWORD" | "ULONG" | "socklen_t" | "UINT" => (32, false),
-        "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "i64" | "LONGLONG" | "LONG64" => (64, true),
-        "unsigned long long" | "unsigned long long int" | "uint64_t" | "u64" | "QWORD" | "ULONGLONG" | "DWORD64" | "ULONG64" => (64, false),
+        "unsigned short" | "unsigned short int" | "uint16_t" | "u16" | "char16_t" | "WORD" | "USHORT" | "WCHAR" | "ATOM" => (16, false),
+        "int" | "signed" | "signed int" | "int32_t" | "i32" | "INT32" | "HRESULT" | "LSTATUS" | "NTSTATUS" | "long32" | "LONG32" | "pid_t" | "INT" | "LONG" | "BOOL" => (32, true),
+        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "UINT32" | "char32_t" | "DWORD" | "DWORD32" | "ULONG" | "ULONG32" | "socklen_t" | "socklen" | "UINT" | "mode_t" | "ACCESS_MASK" | "REGSAM" => (32, false),
+        "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "INT64" | "i64" | "LONGLONG" | "LONG64" => (64, true),
+        "unsigned long long" | "unsigned long long int" | "uint64_t" | "UINT64" | "u64" | "QWORD" | "ULONGLONG" | "DWORD64" | "ULONG64" => (64, false),
         "__int128" | "__int128_t" | "int128_t" => (128, true),
         "unsigned __int128" | "__uint128" | "__uint128_t" | "uint128_t" => (128, false),
         "float" => return Some(ScalarClass::Float { bits: 32 }),
@@ -313,7 +313,7 @@ fn common_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDe
         (16, true) => "int16_t", (16, false) => "uint16_t",
         (32, true) => "int32_t", (32, false) => "uint32_t",
         (64, true) => "int64_t", (64, false) => "uint64_t",
-        (128, true) => "int128_t", (128, false) => "uint128_t",
+        (128, true) => "__int128", (128, false) => "__uint128",
         _ => return None,
     }.into())
 }
@@ -457,8 +457,10 @@ fn arithmetic_scalar_type(ty: &str, structs: &[crate::types::StructDef], depth: 
             | "unsigned __int128" | "__uint128" | "__uint128_t" | "uint128_t"
             | "bool" | "_Bool" | "float" | "double" | "long double"
             | "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" | "ptrdiff_t"
-            | "off_t" | "time_t" | "pid_t" | "socklen_t" | "long32" | "BYTE" | "byte" | "BOOLEAN" | "WORD"
-            | "DWORD" | "QWORD" | "HRESULT" | "ULONG" | "ULONG_PTR" | "DWORD_PTR" | "INT" | "UINT" | "LONG" | "BOOL"
+            | "off_t" | "time_t" | "pid_t" | "socklen_t" | "mode_t" | "long32" | "LONG32" | "BYTE" | "byte"
+            | "CHAR" | "BOOLEAN" | "UCHAR" | "WCHAR" | "WORD" | "USHORT" | "ATOM" | "DWORD" | "DWORD32"
+            | "QWORD" | "HRESULT" | "LSTATUS" | "NTSTATUS" | "ULONG" | "ULONG32" | "ACCESS_MASK" | "REGSAM"
+            | "ULONG_PTR" | "DWORD_PTR" | "INT" | "UINT" | "LONG" | "BOOL" | "INT32" | "UINT32" | "INT64" | "UINT64"
             | "LONGLONG" | "LONG64" | "ULONGLONG" | "DWORD64" | "ULONG64"
             | "WPARAM" | "LPARAM" | "LRESULT"
     )

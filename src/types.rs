@@ -119,14 +119,14 @@ fn scalar(ty: &str, ptr: u32, long_size: u32, wchar_size: u32) -> Option<(u32, u
     let t = t.split_whitespace().filter(|word| !matches!(*word, "const" | "volatile" | "restrict")).collect::<Vec<_>>().join(" ");
     let t = t.trim_start_matches("unsigned ").trim_start_matches("signed ").trim();
     Some(match t {
-        "char" | "char8_t" | "bool" | "_Bool" | "int8_t" | "uint8_t" | "u8" | "i8" | "BYTE" | "byte" | "" => (1, 1),
-        "short" | "short int" | "char16_t" | "int16_t" | "uint16_t" | "u16" | "i16" | "WORD" => (2, 2),
+        "char" | "char8_t" | "bool" | "_Bool" | "int8_t" | "uint8_t" | "u8" | "i8" | "BYTE" | "byte" | "BOOLEAN" | "UCHAR" | "CHAR" | "" => (1, 1),
+        "short" | "short int" | "char16_t" | "int16_t" | "uint16_t" | "u16" | "i16" | "WORD" | "USHORT" | "WCHAR" | "ATOM" => (2, 2),
         "wchar_t" => (wchar_size, wchar_size),
-        "int" | "char32_t" | "int32_t" | "uint32_t" | "u32" | "i32" | "float" | "DWORD" | "long32" | "pid_t" | "socklen_t" | "HRESULT" | "ULONG" => (4, 4),
+        "int" | "char32_t" | "int32_t" | "uint32_t" | "u32" | "i32" | "INT32" | "UINT32" | "float" | "DWORD" | "DWORD32" | "long32" | "LONG32" | "pid_t" | "socklen_t" | "mode_t" | "HRESULT" | "LSTATUS" | "NTSTATUS" | "ULONG" | "ULONG32" | "INT" | "UINT" | "LONG" | "BOOL" | "ACCESS_MASK" | "REGSAM" => (4, 4),
         "long" | "long int" => (long_size, long_size),
         "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" | "ptrdiff_t" | "ULONG_PTR" | "DWORD_PTR" | "WPARAM" | "LPARAM" | "LRESULT" => (ptr, ptr),
-        "long long" | "long long int" | "int64_t" | "uint64_t" | "u64" | "i64" | "double" | "QWORD" | "off_t" | "time_t" => (8, 8),
-        "__int128" | "__uint128" | "__int128_t" | "__uint128_t" => (16, 16),
+        "long long" | "long long int" | "int64_t" | "uint64_t" | "INT64" | "UINT64" | "u64" | "i64" | "double" | "QWORD" | "off_t" | "time_t" | "LONGLONG" | "LONG64" | "ULONGLONG" | "DWORD64" | "ULONG64" => (8, 8),
+        "__int128" | "__uint128" | "__int128_t" | "__uint128_t" | "int128_t" | "uint128_t" => (16, 16),
         _ => return None,
     })
 }
@@ -501,7 +501,9 @@ fn integer_bitfield_type(ty: &str, known: &[StructDef]) -> bool {
     let t = t.trim_start_matches("unsigned ").trim_start_matches("signed ").trim();
     matches!(t, "char" | "short" | "int" | "long" | "long long" | "_Bool" | "bool"
         | "int8_t" | "uint8_t" | "int16_t" | "uint16_t" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t"
-        | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "BYTE" | "WORD" | "DWORD" | "QWORD")
+        | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "BYTE" | "BOOLEAN" | "UCHAR" | "CHAR"
+        | "WORD" | "USHORT" | "WCHAR" | "ATOM" | "DWORD" | "DWORD32" | "LONG32" | "INT32" | "UINT32" | "QWORD"
+        | "LONGLONG" | "LONG64" | "ULONGLONG" | "DWORD64" | "ULONG64" | "ACCESS_MASK" | "REGSAM")
         || known.iter().any(|d| d.is_enum && d.name == t)
 }
 
