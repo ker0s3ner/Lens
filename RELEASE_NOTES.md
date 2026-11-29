@@ -35,7 +35,7 @@ Windows access-token and privilege APIs now have typed signatures for pseudocode
 - Bound correlation to 32 intervening API calls and 256 trace steps.
 - Keep sequence matching explicitly heuristic; timing does not prove a shared security context or causal relationship.
 
-GitHub Actions build pending. No local build or installation was performed. No parity-score increment is claimed before the candidate build and source review.
+GitHub Actions run [46321607022](https://github.com/ker0s3ner/Lens/actions/runs/46321607022) passed unit, smoke, golden-analysis, and Apple Silicon packaging; publication was skipped on draft PR #26. No local build or installation was performed. The cumulative source-based estimate through 0.6.561 is 50.3% weighted feature coverage (approximate 46.8–53.8% uncertainty); runtime equivalence remains unverified.
 
 # Lens 0.6.560 — Fourier
 
@@ -67,7 +67,7 @@ Windows registry analysis now covers more ANSI, Unicode, and native APIs. The bu
 - Capture bounded `RegSetKeyValueA/W` input data when watched-buffer capture is enabled.
 - Keep correlation heuristic: the sequence does not prove the same key was affected or that either API succeeded.
 
-GitHub build pending. No local build or installation was performed. No parity-score increment is claimed before the candidate build and review.
+GitHub Actions run [46318863644](https://github.com/ker0s3ner/Lens/actions/runs/46318863644) passed unit, smoke, golden-analysis, and Apple Silicon packaging; publication was skipped on draft PR #26. No local build or installation was performed. The combined candidate estimate is reported for 0.6.561.
 
 # Lens 0.6.559 — Fourier
 
@@ -90,7 +90,7 @@ Static malware triage now measures entropy by file-backed section and gives anal
 - Report when the 128-section cap omits additional eligible sections in the overview, CLI, and JSON.
 - Print section measurements in CLI report output.
 
-GitHub Actions run [46315216079](https://github.com/ker0s3ner/Lens/actions/runs/46315216079) passed unit, smoke, golden-analysis, and Apple Silicon packaging; release publication was skipped on draft PR #26. No local build or installation was performed. Source-based re-audit: **50.2%** weighted capability (approximate **46.7–53.7%** uncertainty); runtime equivalence remains unverified.
+GitHub Actions run [46315216079](https://github.com/ker0s3ner/Lens/actions/runs/46315216079) passed unit, smoke, golden-analysis, and Apple Silicon packaging; release publication was skipped on draft PR #26. No local build or installation was performed. The current cumulative source-based estimate through 0.6.561 is **50.3%** weighted feature coverage (approximate **46.8–53.8%** uncertainty); 0.6.559 remains historically scored at 50.2%, and runtime equivalence remains unverified.
 
 # Lens 0.6.558 — Fourier
 

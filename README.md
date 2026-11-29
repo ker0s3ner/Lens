@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.553 — Fourier**. Release candidate **0.6.561 — Fourier** adds typed Windows access-token and privilege APIs, static token-operation evidence, and bounded runtime correlation with later process creation. Its app-facing changes are documented in [in-app release notes](RELEASE_NOTES.md), [candidate details](docs/release-0.6.561.html), and the [GitHub Pages release archive](docs/releases.html). GitHub Actions build is pending; no local build or installation was performed.
+Latest published GitHub build: **0.6.553 — Fourier**. Release candidate **0.6.561 — Fourier** adds typed Windows access-token and privilege APIs, static token-operation evidence, and bounded runtime correlation with later process creation. Its app-facing changes are documented in [in-app release notes](RELEASE_NOTES.md), [candidate details](docs/release-0.6.561.html), and the [GitHub Pages release archive](docs/releases.html). GitHub Actions run [46321607022](https://github.com/ker0s3ner/Lens/actions/runs/46321607022) passed unit, smoke, golden-analysis, and Apple Silicon packaging; publication was skipped because PR #26 is a draft. No local build or installation was performed.
 
 The Linux large-file GitHub gate analyzed a 104,865,792-byte synthetic ELF with 128 MiB zero-fill in 4.624 seconds at 212.57 MiB peak RSS (384 MiB limit). This is one synthetic workload, not a broad performance guarantee.
 
@@ -67,7 +67,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-Built candidate **0.6.559** is estimated at **50.2% weighted IDA Pro capability coverage**, with an approximate **46.7–53.7% uncertainty range**. This source-based feature-coverage estimate clears the 50% mark provisionally; it is not a runtime-equivalence, reliability, or performance measurement. Broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. See the roadmap for the category breakdown and evidence.
+Built candidate **0.6.561** is estimated at **50.3% weighted IDA Pro feature coverage**, with an approximate **46.8–53.8% uncertainty range**. This source-based estimate clears the 50% feature-coverage mark provisionally; it is not a runtime-equivalence, reliability, or performance measurement. Broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
