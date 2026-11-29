@@ -192,6 +192,25 @@ fn primitive_name(p: pdb::PrimitiveType) -> String {
     }
 }
 
+fn pdb_pointer_type(underlying: &str) -> String {
+    let Some(args) = underlying.strip_prefix("fn(") else {
+        return format!("{underlying} *");
+    };
+    let mut nested = 0usize;
+    for (index, ch) in args.char_indices() {
+        match ch {
+            '(' => nested += 1,
+            ')' if nested > 0 => nested -= 1,
+            ')' => {
+                let Some(ret) = args[index + 1..].strip_prefix(" -> ") else { break };
+                return format!("{ret} (*)({})", &args[..index]);
+            }
+            _ => {}
+        }
+    }
+    format!("{underlying} *")
+}
+
 fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
     let mut ty = ty.trim();
     loop {
@@ -211,7 +230,7 @@ fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
         }
         break;
     }
-    if ty.ends_with('*') || ty.starts_with("fn(") { return Some(ptr); }
+    if ty.ends_with('*') || ty.starts_with("fn(") || ty.contains("(*") { return Some(ptr); }
     Some(match ty {
         "char" | "int8_t" | "uint8_t" | "bool" => 1,
         "short" | "int16_t" | "uint16_t" | "wchar_t" | "char16_t" => 2,
@@ -253,7 +272,7 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
         let Ok(data) = item.parse() else { continue };
         let name = match data {
             pdb::TypeData::Primitive(p) => primitive_name(p),
-            pdb::TypeData::Pointer(p) => format!("{} *", type_name(p.underlying_type, &out)),
+            pdb::TypeData::Pointer(p) => pdb_pointer_type(&type_name(p.underlying_type, &out)),
             pdb::TypeData::Modifier(m) => {
                 let mut ty = type_name(m.underlying_type, &out);
                 if m.volatile { ty = format!("volatile {ty}"); }
