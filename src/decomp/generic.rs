@@ -226,7 +226,17 @@ pub fn abi_for(arch: Arch) -> Abi {
             (n, 0, 13, (0..4).collect(), vec![0, 1, 2, 3, 12], (4..=11).chain([14]).collect())
         }
         Fam::Rv => (RV.map(String::from).to_vec(), 10, 2, (10..18).collect(), [1, 5, 6, 7, 28, 29, 30, 31].into_iter().chain(10..18).collect(), [8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27].to_vec()),
-        Fam::Mips => (MIPS.map(String::from).to_vec(), 2, 29, (4..8).collect(), (1..=15).chain([24, 25, 31]).collect(), (16..=23).chain([30]).collect()),
+        Fam::Mips => {
+            let mut n = MIPS.map(String::from).to_vec();
+            let args = if arch == Arch::Mips64 {
+                n[8..12].clone_from_slice(&["a4".into(), "a5".into(), "a6".into(), "a7".into()]);
+                n[12..16].clone_from_slice(&["t0".into(), "t1".into(), "t2".into(), "t3".into()]);
+                (4..12).collect()
+            } else {
+                (4..8).collect()
+            };
+            (n, 2, 29, args, (1..=15).chain([24, 25, 31]).collect(), (16..=23).chain([30]).collect())
+        }
         Fam::Ppc => {
             let mut n: Vec<String> = (0..32).map(|i| format!("r{i}")).collect();
             n[1] = "sp".into();
@@ -291,7 +301,10 @@ fn parse_reg(f: Fam, tok: &str) -> Option<R> {
                 return None;
             }
             let t = t.trim_start_matches('$');
-            MIPS.iter().position(|n| *n == t).map(|i| R { i: if i == 0 { ZERO } else { i as u8 }, w: native_width })
+            ABI.with(|abi| {
+                abi.borrow().as_ref().and_then(|a| a.names.iter().position(|n| n == t))
+                    .or_else(|| MIPS.iter().position(|n| *n == t))
+            }).map(|i| R { i: if i == 0 { ZERO } else { i as u8 }, w: native_width })
         }
         Fam::Ppc => num("r", 31).map(|i| R { i, w: native_width }),
         Fam::M68k => {

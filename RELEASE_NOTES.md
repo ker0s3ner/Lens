@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Model MIPS64's N64 eight-register argument convention and register aliases, while retaining MIPS32's four-register o32 convention for decompiler parameters and calls.
 - Correct MIPS and PowerPC decompiler stack-parameter numbering: stack home/linkage areas no longer get counted twice, so overflow parameters retain their ABI argument indices.
 - Lay out function flow graphs in a linear topological pass after classifying cycle edges across every CFG component, avoiding up to 200 full-edge relaxation scans; cull offscreen edges before painting and avoid a duplicate per-edge point allocation.
 - Recover return types through typed dereferenced function-pointer expressions, accept pointer-to-function-pointer declarators, and retain argument prototypes for explicitly cast dereferenced calls.
