@@ -2,6 +2,7 @@
 
 - Render PDB pointers to procedures as C function-pointer declarators, preserving pointer-valued return types and recognizing those declarations as pointer-sized fields.
 - Render PDB pointers to fixed arrays as C pointer-to-array declarators instead of invalid `T[N] *` spellings; retain pointer-sized field layout.
+- Parse PDB procedure signatures by balanced outer parentheses so nested callback parameter signatures remain intact.
 - Bound Mach-O chained-fixup blob, symbol, table, segment, page, and pointer offsets with checked arithmetic; decode bounded multi-start overflow arrays; skip malformed pages and prevent pointer chains from crossing page bounds.
 - Skip compressed chained-fixup symbol pools until decompression is supported instead of interpreting compressed bytes as symbol names.
 - Decode 32-bit chained-pointer imports with 4-byte reads, the format-specific bind bit, ordinal, next-field, and stride.

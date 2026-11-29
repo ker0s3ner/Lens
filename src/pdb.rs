@@ -192,20 +192,23 @@ fn primitive_name(p: pdb::PrimitiveType) -> String {
     }
 }
 
-fn pdb_pointer_type(underlying: &str) -> String {
-    if let Some(args) = underlying.strip_prefix("fn(") {
-        let mut nested = 0usize;
-        for (index, ch) in args.char_indices() {
-            match ch {
-                '(' => nested += 1,
-                ')' if nested > 0 => nested -= 1,
-                ')' => {
-                    let Some(ret) = args[index + 1..].strip_prefix(" -> ") else { break };
-                    return format!("{ret} (*)({})", &args[..index]);
-                }
-                _ => {}
-            }
+fn split_pdb_function_type(ty: &str) -> Option<(&str, &str)> {
+    let args = ty.strip_prefix("fn(")?;
+    let mut nested = 0usize;
+    for (index, ch) in args.char_indices() {
+        match ch {
+            '(' => nested += 1,
+            ')' if nested > 0 => nested -= 1,
+            ')' => return Some((&args[..index], args[index + 1..].strip_prefix(" -> ")?)),
+            _ => {}
         }
+    }
+    None
+}
+
+fn pdb_pointer_type(underlying: &str) -> String {
+    if let Some((args, ret)) = split_pdb_function_type(underlying) {
+        return format!("{ret} (*)({args})");
     }
     if let Some(open) = underlying.find('[') {
         return format!("{} (*){}", underlying[..open].trim_end(), &underlying[open..]);
@@ -332,7 +335,7 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
                 let signature = types.get(&data.type_index).cloned();
                 let result = (data.offset, data.name);
                 if let Some(sig) = signature {
-                    if let Some((args, ret)) = sig.strip_prefix("fn(").and_then(|s| s.split_once(") -> ")) {
+                    if let Some((args, ret)) = split_pdb_function_type(&sig) {
                         protos.push(format!("{ret} {}({args});", data.name));
                     }
                 }
