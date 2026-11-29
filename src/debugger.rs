@@ -968,6 +968,29 @@ struct RuntimeBehaviorSequence {
     apis: Vec<String>,
 }
 
+fn runtime_behavior_sequence_label(kind: &str) -> &'static str {
+    match kind {
+        "ordered_remote_allocation_write_protection_thread_control" => "Remote allocation, write, protection, then thread control",
+        "ordered_remote_allocation_write_thread_control" => "Remote allocation, write, then thread control",
+        "ordered_memory_write_protection_thread_control" => "Memory write, protection, then thread control",
+        "ordered_memory_write_then_thread_control" => "Memory write followed by thread control",
+        "ordered_data_write_then_process_execution" => "Data write followed by process execution",
+        "ordered_data_write_then_runtime_code_loading" => "Data write followed by runtime code loading",
+        "ordered_network_activity_then_process_execution" => "Network activity followed by process execution",
+        "ordered_network_activity_then_runtime_code_loading" => "Network activity followed by runtime code loading",
+        "ordered_network_file_write_then_process_execution" => "Network activity, file write, then process execution",
+        "ordered_data_read_crypto_file_mutation" => "Read API, crypto API, then file mutation (heuristic)",
+        "ordered_file_write_permission_change_then_process_execution" => "File write, permission change, then process execution",
+        "ordered_file_write_rename_then_process_execution" => "File write, rename, then process execution",
+        "ordered_image_unmap_replacement_context_resume" => "Image unmap, replacement, context update, then resume",
+        "ordered_process_discovery_then_targeted_control" => "Process discovery followed by targeted process control",
+        "ordered_registry_key_activity_then_value_write" => "Registry key activity followed by value write",
+        "ordered_service_create_then_start" => "Service creation followed by start",
+        "ordered_service_reconfigure_then_start" => "Service reconfiguration followed by start",
+        _ => "Observed ordered API activity",
+    }
+}
+
 fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequence> {
     let api_basename = |name: &str| {
         name.rsplit(['!', ':']).next().unwrap_or(name).to_ascii_lowercase()
@@ -1035,7 +1058,22 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     let is_file_write = |name: &str| {
         let name = api_basename(name);
         ["writefile", "writefileex", "ntwritefile", "zwwritefile", "fwrite", "fwrite_unlocked", "write", "pwrite", "pwrite64", "writev", "pwritev", "pwritev2"]
-            .iter().any(|api| has_api_variant(&name, api))
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
+    };
+    let is_data_read = |name: &str| {
+        let name = api_basename(name);
+        ["readfile", "ntreadfile", "zwreadfile", "fread", "fread_unlocked", "read", "pread", "pread64", "readv", "preadv", "preadv2"]
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
+    };
+    let is_file_removal = |name: &str| {
+        let name = api_basename(name);
+        ["deletefile", "ntdeletefile", "zwdeletefile", "unlink", "unlinkat", "remove", "truncate", "ftruncate", "setendoffile"]
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
+    };
+    let is_crypto_operation = |name: &str| {
+        let name = api_basename(name);
+        ["cryptencrypt", "bcryptencrypt", "ncryptencrypt", "evp_encrypt", "cccrypt", "cccryptor", "mbedtls_cipher_", "crypto_secretbox", "crypto_aead_", "gcry_cipher_encrypt"]
+            .iter().any(|api| name.starts_with(api))
     };
     let is_file_permission_change = |name: &str| {
         let name = api_basename(name);
@@ -1045,7 +1083,7 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     let is_file_rename = |name: &str| {
         let name = api_basename(name);
         ["rename", "renameat", "renameat2", "renamex_np", "movefile", "movefileex", "replacefile"]
-            .iter().any(|api| has_api_variant(&name, api))
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
     };
     let is_service_manager_open = |name: &str| {
         let name = api_basename(name);
@@ -1217,6 +1255,39 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             apis: vec![network.4.clone(), execution.4.clone()],
         });
 
+    }
+    // Read calls followed by crypto and a later file mutation are useful
+    // ransomware triage context. Generic reads can target non-file handles;
+    // the bounded API order does not prove a shared target or success.
+    for (mutation_index, mutation) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_file_write(&mutation.4) && !is_file_removal(&mutation.4) && !is_file_rename(&mutation.4) { continue; }
+        let start = mutation_index.saturating_sub(32);
+        let Some(crypto_index) = calls[start..mutation_index]
+            .iter()
+            .rposition(|call| is_crypto_operation(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let Some(read_index) = calls[start..crypto_index]
+            .iter()
+            .rposition(|call| is_data_read(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let read = &calls[read_index];
+        let crypto = &calls[crypto_index];
+        if mutation.0.saturating_sub(read.0) > 256 || mutation.0.saturating_sub(crypto.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_data_read_crypto_file_mutation",
+            first_step: read.0,
+            last_step: mutation.0,
+            first_pc: read.2,
+            last_pc: mutation.2,
+            first_call_site_pc: read.1,
+            last_call_site_pc: mutation.1,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![read.4.clone(), crypto.4.clone(), mutation.4.clone()],
+        });
     }
     // File staging followed by a permission change and execution is useful
     // cross-platform triage context. API order does not establish file identity
@@ -1468,10 +1539,17 @@ fn sequence_call_sites(sequence: &RuntimeBehaviorSequence, calls: &[RuntimeCall]
     sites
 }
 
+fn normalized_runtime_api_name(name: &str) -> String {
+    name.rsplit(['!', ':']).next().unwrap_or(name)
+        .trim_start_matches("__imp_").trim_start_matches("imp_").trim_start_matches('_')
+        .split('@').next().unwrap_or(name).to_ascii_lowercase()
+}
+
 fn signal_matches_callee(signal: &crate::detect::ThreatSignal, callee_name: &str) -> bool {
+    let callee = normalized_runtime_api_name(callee_name);
     signal.evidence.strip_prefix("imports:")
         .and_then(|evidence| evidence.split(';').next())
-        .map(|apis| apis.split(',').any(|api| callee_name.contains(api.trim())))
+        .map(|apis| apis.split(',').any(|api| normalized_runtime_api_name(api.trim()) == callee))
         .unwrap_or(false)
 }
 
@@ -2516,7 +2594,7 @@ impl LensApp {
                                             })
                                         })
                                         .collect::<Vec<_>>();
-                                    serde_json::json!({"kind": sequence.kind, "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "first_call_site_pc": sequence.first_call_site_pc, "last_call_site_pc": sequence.last_call_site_pc, "apis": sequence.apis, "call_sites": call_sites, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})
+                                    serde_json::json!({"kind": sequence.kind, "label": runtime_behavior_sequence_label(sequence.kind), "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "first_call_site_pc": sequence.first_call_site_pc, "last_call_site_pc": sequence.last_call_site_pc, "apis": sequence.apis, "call_sites": call_sites, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})
                                 }).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
@@ -2629,7 +2707,7 @@ impl LensApp {
                             }
                             ui.label(RichText::new("Ordered call-site evidence only; this does not establish that an operation succeeded or prove malware activity.").small().color(p.muted));
                             for sequence in behavior_sequences.iter().rev().take(8) {
-                                let label = format!("steps {}–{} · {} · call at {:016X}", sequence.first_step, sequence.last_step, sequence.apis.join(" → "), sequence.last_call_site_pc);
+                                let label = format!("{} · steps {}–{} · {} · call at {:016X}", runtime_behavior_sequence_label(sequence.kind), sequence.first_step, sequence.last_step, sequence.apis.join(" → "), sequence.last_call_site_pc);
                                 if ui.add(egui::Button::new(RichText::new(label).small().color(p.edge_not))).clicked() { goto = Some(sequence.last_call_site_pc); }
                                 let call_sites = sequence_call_sites(sequence, &runtime_calls);
                                 ui.horizontal_wrapped(|ui| {

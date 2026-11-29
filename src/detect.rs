@@ -324,6 +324,8 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     correlated_signal(&mut out, capabilities, "Processes", "File downloads", 2, "Process launch with download capability", "process-launch and download capabilities coexist");
     correlated_signal(&mut out, capabilities, "Filesystem permissions", "Processes", 2, "Permission changes with process APIs", "file-permission and process-related capabilities coexist; inspect ordered runtime calls and paths");
     correlated_signal(&mut out, capabilities, "File replacement", "Processes", 2, "File replacement with process APIs", "file-rename and process-related capabilities coexist; inspect ordered runtime calls and paths");
+    correlated_signal(&mut out, capabilities, "Cryptography", "Files", 1, "Cryptography with file activity", "cryptographic and file APIs coexist; this does not establish that file data was encrypted or modified");
+    correlated_signal(&mut out, capabilities, "Cryptography", "Data removal", 2, "Cryptography with file-removal capability", "cryptographic and file-removal APIs coexist; inspect matched call sites and runtime ordering, since import presence does not establish that data was encrypted or deleted");
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.name.cmp(&b.name)));
     out
 }
@@ -729,7 +731,10 @@ fn capabilities(names: &[&str]) -> Vec<Capability> {
             let clean = n.trim_start_matches('_');
             if keys.iter().any(|k| {
                 // short generic words must match exactly, longer ones by prefix / containment
-                if k.len() <= 6 {
+                if *cat == "Cryptography" {
+                    let clean = clean.to_ascii_lowercase();
+                    clean == k.to_ascii_lowercase() || clean.starts_with(&k.to_ascii_lowercase())
+                } else if k.len() <= 6 {
                     clean == *k || clean.trim_end_matches(['A', 'W']) == *k
                 } else {
                     clean.starts_with(k) || clean.contains(k)

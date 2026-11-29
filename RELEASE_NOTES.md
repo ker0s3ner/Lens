@@ -1,3 +1,36 @@
+# Lens 0.6.558 — Fourier
+
+Dense call graphs now render zoomed-out edges and arrowheads from shared meshes, cache shortened labels, and fall back safely when symbol demangling fails. Dynamic traces also flag a bounded read → crypto → file-mutation sequence as a heuristic, with linked call-site evidence. Static triage reports crypto imports alongside file activity or removal APIs and links those clues to their import call sites. API order does not prove a shared file, successful encryption, or malicious intent.
+
+- Batch zoomed-out call-graph edges into one mesh, reducing per-edge painter submissions on dense views.
+- Keep antialiased strokes when batching those zoomed-out graph edges.
+- Batch visible call-graph arrowheads into a shared mesh instead of allocating one polygon per edge.
+- Reserve edge-mesh storage only for the active zoom mode.
+- Precompute shortened call-graph labels when the graph is built, avoiding per-frame label allocation.
+- Fall back to the raw bounded symbol when demangling a call-graph name panics.
+- Recognize Windows `ReadFile` output and its supported A/W/Ex spellings in runtime traces.
+- Recognize `NtReadFile` and `ZwReadFile` as read stages.
+- Recognize POSIX `read`, `pread`, `readv`, and positional/vector variants as data-read stages.
+- Recognize Windows `CryptEncrypt`, `BCryptEncrypt`, and `NCryptEncrypt` families in runtime crypto stages.
+- Recognize OpenSSL EVP, CommonCrypto, mbed TLS, libsodium, and Libgcrypt crypto calls.
+- Treat observed file-write APIs as file-mutation stages.
+- Treat deletion, unlink, truncation, and end-of-file changes as file-mutation stages.
+- Treat rename and replacement APIs as file-mutation stages.
+- Highlight bounded read → crypto → file-mutation sequences in the dynamic trace.
+- Choose the nearest earlier crypto call and read call for each qualifying later mutation.
+- Limit sequence lookback to 32 observed API calls.
+- Reject sequences whose observed trace-step span exceeds 256 steps.
+- Retain the ordered API names, trace steps, and first/last call-site addresses for navigation and export.
+- Make each sequence button navigate to the final observed call site.
+- Show a readable behavior-pattern label alongside each sequence in the debugger.
+- Include the readable behavior-pattern label in dynamic-trace JSON exports.
+- Match runtime heuristic signals case-insensitively after removing module, import, and stdcall decoration.
+- Add a low-severity static clue when crypto and file APIs coexist in one binary.
+- Add a separate static clue when crypto and file-removal APIs coexist.
+- Link the new static crypto/file clues to bounded matching import call sites.
+
+GitHub Actions build pending on draft PR #26. No local build or installation was performed. The last built candidate, 0.6.557, has a source-based estimate of 49.9% weighted IDA Pro capability (approximate 46.4–53.4% uncertainty); 0.6.558 has not been built or scored.
+
 # Lens 0.6.557 — Fourier
 
 Live debugger events now preserve and interpret more bounded post-call output values. After an explicit step-over, Lens captures outputs from `CheckRemoteDebuggerPresent`, `GetExitCodeProcess`, and `GetExitCodeThread`, alongside the supported `Nt/ZwQueryInformationProcess` debug classes added in 0.6.556. Event outcomes distinguish debugger-presence results, debug-port/object/flags values, process/thread exit codes, and `STILL_ACTIVE`. Win32 BOOL and NTSTATUS rules gate reads separately; failed and pending calls do not trigger output reads.
@@ -23,7 +56,7 @@ Live debugger events now preserve and interpret more bounded post-call output va
 - Interpret a scalar only when the complete expected number of bytes was read.
 - Keep raw bytes and their interpretation with the originating event for event details and JSON/TSV export.
 
-Candidate checks are tracked on [draft PR #26](https://github.com/ker0s3ner/Lens/pull/26). No local build or installation was performed. The last scored candidate, 0.6.555, was estimated at 49.7% weighted IDA Pro capability (approximate 46.2–53.2% range); 0.6.557 has not yet been re-scored.
+Candidate checks are tracked on [draft PR #26](https://github.com/ker0s3ner/Lens/pull/26). No local build or installation was performed. The source-based re-audit of built candidate 0.6.557 estimates 49.9% weighted IDA Pro capability (approximate 46.4–53.4% range). The 50% target remains unmet; this estimate measures feature coverage, not runtime equivalence or reliability.
 
 # Lens 0.6.556 — Fourier
 

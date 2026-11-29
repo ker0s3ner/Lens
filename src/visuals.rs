@@ -880,6 +880,18 @@ impl LensApp {
         // allocating curve points for edges whose endpoints are both far
         // outside the viewport; this keeps panning/zooming responsive.
         let edge_view = area.expand(8.0 * z.max(1.0));
+        let mut simple_edge_mesh = egui::epaint::Mesh::default();
+        if z < CALL_GRAPH_SIMPLE_EDGE_ZOOM {
+            simple_edge_mesh.reserve_vertices(edges.len() * 8);
+            simple_edge_mesh.reserve_triangles(edges.len() * 6);
+        }
+        // Arrowheads share a single mesh instead of allocating and submitting
+        // one polygon shape per edge on every repaint of a dense graph.
+        let mut arrow_mesh = egui::epaint::Mesh::default();
+        if z >= CALL_GRAPH_SIMPLE_EDGE_ZOOM {
+            arrow_mesh.reserve_vertices(edges.len() * 3);
+            arrow_mesh.reserve_triangles(edges.len());
+        }
         // edges
         for edge in edges {
             if edge.from >= nodes.len() || edge.to >= nodes.len() { continue; }
@@ -891,7 +903,28 @@ impl LensApp {
             let edge_stroke = Stroke::new(if hot { 2.0 } else { 1.2 }, col);
             let [s, c1, c2, e] = edge.points.map(transform);
             if z < CALL_GRAPH_SIMPLE_EDGE_ZOOM {
-                painter.line_segment([s, e], edge_stroke);
+                let delta = e - s;
+                let direction = if delta.length_sq() > f32::EPSILON { delta.normalized() } else { vec2(1.0, 0.0) };
+                let normal = vec2(-direction.y, direction.x);
+                let half_width = edge_stroke.width * 0.5;
+                let inner = normal * half_width;
+                let outer = normal * (half_width + 1.0);
+                let base = simple_edge_mesh.vertices.len() as u32;
+                simple_edge_mesh.colored_vertex(s + outer, col);
+                simple_edge_mesh.colored_vertex(s + inner, col);
+                simple_edge_mesh.colored_vertex(s - inner, col);
+                simple_edge_mesh.colored_vertex(s - outer, Color32::TRANSPARENT);
+                simple_edge_mesh.colored_vertex(e + outer, col);
+                simple_edge_mesh.colored_vertex(e + inner, col);
+                simple_edge_mesh.colored_vertex(e - inner, col);
+                simple_edge_mesh.colored_vertex(e - outer, Color32::TRANSPARENT);
+                for triangle in [
+                    [base, base + 1, base + 4], [base + 4, base + 1, base + 5],
+                    [base + 1, base + 2, base + 5], [base + 5, base + 2, base + 6],
+                    [base + 2, base + 3, base + 6], [base + 6, base + 3, base + 7],
+                ] {
+                    simple_edge_mesh.add_triangle(triangle[0], triangle[1], triangle[2]);
+                }
                 continue;
             }
             painter.add(egui::Shape::CubicBezier(egui::epaint::CubicBezierShape::from_points_stroke(
@@ -903,7 +936,17 @@ impl LensApp {
             let nrm = vec2(-dir.y, dir.x);
             let tip_a = e - dir * sz + nrm * sz * 0.5;
             let tip_b = e - dir * sz - nrm * sz * 0.5;
-            painter.add(egui::Shape::convex_polygon(vec![e, tip_a, tip_b], col, Stroke::NONE));
+            let base = arrow_mesh.vertices.len() as u32;
+            arrow_mesh.colored_vertex(e, col);
+            arrow_mesh.colored_vertex(tip_a, col);
+            arrow_mesh.colored_vertex(tip_b, col);
+            arrow_mesh.add_triangle(base, base + 1, base + 2);
+        }
+        if !simple_edge_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(simple_edge_mesh));
+        }
+        if !arrow_mesh.is_empty() {
+            painter.add(egui::Shape::mesh(arrow_mesh));
         }
         // nodes
         let mut goto = None;
@@ -917,8 +960,7 @@ impl LensApp {
             painter.rect(r, 8.0 * z, if n.layer == 0 { p.accent_soft } else { p.block_bg }, Stroke::new(if n.layer == 0 || hovered == Some(i) { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
             if z >= 0.5 {
                 let fcol = if is_import { p.import_name } else { p.func_name };
-                let name = trunc(&n.name, 27);
-                painter.text(r.left_top() + vec2(9.0, 6.0) * z, Align2::LEFT_TOP, name, FontId::monospace(12.5 * z), fcol);
+                painter.text(r.left_top() + vec2(9.0, 6.0) * z, Align2::LEFT_TOP, &n.label, FontId::monospace(12.5 * z), fcol);
             }
             if z >= 0.75 {
                 painter.text(r.left_bottom() + vec2(9.0, -5.0) * z, Align2::LEFT_BOTTOM, &n.sub, FontId::proportional(10.5 * z), p.muted);
@@ -1203,6 +1245,7 @@ pub struct CNode {
     pub layer: i32,
     pub y: f32,
     pub name: String,
+    label: String,
     pub sub: String,
     pub import: bool,
     pub noreturn: bool,
@@ -1225,7 +1268,9 @@ fn callgraph_symbol(l: &Loaded, address: u64) -> String {
         if name.len() > CALL_GRAPH_MAX_SYMBOL_BYTES {
             trunc(name, 96)
         } else {
-            trunc(&display_symbol(name), 96)
+            let displayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| display_symbol(name)))
+                .unwrap_or_else(|_| name.to_string());
+            trunc(&displayed, 96)
         }
     }).unwrap_or_else(|| format!("{address:X}"))
 }
@@ -1287,6 +1332,7 @@ pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Ve
     let mk = |addr: u64, layer: i32| -> CNode {
         let f = l.an.functions.get(&addr);
         let name = callgraph_symbol(l, addr);
+        let label = trunc(&name, 27);
         let import = f.map(|f| f.kind == FuncKind::Import).unwrap_or(true);
         let mut sub = match f {
             Some(f) if f.kind == FuncKind::Normal => format!("{:X} · {} bytes · {} blocks", addr, f.size(), f.blocks.len()),
@@ -1298,7 +1344,7 @@ pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Ve
             sub.push_str(&format!(" · thunk → {target_name}"));
         }
         sub = trunc(&sub, 192);
-        CNode { addr, layer, y: 0.0, name, sub, import, noreturn: f.map(|f| f.noreturn).unwrap_or(false) }
+        CNode { addr, layer, y: 0.0, name, label, sub, import, noreturn: f.map(|f| f.noreturn).unwrap_or(false) }
     };
     let mut nodes = Vec::with_capacity(CALL_GRAPH_MAX_NODES);
     let mut nodes_truncated = false;

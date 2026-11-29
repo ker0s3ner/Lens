@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.553 — Fourier**. Release candidate **0.6.557 — Fourier** expands dynamic call review to capture and interpret `CheckRemoteDebuggerPresent` output, process/thread exit codes, and selected `Nt/ZwQueryInformationProcess` debug values after an explicitly stepped-over successful call. It builds on 0.6.556's background manual re-analysis and 0.6.555's cross-architecture control-flow improvements. The 0.6.556 GitHub candidate passed unit, smoke, golden-analysis, and Apple Silicon packaging gates; 0.6.557 is tracked on [draft PR #26](https://github.com/ker0s3ner/Lens/pull/26), built only by GitHub Actions, and is not a published release. The 0.6.554 candidate added eBPF ELF/BTF analysis, Unicode string decoding, debug locals, data watchpoints, improved array/loop recovery, malware-triage callsites, and shared file-backed sections. See [published GitHub releases](https://github.com/ker0s3ner/Lens/releases), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). No local build or installation was performed.
+Latest published GitHub build: **0.6.553 — Fourier**. Release candidate **0.6.558 — Fourier** batches dense call-graph rendering and adds bounded crypto/file activity triage to static and dynamic analysis. Its 26 app-facing changes are documented in [in-app release notes](RELEASE_NOTES.md), [candidate details](docs/release-0.6.558.html), and the [GitHub Pages release archive](docs/releases.html); the GitHub Actions build is pending on [draft PR #26](https://github.com/ker0s3ner/Lens/pull/26). No local build or installation was performed.
 
 The Linux large-file GitHub gate analyzed a 104,865,792-byte synthetic ELF with 128 MiB zero-fill in 4.624 seconds at 212.57 MiB peak RSS (384 MiB limit). This is one synthetic workload, not a broad performance guarantee.
 
@@ -67,7 +67,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The last scored candidate, **0.6.555**, was estimated at **49.7% weighted IDA Pro capability coverage**, with an approximate **46.2–53.2% uncertainty range**. Candidate **0.6.556 passed its GitHub build gates but has not been re-scored; 0.6.557 has not yet been built or scored**. The estimate does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. It estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The last built candidate, **0.6.557**, is estimated at **49.9% weighted IDA Pro capability coverage**, with an approximate **46.4–53.4% uncertainty range**. Candidate **0.6.558 is not yet built or scored**. The estimate is feature coverage, not runtime equivalence, reliability, or performance; broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
