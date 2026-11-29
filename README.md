@@ -2,9 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.542 — Fourier**. Lens now validates complete ELF, PE, and Mach-O file-backed ranges, skips malformed segments and metadata with bounded diagnostics, and avoids silently analyzing truncated section contents. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.542), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `bbe3439766fc2dfd10ba168c79a2122f43a1a92a3f314ef07790703b0b28ce00`. No local app build or installation was performed.
+Latest published GitHub build: **0.6.543 — Fourier**. Conditional pointer typing now retains compatible pointee qualifiers; debugger watches, displayed results, and console history have explicit bounds. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.543), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed the unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon build, and release gates. Artifact SHA-256: 4fdd000af6d2cba2c790f003875c1ae77c6d211f9423fafcfa0fdfd58bac88dd. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
+
+0.6.543 improves conditional pointer type recovery and bounds debugger watch evaluation and console history.
 
 0.6.542 improves loader range validation and malformed-file diagnostics across ELF, PE, and Mach-O.
 
@@ -45,7 +47,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-A manual source re-audit through **0.6.542 estimates 46.2% weighted IDA Pro capability coverage**, with a **42.6–49.6% uncertainty range**. This is up from 46.1% through 0.6.541, reflecting stronger malformed-input handling across native executable formats. The score estimates feature coverage, not runtime accuracy, reliability, or performance. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
+A manual source re-audit through **0.6.543 estimates 46.5% weighted IDA Pro capability coverage**, with a **42.9–49.9% uncertainty range**. The estimate credits the new conditional pointer typing and bounded debugger state while leaving the 50% goal unmet. This estimates feature coverage, not runtime accuracy, reliability, or performance. Decompiler/type reconstruction, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
