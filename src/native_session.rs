@@ -540,6 +540,53 @@ fn linux_detach_all(
 }
 
 #[cfg(target_os = "linux")]
+fn linux_stop_all_for_detach(
+    tgid: libc::pid_t,
+    tids: &mut Vec<libc::pid_t>,
+    stopped: &mut std::collections::HashSet<libc::pid_t>,
+) -> io::Result<()> {
+    if unsafe { libc::kill(tgid, libc::SIGSTOP) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    let mut index = 0;
+    while index < tids.len() {
+        let tid = tids[index];
+        if stopped.contains(&tid) {
+            index += 1;
+            continue;
+        }
+        match linux_wait_stopped(tid) {
+            Ok(Some(status)) => {
+                stopped.insert(tid);
+                let event = ((status as u32) >> 16) as libc::c_int;
+                if event == libc::PTRACE_EVENT_CLONE {
+                    let child = linux_clone_child(tid)?;
+                    if child > 1 && !tids.contains(&child) {
+                        tids.push(child);
+                    }
+                }
+                index += 1;
+            }
+            Ok(None) => {
+                tids.remove(index);
+                stopped.remove(&tid);
+            }
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::ESRCH) | Some(libc::ECHILD)) =>
+            {
+                tids.remove(index);
+                stopped.remove(&tid);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
     use std::collections::HashSet;
     use std::io::BufWriter;
@@ -824,7 +871,7 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
             }
         } else if count == 0 {
             if running {
-                let _ = unsafe { libc::kill(tgid, libc::SIGSTOP) };
+                let _ = linux_stop_all_for_detach(tgid, &mut tids, &mut stopped);
             }
             let _ = linux_detach_all(&tids, focus, 0);
             let _ = send(&mut output, "DETACHED");
