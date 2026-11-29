@@ -72,9 +72,21 @@ struct NativeSession {
 enum AttachEvent {
     Stopped(libc::c_int),
     Registers(Vec<(String, u64)>),
-    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     Memory(u64, Vec<u8>),
-    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     MemoryError(u64, String),
     Exited(i32),
     Detached,
@@ -137,22 +149,43 @@ fn trace_detach(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 
 fn parse_attach_event(line: &str) -> Option<AttachEvent> {
     let line = line.trim_end_matches(['\r', '\n']);
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     ))]
     if let Some(registers) = parse_native_registers(line) {
         return Some(AttachEvent::Registers(registers));
     }
-    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     if let Some((address, bytes)) = parse_native_memory(line) {
         return Some(AttachEvent::Memory(address, bytes));
     }
-    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     if let Some((address, code)) = parse_native_memory_error(line) {
         return Some(AttachEvent::MemoryError(address, code));
     }
-    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     if let Some((address, message)) = parse_native_memory_error_text(line) {
         return Some(AttachEvent::MemoryError(address, message));
     }
@@ -214,9 +247,12 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
         if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
             return 1;
         }
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         let _ = send_native_registers(pid, &mut output);
     } else {
@@ -255,7 +291,13 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                     .and_then(|value| value.parse::<libc::c_int>().ok())
                     .unwrap_or(0);
                 match action {
-                    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    ))]
                     "READ" => {
                         let address = argument.and_then(|value| {
                             u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
@@ -276,8 +318,12 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                             if let Some(code) = error.raw_os_error() {
                                 let _ = send(&mut output, &format!("MEMERR {address:016x} {code}"));
                             } else {
-                                let message = error.to_string().replace('\r', " ").replace('\n', " ");
-                                let _ = send(&mut output, &format!("MEMERRTXT {address:016x} {message}"));
+                                let message =
+                                    error.to_string().replace('\r', " ").replace('\n', " ");
+                                let _ = send(
+                                    &mut output,
+                                    &format!("MEMERRTXT {address:016x} {message}"),
+                                );
                             }
                         }
                     }
@@ -386,9 +432,12 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                     if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
                         return 1;
                     }
-                    #[cfg(all(
-                        target_os = "linux",
-                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
                     ))]
                     let _ = send_native_registers(pid, &mut output);
                 } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
@@ -1267,9 +1316,12 @@ fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
     Ok(values)
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 fn send_native_registers(pid: libc::pid_t, output: &mut impl Write) -> io::Result<()> {
     let registers = read_native_registers(pid)?;
@@ -1281,9 +1333,12 @@ fn send_native_registers(pid: libc::pid_t, output: &mut impl Write) -> io::Resul
     output.flush()
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 ))]
 fn parse_native_registers(line: &str) -> Option<Vec<(String, u64)>> {
     let payload = line.trim().strip_prefix("REGS ")?;
@@ -1343,6 +1398,133 @@ extern "C" {
         out_size: *mut u64,
     ) -> libc::kern_return_t;
     fn mach_port_deallocate(task: libc::task_t, name: libc::mach_port_t) -> libc::kern_return_t;
+    fn task_threads(
+        target_task: libc::task_t,
+        threads: *mut *mut libc::mach_port_t,
+        count: *mut u32,
+    ) -> i32;
+    fn thread_get_state(
+        thread: libc::thread_act_t,
+        flavor: i32,
+        state: *mut u32,
+        count: *mut u32,
+    ) -> i32;
+    fn vm_deallocate(target_task: libc::task_t, address: u64, size: u64) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
+    let host = unsafe { libc::mach_task_self() };
+    let mut task = 0;
+    let status = unsafe { libc::task_for_pid(host, pid, &mut task) };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "task_for_pid could not obtain the target task port (Mach status 0x{status:x})"
+        )));
+    }
+
+    let mut threads = std::ptr::null_mut();
+    let mut thread_count = 0_u32;
+    let status = unsafe { task_threads(task, &mut threads, &mut thread_count) };
+    if status != 0 {
+        unsafe {
+            mach_port_deallocate(host, task);
+        }
+        return Err(io::Error::other(format!(
+            "task_threads failed (Mach status 0x{status:x})"
+        )));
+    }
+    if threads.is_null() || thread_count == 0 {
+        if !threads.is_null() {
+            unsafe {
+                vm_deallocate(host, threads as usize as u64, 0);
+            }
+        }
+        unsafe {
+            mach_port_deallocate(host, task);
+        }
+        return Err(io::Error::other("target task has no readable threads"));
+    }
+
+    let thread = unsafe { *threads };
+    let mut raw = [0_u64; 40];
+    #[cfg(target_arch = "aarch64")]
+    let (flavor, state_words) = (6, 68_u32); // ARM_THREAD_STATE64
+    #[cfg(target_arch = "x86_64")]
+    let (flavor, state_words) = (4, 42_u32); // x86_THREAD_STATE64
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let (flavor, state_words) = {
+        let _ = (&mut raw, thread);
+        unsafe {
+            for index in 0..thread_count {
+                mach_port_deallocate(host, *threads.add(index as usize));
+            }
+            vm_deallocate(
+                host,
+                threads as usize as u64,
+                thread_count as u64 * std::mem::size_of::<libc::mach_port_t>() as u64,
+            );
+            mach_port_deallocate(host, task);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native register snapshots support macOS x86_64 and AArch64",
+        ));
+    };
+    let mut count = state_words;
+    let state_status =
+        unsafe { thread_get_state(thread, flavor, raw.as_mut_ptr().cast::<u32>(), &mut count) };
+
+    unsafe {
+        for index in 0..thread_count {
+            mach_port_deallocate(host, *threads.add(index as usize));
+        }
+        vm_deallocate(
+            host,
+            threads as usize as u64,
+            thread_count as u64 * std::mem::size_of::<libc::mach_port_t>() as u64,
+        );
+        mach_port_deallocate(host, task);
+    }
+    if state_status != 0 {
+        return Err(io::Error::other(format!(
+            "thread_get_state failed (Mach status 0x{state_status:x})"
+        )));
+    }
+    if count < state_words {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Mach returned a short thread-state record",
+        ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let registers = {
+        let names = [
+            "rax", "rbx", "rcx", "rdx", "rdi", "rsi", "rbp", "rsp", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15", "rip", "rflags", "cs", "fs", "gs",
+        ];
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.to_string(), raw[index]))
+            .collect()
+    };
+    #[cfg(target_arch = "aarch64")]
+    let registers = {
+        let mut values = (0..29)
+            .map(|index| (format!("x{index}"), raw[index]))
+            .collect::<Vec<_>>();
+        values.extend([
+            ("fp".into(), raw[29]),
+            ("lr".into(), raw[30]),
+            ("sp".into(), raw[31]),
+            ("pc".into(), raw[32]),
+            ("cpsr".into(), raw[33] as u32 as u64),
+        ]);
+        values
+    };
+    Ok(registers)
 }
 
 #[cfg(target_os = "macos")]
@@ -1371,7 +1553,9 @@ fn read_native_memory(pid: libc::pid_t, address: u64, length: usize) -> io::Resu
             &mut copied,
         )
     };
-    unsafe { mach_port_deallocate(libc::mach_task_self(), task); }
+    unsafe {
+        mach_port_deallocate(libc::mach_task_self(), task);
+    }
     if status != 0 {
         return Err(io::Error::other(format!(
             "mach_vm_read_overwrite failed (Mach status 0x{status:x})"
@@ -1381,7 +1565,13 @@ fn read_native_memory(pid: libc::pid_t, address: u64, length: usize) -> io::Resu
     Ok(bytes)
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 fn send_native_memory(pid: libc::pid_t, address: u64, output: &mut impl Write) -> io::Result<()> {
     let bytes = read_native_memory(pid, address, 128)?;
     write!(output, "MEM {address:016x} ")?;
@@ -1392,7 +1582,13 @@ fn send_native_memory(pid: libc::pid_t, address: u64, output: &mut impl Write) -
     output.flush()
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 fn parse_native_memory(line: &str) -> Option<(u64, Vec<u8>)> {
     let payload = line.strip_prefix("MEM ")?;
     let (address, encoded) = payload.split_once(' ')?;
@@ -1410,14 +1606,29 @@ fn parse_native_memory(line: &str) -> Option<(u64, Vec<u8>)> {
     Some((address, bytes))
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 fn parse_native_memory_error(line: &str) -> Option<(u64, String)> {
     let payload = line.strip_prefix("MEMERR ")?;
     let (address, code) = payload.split_once(' ')?;
-    Some((u64::from_str_radix(address, 16).ok()?, io::Error::from_raw_os_error(code.parse().ok()?).to_string()))
+    Some((
+        u64::from_str_radix(address, 16).ok()?,
+        io::Error::from_raw_os_error(code.parse().ok()?).to_string(),
+    ))
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 fn parse_native_memory_error_text(line: &str) -> Option<(u64, String)> {
     let payload = line.strip_prefix("MEMERRTXT ")?;
     let (address, message) = payload.split_once(' ')?;
@@ -1469,9 +1680,12 @@ impl NativeSession {
         self.memory_snapshot = None;
         self.memory_error = None;
         self.memory_pending = false;
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))]
         if !self.attached {
             self.native_registers = read_native_registers(self.pid).unwrap_or_default();
@@ -1662,7 +1876,13 @@ impl NativeSession {
                     "attach helper returned registers before its initial stop",
                 ));
             }
-            #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
             AttachEvent::Memory(_, _) | AttachEvent::MemoryError(_, _) => {
                 let _ = helper.kill();
                 let _ = helper.wait();
@@ -1897,18 +2117,42 @@ impl NativeSession {
             let mut detached = false;
             let mut helper_error = None;
             let mut registers = None;
-            #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
             let mut memory = None;
-            #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
             let mut memory_error = None;
             if let Some(events) = &self.attach_events {
                 loop {
                     match events.try_recv() {
                         Ok(AttachEvent::Stopped(signal)) => stopped = Some(signal),
                         Ok(AttachEvent::Registers(snapshot)) => registers = Some(snapshot),
-                        #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
+                        ))]
                         Ok(AttachEvent::Memory(address, bytes)) => memory = Some((address, bytes)),
-                        #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
+                        ))]
                         Ok(AttachEvent::MemoryError(address, code)) => {
                             memory_error = Some((address, code))
                         }
@@ -1975,7 +2219,13 @@ impl NativeSession {
             } else if let Some(snapshot) = registers {
                 self.native_registers = snapshot;
             }
-            #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
             if let Some((address, bytes)) = memory {
                 if stopped.is_none() && self.state == State::Paused {
                     self.memory_snapshot = Some((address, bytes));
@@ -1983,7 +2233,13 @@ impl NativeSession {
                     self.memory_pending = false;
                 }
             }
-            #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
             if let Some((address, code)) = memory_error {
                 if stopped.is_none() && self.state == State::Paused {
                     self.memory_snapshot = None;
@@ -2164,7 +2420,13 @@ impl NativeSession {
             })
     }
 
-    #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
     fn read_memory(&mut self, address: u64) -> io::Result<()> {
         self.poll()?;
         if self.state != State::Paused {
@@ -2435,10 +2697,14 @@ impl LensApp {
         });
         if !session.native_registers.is_empty() {
             ui.horizontal(|ui| {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 ui.label("General registers · Linux x86_64");
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 ui.label("General registers · Linux AArch64");
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                ui.label("General registers · macOS x86_64");
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                ui.label("General registers · macOS AArch64");
                 if ui.small_button("Copy registers").clicked() {
                     ui.ctx().copy_text(
                         session
@@ -2467,7 +2733,13 @@ impl LensApp {
                     }
                 });
         }
-        #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
         {
             if self.native_debugger.memory_address.is_empty() {
                 let instruction_pointer = if cfg!(target_arch = "aarch64") {
