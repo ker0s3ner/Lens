@@ -228,6 +228,39 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, k
                 }
             }
         }
+        if let Some(open_bracket) = decl.find('[') {
+            let prefix = decl[..open_bracket].trim();
+            let words: Vec<&str> = prefix.split_whitespace().collect();
+            let raw_alias = words.last().copied().unwrap_or("");
+            let alias_name = raw_alias.trim_start_matches('*');
+            if words.len() < 2 || !valid_ident(alias_name) {
+                return Err(format!("Can't read the array typedef `{decl}`"));
+            }
+            let pointer_depth = raw_alias.chars().take_while(|c| *c == '*').count();
+            let mut element_type = words[..words.len() - 1].join(" ");
+            element_type.push_str(&"*".repeat(pointer_depth));
+            let mut rest = &decl[open_bracket..];
+            let mut extents = Vec::new();
+            while let Some(after_open) = rest.strip_prefix('[') {
+                let Some((extent, after_close)) = after_open.split_once(']') else {
+                    return Err(format!("Missing closing bracket in array typedef `{decl}`"));
+                };
+                let count = extent.trim().parse::<u32>().ok().filter(|n| *n > 0)
+                    .ok_or(format!("Unsupported array size in typedef `{decl}`"))?;
+                extents.push(count);
+                rest = after_close.trim_start();
+            }
+            if !rest.is_empty() || extents.is_empty() {
+                return Err(format!("Unsupported array declarator `{decl}`"));
+            }
+            let (element_size, element_align) = size_align(&element_type, ptr, long_size, wchar_size, known)
+                .ok_or(format!("Unknown array element type `{element_type}`"))?;
+            let count = extents.iter().try_fold(1u32, |total, extent| total.checked_mul(*extent))
+                .ok_or("Array typedef size overflows")?;
+            let size = element_size.checked_mul(count).ok_or("Array typedef size overflows")?;
+            let target = format!("{}{}", element_type, extents.iter().map(|n| format!("[{n}]")).collect::<String>());
+            return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size, alignment: element_align, long_size, wchar_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(target) });
+        }
         let words: Vec<&str> = decl.split_whitespace().collect();
         if words.len() < 2 { return Err("A typedef needs a type and an alias name".into()); }
         let alias_name = words.last().unwrap().trim_matches('*');
