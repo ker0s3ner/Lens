@@ -819,6 +819,16 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         let name = api_basename(name);
         ["startservice"].iter().any(|api| has_api_variant(&name, api))
     };
+    let is_registry_key_open = |name: &str| {
+        let name = api_basename(name);
+        ["regopenkey", "regcreatekey", "ntopenkey", "ntcreatekey"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_registry_value_write = |name: &str| {
+        let name = api_basename(name);
+        ["regsetvalue", "ntsetvaluekey"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
     let execution_kind = |name: &str| {
         let name = api_basename(name);
         if matches!(name.as_str(), "execl" | "execle" | "execlp" | "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "posix_spawn" | "posix_spawnp" | "system" | "popen")
@@ -1010,6 +1020,31 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             } else {
                 vec![stage.4.clone(), start_call.4.clone()]
             },
+        });
+    }
+    // Registry-key activity followed by a value write is useful review
+    // context; without captured key/value arguments it does not identify a
+    // persistence location or prove that the write succeeded.
+    for (write_index, write_call) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_registry_value_write(&write_call.4) { continue; }
+        let search_start = write_index.saturating_sub(32);
+        let Some(key_index) = calls[search_start..write_index]
+            .iter()
+            .rposition(|call| is_registry_key_open(&call.4))
+            .map(|offset| search_start + offset)
+        else { continue };
+        let key_open = &calls[key_index];
+        if write_call.0.saturating_sub(key_open.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_registry_key_activity_then_value_write",
+            first_step: key_open.0,
+            last_step: write_call.0,
+            first_pc: key_open.2,
+            last_pc: write_call.2,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![key_open.4.clone(), write_call.4.clone()],
         });
     }
     // This ordered API pattern is useful when triaging process hollowing, but
