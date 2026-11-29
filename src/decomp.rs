@@ -1848,8 +1848,12 @@ pub struct Abi {
     pub names: Vec<String>,
     pub word_bytes: u8,
     pub ret: u8,
+    pub integer_ret: u8,
     pub sp: u8,
     pub args: Vec<u8>,
+    pub float_args: Vec<u8>,
+    pub hard_float: bool,
+    pub float_abi: u8,
     pub caller_saved: Vec<u8>,
     pub callee_saved: Vec<u8>,
     pub x86: bool,
@@ -1867,7 +1871,13 @@ fn abi_sp() -> u8 {
 }
 fn reg_by_name(n: &str) -> Option<u8> {
     ABI.with(|a| match a.borrow().as_ref() {
-        Some(x) if !x.x86 => x.names.iter().position(|g| g == n).map(|i| i as u8),
+        Some(x) if !x.x86 => {
+            if let Some(i) = n.strip_prefix('f').and_then(|v| v.parse::<u8>().ok()).filter(|i| *i < 32) {
+                Some(64 + i)
+            } else {
+                x.names.iter().position(|g| g == n).map(|i| i as u8)
+            }
+        }
         _ => GPR.iter().position(|g| *g == n).map(|i| i as u8),
     })
 }
@@ -3841,9 +3851,24 @@ fn decompile_inner(
 ) -> Decompiled {
     let word: i64 = if bin.bitness() == 64 { 8 } else { 4 };
     let x86 = bin.arch.is_x86();
-    ABI.with(|a| *a.borrow_mut() = Some(if x86 { Abi { names: vec![], word_bytes: (bin.arch.bits() / 8) as u8, ret: RAX, sp: RSP, args: vec![], caller_saved: vec![], callee_saved: vec![], x86: true } } else { generic::abi_for(bin.arch) }));
+    ABI.with(|a| *a.borrow_mut() = Some(if x86 { Abi { names: vec![], word_bytes: (bin.arch.bits() / 8) as u8, ret: RAX, integer_ret: RAX, sp: RSP, args: vec![], float_args: vec![], hard_float: false, float_abi: 0, caller_saved: vec![], callee_saved: vec![], x86: true } } else { generic::abi_for(bin.arch) }));
     let mut dc = Dc { bin, an, names, conv, word, fp: false, locals: BTreeMap::new(), stack_args: BTreeSet::new(), tmp: 0, dem: Default::default(), spills: BTreeSet::new(), enum_constants };
     let name = names.get(&f.start).map(|n| display_symbol(&n.0)).unwrap_or_else(|| format!("sub_{:X}", f.start));
+    let own_proto = crate::protos::find(&name);
+    if matches!(bin.arch, crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64) {
+        ABI.with(|slot| {
+            if let Some(abi) = slot.borrow_mut().as_mut() {
+                abi.float_abi = bin.riscv_float_abi;
+                abi.hard_float = abi.float_abi != 0;
+                if abi.hard_float {
+                    abi.float_args = (74..82).collect(); // fa0–fa7
+                    if own_proto.as_ref().is_some_and(|p| generic::float_abi_supports_type(abi.float_abi, &p.ret)) {
+                        abi.ret = 74; // fa0
+                    }
+                }
+            }
+        });
+    }
     if f.blocks.is_empty() {
         return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }], return_type: None };
     }
@@ -4005,7 +4030,18 @@ fn decompile_inner(
     }
     // parameters
     let mut rename: HashMap<String, String> = HashMap::new();
-    let arg_regs: Vec<String> = if x86 { conv.arg_regs().iter().map(|s| s.to_string()).collect() } else { ABI.with(|a| a.borrow().as_ref().map(|x| x.args.iter().map(|i| x.names[*i as usize].clone()).collect()).unwrap_or_default()) };
+    let arg_regs: Vec<String> = if x86 { conv.arg_regs().iter().map(|s| s.to_string()).collect() } else {
+        ABI.with(|a| a.borrow().as_ref().map(|abi| {
+            if abi.hard_float {
+                if let Some(proto) = &own_proto {
+                    return generic::typed_argument_registers(abi, &proto.params).into_iter()
+                        .map(|r| r.map(|i| if (64..96).contains(&i) { format!("f{}", i - 64) } else { abi.names[i as usize].clone() }).unwrap_or_default())
+                        .collect();
+                }
+            }
+            abi.args.iter().map(|i| abi.names[*i as usize].clone()).collect()
+        }).unwrap_or_default())
+    };
     let mut nparams = 0;
     for (k, r) in arg_regs.iter().enumerate() {
         let i = reg_by_name(r.as_str()).unwrap_or(255);
@@ -4192,7 +4228,6 @@ fn decompile_inner(
     }
 
     // emit (twice: the first run finds which blocks are jump targets, the second prints their labels)
-    let own_proto = crate::protos::find(&name);
     let mut type_seeds = HashMap::<String, String>::new();
     if let Some(proto) = &own_proto {
         for (index, (ty, _)) in proto.params.iter().enumerate() {

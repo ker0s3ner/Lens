@@ -35,6 +35,39 @@ pub(super) fn rv_float_register_index(name: &str) -> Option<u8> {
     }
 }
 
+fn float_abi_type_width(ty: &str) -> Option<u16> {
+    let ty = ty.split_whitespace().filter(|part| !matches!(*part, "const" | "volatile" | "restrict")).collect::<Vec<_>>().join(" ");
+    if ty.contains('*') { return None; }
+    match ty.as_str() {
+        "float" | "_Float32" => Some(32),
+        "double" | "_Float64" => Some(64),
+        "long double" | "_Float128" => Some(128),
+        _ => None,
+    }
+}
+
+pub(super) fn float_abi_supports_type(float_abi: u8, ty: &str) -> bool {
+    let Some(width) = float_abi_type_width(ty) else { return false; };
+    width <= match float_abi & 0x6 { 0x2 => 32, 0x4 => 64, 0x6 => 128, _ => 0 }
+}
+
+pub(super) fn typed_argument_registers(abi: &Abi, params: &[(String, String)]) -> Vec<Option<u8>> {
+    let (mut integer, mut float) = (0usize, 0usize);
+    params.iter().map(|(ty, _)| {
+        if abi.hard_float && float_abi_supports_type(abi.float_abi, ty) && float < abi.float_args.len() {
+            let reg = abi.float_args[float];
+            float += 1;
+            Some(reg)
+        } else if integer < abi.args.len() {
+            let reg = abi.args[integer];
+            integer += 1;
+            Some(reg)
+        } else {
+            None
+        }
+    }).collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct R {
     i: u8,
@@ -271,7 +304,7 @@ pub fn abi_for(arch: Arch) -> Abi {
             (n, 0, 15, vec![], vec![0, 1, 8, 9], (2..=7).chain(10..15).collect())
         }
     };
-    Abi { names, word_bytes: (arch.bits() / 8) as u8, ret, sp, args, caller_saved: caller, callee_saved: callee, x86: false }
+    Abi { names, word_bytes: (arch.bits() / 8) as u8, ret, integer_ret: ret, sp, args, float_args: vec![], hard_float: false, float_abi: 0, caller_saved: caller, callee_saved: callee, x86: false }
 }
 
 fn parse_imm(s: &str) -> Option<i64> {
@@ -770,23 +803,64 @@ impl<'a> Dc<'a> {
     }
 
     fn g_call(&mut self, st: &mut St, addr: u64, callee: Ex, noret: bool) {
-        let (arg_regs, caller): (Vec<u8>, Vec<u8>) = ABI.with(|a| a.borrow().as_ref().map(|x| (x.args.clone(), x.caller_saved.clone())).unwrap_or_default());
-        let ret = abi_ret();
-        let mut n_regs = 0;
-        for (k, r) in arg_regs.iter().enumerate() {
-            if st.dirty.contains(r) {
-                n_regs = k + 1;
-            }
-        }
+        let abi = ABI.with(|a| a.borrow().as_ref().cloned());
+        let (arg_regs, caller, hard_float): (Vec<u8>, Vec<u8>, bool) = abi.as_ref().map(|x| (x.args.clone(), x.caller_saved.clone(), x.hard_float)).unwrap_or_default();
+        let proto = if hard_float {
+            match &callee { Ex::Var(name) => crate::protos::find(name), _ => None }
+        } else { None };
+        let ret = match (&abi, &proto) {
+            (Some(abi), Some(proto)) if float_abi_supports_type(abi.float_abi, &proto.ret) => abi.float_args.first().copied().unwrap_or(abi.integer_ret),
+            (Some(abi), _) => abi.integer_ret,
+            _ => abi_ret(),
+        };
         let mut args = vec![];
-        for r in arg_regs.iter().take(n_regs) {
-            args.push(match st.env.get(r) {
-                Some(e) => e.clone(),
-                None => {
-                    st.uses.insert(*r);
-                    Ex::Var(reg_name(*r))
+        if let Some(proto) = proto {
+            if let Some(abi) = abi {
+                let locations = typed_argument_registers(&abi, &proto.params);
+                if locations.iter().all(Option::is_some) {
+                    let integer_params = locations.iter().flatten().filter(|r| abi.args.contains(r)).count();
+                    for reg in locations.into_iter().flatten() {
+                        args.push(match st.env.get(&reg) {
+                            Some(e) => e.clone(),
+                            None => { st.uses.insert(reg); Ex::Var(reg_name(reg)) }
+                        });
+                    }
+                    if proto.variadic {
+                        let mut n_regs = integer_params;
+                        for (index, reg) in abi.args.iter().enumerate().skip(integer_params) {
+                            if st.dirty.contains(reg) { n_regs = index + 1; }
+                        }
+                        for reg in abi.args.iter().skip(integer_params).take(n_regs.saturating_sub(integer_params)) {
+                            args.push(match st.env.get(reg) {
+                                Some(e) => e.clone(),
+                                None => { st.uses.insert(*reg); Ex::Var(reg_name(*reg)) }
+                            });
+                        }
+                    }
+                } else {
+                    let mut n_regs = 0;
+                    for (k, r) in arg_regs.iter().enumerate() {
+                        if st.dirty.contains(r) { n_regs = k + 1; }
+                    }
+                    for r in arg_regs.iter().take(n_regs) {
+                        args.push(match st.env.get(r) {
+                            Some(e) => e.clone(),
+                            None => { st.uses.insert(*r); Ex::Var(reg_name(*r)) }
+                        });
+                    }
                 }
-            });
+            }
+        } else {
+            let mut n_regs = 0;
+            for (k, r) in arg_regs.iter().enumerate() {
+                if st.dirty.contains(r) { n_regs = k + 1; }
+            }
+            for r in arg_regs.iter().take(n_regs) {
+                args.push(match st.env.get(r) {
+                    Some(e) => e.clone(),
+                    None => { st.uses.insert(*r); Ex::Var(reg_name(*r)) }
+                });
+            }
         }
         for d in &caller {
             st.env.remove(d);
