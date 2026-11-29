@@ -1,3 +1,26 @@
+# Lens 0.6.551 — Fourier
+
+PE files with an adjacent PDB now import supported frame-relative and register-resident x86/x64 local names and types into pseudocode. Local records are associated with their containing procedure and use the existing conservative storage-conflict handling.
+
+- Import PDB `S_REGREL32` locals from module symbol streams.
+- Associate frame-relative locals with their containing PDB procedure.
+- Stop associating locals when the PDB procedure scope ends.
+- Recover x86 stack locals only when CodeView identifies EBP as the frame base.
+- Recover x64 stack locals only when CodeView identifies RBP as the frame base.
+- Preserve negative frame offsets as local stack slots.
+- Skip positive frame offsets that correspond to parameters rather than locals.
+- Skip frame-relative symbols based on unsupported registers.
+- Resolve CodeView primitive local type indices.
+- Resolve named PDB local types through the existing CodeView type table.
+- Import PDB `S_REGISTER` locals from supported procedure scopes.
+- Map x86 EAX, ECX, EDX, EBX, ESP, EBP, ESI, and EDI locals to decompiler registers.
+- Map x64 RAX, RDX, RCX, RBX, RSI, RDI, RBP, RSP, and R8–R15 locals to decompiler registers.
+- Map x86 XMM0–XMM7 locals to the existing x86 vector-register identities.
+- Map x64 XMM0–XMM15 locals to the existing x64 vector-register identities.
+- Carry PDB local types into the shared pseudocode declaration and expression-inference path.
+- Keep generated declarations when multiple PDB locals conflict for one storage slot.
+- Report the number of imported PDB locals in binary analysis notes.
+
 # Lens 0.6.550 — Fourier
 
 DWARF local recovery now reads supported stack/register locations from direct expressions and bounded location lists. x86 pseudocode imports locals when every supported range agrees on one storage location; locals that move between unsupported or conflicting locations keep conservative generated names and types.

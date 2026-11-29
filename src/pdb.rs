@@ -403,8 +403,12 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
     (out, type_sizes)
 }
 
-fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, data_out: &mut Vec<(u32, String, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>) {
+fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, data_out: &mut Vec<(u32, String, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>, locals: &mut Vec<crate::dwarf::DebugLocal>, ptr: u32) {
+    let mut function_scope: Option<(u32, pdb::SymbolIndex)> = None;
     while let Ok(Some(symbol)) = iter.next() {
+        if function_scope.is_some_and(|(_, end)| end == symbol.index()) {
+            function_scope = None;
+        }
         let Ok(data) = symbol.parse() else { continue };
         let (offset, name) = match data {
             SymbolData::Public(data) => (data.offset, data.name),
@@ -425,6 +429,7 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
                 continue;
             }
             SymbolData::Procedure(data) => {
+                function_scope = data.offset.to_rva(map).map(|rva| (rva.0, data.end));
                 if data.flags.never { noreturn.push(data.name.to_string().into_owned()); }
                 let signature = types.get(&data.type_index).cloned();
                 let result = (data.offset, data.name);
@@ -435,6 +440,52 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
                 }
                 result
             }
+            SymbolData::RegisterRelative(data) => {
+                let frame_register = match ptr {
+                    // CodeView CV_REG_EBP and CV_AMD64_RBP.
+                    4 => data.register.0 == 22,
+                    8 => data.register.0 == 334,
+                    _ => false,
+                };
+                if frame_register {
+                    if let Some((function, _)) = function_scope {
+                        let ty = if data.type_index.0 < 0x1000 {
+                            type_name(data.type_index, types)
+                        } else {
+                            types.get(&data.type_index).cloned().unwrap_or_default()
+                        };
+                        let name = data.name.to_string().into_owned();
+                        if data.offset < 0 && !name.is_empty() && !ty.is_empty() {
+                            locals.push(crate::dwarf::DebugLocal {
+                                function: function as u64,
+                                location: crate::dwarf::DebugLocalLocation::Stack(data.offset as i64),
+                                name,
+                                ty,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            SymbolData::RegisterVariable(data) => {
+                if let (Some((function, _)), Some(register)) = (function_scope, codeview_dwarf_register(data.register.0, ptr)) {
+                    let ty = if data.type_index.0 < 0x1000 {
+                        type_name(data.type_index, types)
+                    } else {
+                        types.get(&data.type_index).cloned().unwrap_or_default()
+                    };
+                    let name = data.name.to_string().into_owned();
+                    if !name.is_empty() && !ty.is_empty() {
+                        locals.push(crate::dwarf::DebugLocal {
+                            function: function as u64,
+                            location: crate::dwarf::DebugLocalLocation::Register(register),
+                            name,
+                            ty,
+                        });
+                    }
+                }
+                continue;
+            }
             _ => continue,
         };
         let Some(rva) = offset.to_rva(map) else { continue };
@@ -443,8 +494,41 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
     }
 }
 
+/// Convert the CodeView x86/x64 register numbers used by PDB symbols into
+/// the DWARF register identities consumed by the shared pseudocode path.
+fn codeview_dwarf_register(register: u16, ptr: u32) -> Option<u16> {
+    match ptr {
+        4 => match register {
+            17 => Some(0), // EAX
+            18 => Some(1), // ECX
+            19 => Some(2), // EDX
+            20 => Some(3), // EBX
+            23 => Some(4), // ESI
+            24 => Some(5), // EDI
+            22 => Some(6), // EBP
+            21 => Some(7), // ESP
+            154..=161 => Some(21 + register - 154), // XMM0-XMM7
+            _ => None,
+        },
+        8 => match register {
+            328 => Some(0), // RAX
+            331 => Some(1), // RDX
+            330 => Some(2), // RCX
+            329 => Some(3), // RBX
+            332 => Some(4), // RSI
+            333 => Some(5), // RDI
+            334 => Some(6), // RBP
+            335 => Some(7), // RSP
+            336..=343 => Some(8 + register - 336), // R8-R15
+            154..=169 => Some(17 + register - 154), // XMM0-XMM15
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Read procedure/public and global data symbols, prototypes, and recovered types from a PDB.
-pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, String, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>)> {
+pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, String, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>, Vec<crate::dwarf::DebugLocal>)> {
     let file = std::fs::File::open(path).ok()?;
     let mut db = pdb::PDB::open(file).ok()?;
     let map = db.address_map().ok()?;
@@ -455,15 +539,16 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, S
     let mut data_out = Vec::new();
     let mut protos = Vec::new();
     let mut noreturn = Vec::new();
+    let mut locals = Vec::new();
     if let Ok(table) = db.global_symbols() {
-        collect(table.iter(), &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn);
+        collect(table.iter(), &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn, &mut locals, ptr);
     }
     if let Ok(info) = db.debug_information() {
         if let Ok(mut modules) = info.modules() {
             while let Ok(Some(module)) = modules.next() {
                 if let Ok(Some(module_info)) = db.module_info(&module) {
                     if let Ok(symbols) = module_info.symbols() {
-                        collect(symbols, &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn);
+                        collect(symbols, &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn, &mut locals, ptr);
                     }
                 }
             }
@@ -477,7 +562,7 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, S
     protos.dedup();
     noreturn.sort();
     noreturn.dedup();
-    Some((out, data_out, protos.join("\n"), noreturn, enum_decls, structs))
+    Some((out, data_out, protos.join("\n"), noreturn, enum_decls, structs, locals))
 }
 
 #[cfg(test)]

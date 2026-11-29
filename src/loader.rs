@@ -166,7 +166,7 @@ pub struct Binary {
     pub debug_types: String,
     /// Struct/union/enum layouts reconstructed from DWARF member offsets.
     pub debug_structs: Vec<crate::types::StructDef>,
-    /// DWARF stack/register locals with supported x86 storage locations.
+    /// DWARF/PDB stack/register locals with supported x86 storage locations.
     pub debug_locals: Vec<crate::dwarf::DebugLocal>,
 }
 
@@ -895,7 +895,7 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         }
     }
     for candidate in pdb_candidates {
-        let Some((symbols, data_symbols, protos, noreturn, enum_decls, pdb_structs)) = crate::pdb::symbols(&candidate, (bin.bitness() / 8) as u32) else { continue };
+        let Some((symbols, data_symbols, protos, noreturn, enum_decls, pdb_structs, pdb_locals)) = crate::pdb::symbols(&candidate, (bin.bitness() / 8) as u32) else { continue };
         let mut added = 0;
         let mut added_data = 0;
         for (rva, name) in symbols {
@@ -926,6 +926,11 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         bin.debug_noreturn.extend(noreturn);
         bin.debug_noreturn.sort();
         bin.debug_noreturn.dedup();
+        let added_locals = pdb_locals.len();
+        bin.debug_locals.extend(pdb_locals.into_iter().map(|mut local| {
+            local.function = base.saturating_add(local.function);
+            local
+        }));
         for decl in enum_decls.iter().filter(|decl| !decl.starts_with("typedef ")) {
             if let Ok(def) = crate::types::parse_c_for_binary(decl, bin, &bin.debug_structs) {
                 if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
@@ -948,7 +953,10 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         if added_data_types > 0 {
             bin.notes.push(format!("PDB types: {added_data_types} global data type(s) imported from {}.", candidate.display()));
         }
-        if added > 0 || added_data > 0 || added_data_types > 0 || !protos.is_empty() { break; }
+        if added_locals > 0 {
+            bin.notes.push(format!("PDB locals: {added_locals} frame-relative local name(s) and type(s) imported from {}.", candidate.display()));
+        }
+        if added > 0 || added_data > 0 || added_data_types > 0 || added_locals > 0 || !protos.is_empty() { break; }
     }
 }
 
