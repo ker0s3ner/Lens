@@ -4498,7 +4498,17 @@ fn infer_render_types_with_seeds(
             (reg_name(*register), value.clone())
         }));
     }
-    for _ in 0..assignments.len().max(1) {
+    // Each inference round can only advance types along one assignment edge.
+    // Bound the fixed point by the number of destination variables rather
+    // than the raw instruction count, which can be much larger in generated
+    // or flattened functions with many repeated writes.
+    let max_iterations = assignments
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        .max(1);
+    for _ in 0..max_iterations {
         let mut candidates = HashMap::<String, String>::new();
         let mut conflicts = HashSet::<String>::new();
         let mut zero_assignments = HashSet::<String>::new();

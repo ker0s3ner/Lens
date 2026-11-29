@@ -9,6 +9,7 @@
 - Lay out function flow graphs in a linear topological pass after classifying cycle edges across every CFG component, avoiding up to 200 full-edge relaxation scans; cull offscreen edges before painting and avoid a duplicate per-edge point allocation.
 - Resolve signatures through typed dereferenced function-pointer slots, pointer-offset targets, conditional targets, and pointer-returning calls; render their return and argument types, and accept pointer-to-function-pointer declarators.
 - Propagate side-effect-free conditional expressions through convergent CFG merges while continuing to reject expressions that duplicate loads, calls, or opaque values.
+- Bound iterative pseudocode type recovery by distinct destination variables rather than raw assignment count, limiting redundant rounds in functions with repeated writes.
 - Correlate observed process enumeration with later targeted process-control APIs within bounded trace windows, highlight both call sites, and export the sequence as heuristic evidence.
 - Symbolize common Linux <code>ptrace</code> requests and avoid treating every nonzero return as failure; PTRACE_PEEK results are data and a -1 result needs errno context.
 - On debugger-helper shutdown, wait for running Linux tracees and fork/clone children to stop before detaching, avoiding a stop/detach race that could leave the target paused.
