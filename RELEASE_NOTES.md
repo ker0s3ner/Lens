@@ -11,6 +11,7 @@
 - Correct MIPS and PowerPC decompiler stack-parameter numbering: stack home/linkage areas no longer get counted twice, so overflow parameters retain their ABI argument indices.
 - Lay out function flow graphs in a linear topological pass after classifying cycle edges across every CFG component, avoiding up to 200 full-edge relaxation scans; cull offscreen edges before painting and avoid a duplicate per-edge point allocation.
 - Resolve signatures through typed dereferenced function-pointer slots, pointer-offset targets, conditional targets, and pointer-returning calls; render their return and argument types, and accept pointer-to-function-pointer declarators.
+- Seed prototype and user-assigned parameter types onto ABI argument registers or stack slots before inference, preserving typed dereferences, enum identity, and readable parameter declarations across architectures with overlapping register and parameter names.
 - Propagate side-effect-free conditional expressions through convergent CFG merges while continuing to reject expressions that duplicate loads, calls, or opaque values.
 - Bound iterative pseudocode type recovery by distinct destination variables rather than raw assignment count, limiting redundant rounds in functions with repeated writes.
 - Structure natural loops in larger functions with immediate-dominator analysis using linear CFG storage and a bounded loop-region scan; irreducible, unsafe, and over-budget regions remain explicit gotos.

@@ -1867,6 +1867,15 @@ fn reg_name(i: u8) -> String {
     }
 }
 
+fn argument_variable(index: usize, registers: &[String]) -> String {
+    registers.get(index).cloned().unwrap_or_else(|| format!("a{}", index + 1))
+}
+
+fn parameter_index(name: &str) -> Option<usize> {
+    let number = name.strip_prefix('a')?.parse::<usize>().ok()?;
+    number.checked_sub(1)
+}
+
 fn is_callee_saved(i: u8, conv: CallConv) -> bool {
     match conv {
         CallConv::Win64 => matches!(i, 3 | 5 | 6 | 7 | 12 | 13 | 14 | 15),
@@ -4134,9 +4143,12 @@ fn decompile_inner(
 
     // emit (twice: the first run finds which blocks are jump targets, the second prints their labels)
     let own_proto = crate::protos::find(&name);
-    let mut type_seeds: HashMap<String, String> = own_proto.as_ref().map(|proto| {
-        proto.params.iter().enumerate().map(|(index, (ty, _))| (format!("a{}", index + 1), ty.trim().to_string())).collect()
-    }).unwrap_or_default();
+    let mut type_seeds = HashMap::<String, String>::new();
+    if let Some(proto) = &own_proto {
+        for (index, (ty, _)) in proto.params.iter().enumerate() {
+            type_seeds.insert(argument_variable(index, &arg_regs), ty.trim().to_string());
+        }
+    }
     // PDB globals are expressions in the lifted body too. Seeding their
     // recovered types lets assignments and dereferences inherit the pointee
     // or record layout instead of falling back to an untyped integer.
@@ -4145,24 +4157,37 @@ fn decompile_inner(
             type_seeds.entry(display_symbol(name)).or_insert_with(|| ty.clone());
         }
     }
+    let var_prefix = format!("{:X}:", f.start);
     for (key, ty) in var_type_overrides {
-        if key.starts_with("\u{1f}lens_function_return:") && !ty.trim().is_empty() {
+        if ty.trim().is_empty() { continue; }
+        if key.starts_with("\u{1f}lens_function_return:") {
             type_seeds.insert(key.clone(), ty.trim().to_string());
+        } else if let Some(name) = key.strip_prefix(&var_prefix) {
+            let variable = parameter_index(name).map(|index| argument_variable(index, &arg_regs)).unwrap_or_else(|| name.to_string());
+            type_seeds.insert(variable, ty.trim().to_string());
         }
     }
     let rename_ref = rename.clone();
     let scalar_abi = ScalarAbi::for_binary(bin);
     let mut render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi);
-    let var_prefix = format!("{:X}:", f.start);
     for (key, ty) in var_type_overrides {
         if let Some(name) = key.strip_prefix(&var_prefix) {
-            if !ty.trim().is_empty() { render_types.insert(name.to_string(), ty.trim().to_string()); }
+            if !ty.trim().is_empty() {
+                let variable = parameter_index(name).map(|index| argument_variable(index, &arg_regs)).unwrap_or_else(|| name.to_string());
+                render_types.insert(variable, ty.trim().to_string());
+            }
         } else if key.starts_with("\u{1f}lens_function_return:") && !ty.trim().is_empty() {
             render_types.insert(key.clone(), ty.trim().to_string());
         }
     }
     let enum_return = own_proto.as_ref().and_then(|p| p.ret.trim().strip_prefix("enum ").map(str::to_string));
-    let enum_params: HashMap<String, String> = own_proto.as_ref().map(|p| p.params.iter().enumerate().filter_map(|(i, (ty, _))| ty.trim().strip_prefix("enum ").map(|name| (format!("a{}", i + 1), name.to_string()))).collect()).unwrap_or_default();
+    let mut enum_params: HashMap<String, String> = own_proto.as_ref().map(|p| p.params.iter().enumerate().filter_map(|(i, (ty, _))| ty.trim().strip_prefix("enum ").map(|name| (argument_variable(i, &arg_regs), name.to_string()))).collect()).unwrap_or_default();
+    for (key, ty) in var_type_overrides {
+        let Some(parameter) = key.strip_prefix(&var_prefix).and_then(parameter_index) else { continue };
+        if let Some(enum_name) = ty.trim().strip_prefix("enum ") {
+            enum_params.insert(argument_variable(parameter, &arg_regs), enum_name.to_string());
+        }
+    }
     let enum_vars = infer_enum_vars(&outs, &enum_params, &name, enum_return.as_deref());
     let make = |labels: HashSet<u64>, mat: Vec<Vec<(u8, Ex)>>| Emit {
         f,
@@ -4193,7 +4218,12 @@ fn decompile_inner(
     // header & declarations
     let returns_value = outs.iter().any(|o| matches!(o.term, Term::Ret(Some(_))));
     let ptype = if word == 8 { "int64_t" } else { "int32_t" };
-    let params: Vec<String> = (1..=total_params).map(|k| format!("{ptype} a{k}")).collect();
+    let params: Vec<String> = (1..=total_params).map(|k| {
+        let name = format!("a{k}");
+        let variable = argument_variable(k - 1, &arg_regs);
+        let ty = render_types.get(&variable).map(String::as_str).unwrap_or(ptype).trim();
+        if ty.ends_with('*') { format!("{ty}{name}") } else { format!("{ty} {name}") }
+    }).collect();
     let mut lines: Vec<DLine> = vec![];
     if !comp_note.is_empty() {
         lines.push(DLine { text: format!("// {comp_note}"), addr: f.start, indent: 0 });

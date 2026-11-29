@@ -320,6 +320,7 @@ The candidate's gains reflect bounded tail-call/switch recovery, CFG and type-pr
 
 ## Phase 3 - Decompiler
 - 0.6.529 candidate: calls inherit explicit or body-inferred return types through a bounded post-order slice of the callee graph (12 functions, depth 4, 8 callees per function, 256 instructions per function); this removes the requirement to open each short-chain callee manually while keeping first-render work capped.
+- 0.6.529 candidate: prototype and user-assigned parameter types now seed the ABI's actual argument-register or stack-slot variables before inference, fixing enum/type seed mismatches such as a RISC-V `a1` register colliding with the pseudocode name `a1`; inferred pointer/scalar types also appear in unprototyped parameter declarations.
 - 0.6.529 candidate: signature lookup follows typed dereferenced function-pointer slots, pointer-offset targets, conditional targets, and pointer-returning calls, so both return and argument types reach pseudocode; pointer-to-function-pointer declarators are accepted.
 - 0.6.529 candidate: enum type recovery now follows final CFG-edge register definitions as well as ordinary statements, and includes those definitions in its bounded propagation passes.
 - 0.6.529 candidate: inferred function return types now merge compatible scalar return paths using target-aware C conversions, while enum, pointer, and incompatible return types remain conservative.

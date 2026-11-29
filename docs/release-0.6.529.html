@@ -28,6 +28,7 @@
 <li>Correlate observed process enumeration with later targeted process-control APIs in bounded trace windows; highlight and export both sites as heuristic evidence.</li>
 <li>Lay out function flow graphs with a linear topological pass after classifying cycle edges across disconnected components; cull offscreen edges and avoid a duplicate point-buffer allocation while rendering large functions.</li>
 <li>Resolve return and argument signatures through typed dereferenced function-pointer slots, pointer-offset targets, conditional targets, and pointer-returning calls.</li>
+<li>Bind prototype and user-assigned parameter types to the correct ABI argument registers or stack slots before type inference, retaining enum and pointer types in function bodies.</li>
 <li>Propagate side-effect-free conditional expressions through convergent control-flow merges.</li>
 <li>Bound iterative pseudocode type recovery by distinct destination variables in functions with repeated writes.</li>
 <li>Structure natural loops in larger functions using immediate dominators with linear CFG storage and bounded loop-region scans.</li>
