@@ -21,6 +21,7 @@
 <li>Parse DWARF32 and extended DWARF64 frame entries using target byte order and address width.</li>
 <li>Resolve section-relative CIE references and require complete, nonempty function ranges mapped to executable bytes.</li>
 <li>Bound malformed frame data and skip unsupported segment-selector layouts instead of guessing function roots.</li>
+<li>Propagate constants agreed on all forward merge edges into target-block register definitions, stopping when the target block reassigns the value.</li>
 <li>Keep argument labels tied to the imported API prototype and preserve raw register values in event exports.</li>
 <li>Group curl, CFNetwork, NSURLSession, and NSURLConnection calls under the network behavior category.</li>
 <li>Add prototypes for libcurl easy APIs, OpenSSL <code>SSL_read</code>/<code>SSL_write</code> families, and <code>WaitFor*Ex</code> APIs so watched calls expose typed arguments.</li>

@@ -1564,6 +1564,11 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
             *stmt = new;
         }
         if !stopped {
+            for expression in outs[target].defs.values_mut() {
+                let new = subst(expression, &Ex::Var(dst.clone()), &value);
+                changed |= *expression != new;
+                *expression = new;
+            }
             let term = std::mem::replace(&mut outs[target].term, Term::Stop);
             let new = match term.clone() {
                 Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
