@@ -500,15 +500,38 @@ impl LensApp {
         }
         let f = l.an.functions.get(&fs)?.clone();
         let note = format!("{}  ·  {}", l.det.compiler(), l.det.conv.label());
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_variable_types(&l.bin, &l.an, &l.names, &f, l.det.conv, &note, &l.ann.structs, &l.ann.var_types)));
+        // Reuse summaries from callees the analyst has already opened. This
+        // keeps the first pseudocode render bounded and avoids recursive
+        // decompilation of call graphs.
+        let mut return_summaries = HashMap::new();
+        for target in f.calls.iter().take(64) {
+            let Some(return_type) = l.pseudo.get(target).and_then(|d| d.return_type.as_ref()) else { continue };
+            if return_type == "void" { continue; }
+            let name = l.name(*target).map(display_symbol).unwrap_or_else(|| format!("sub_{target:X}"));
+            let name = name.trim_start_matches("__imp_").trim_start_matches('_').to_string();
+            if !name.is_empty() { return_summaries.insert(name, return_type.clone()); }
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_return_summaries(
+            &l.bin, &l.an, &l.names, &f, l.det.conv, &note, &l.ann.structs, &l.ann.var_types, &return_summaries,
+        )));
         let mut dec = r.unwrap_or_else(|_| Decompiled {
             lines: vec![DLine { text: "// The decompiler failed on this function. The listing and graph still work.".into(), addr: f.start, indent: 0 }],
+            return_type: None,
         });
         let prefix = format!("{fs:X}:");
         for (k, v) in &l.ann.vars {
             if let Some(old) = k.strip_prefix(&prefix) {
                 for line in dec.lines.iter_mut() {
                     line.text = crate::protos::replace_word(&line.text, old, v);
+                }
+            }
+        }
+        // A newly available return summary can improve direct callers that
+        // were decompiled earlier. Their next view recomputes from the cache.
+        if dec.return_type.is_some() {
+            if let Some(callers) = l.an.callers.get(&fs) {
+                for caller in callers {
+                    if *caller != fs { l.pseudo.remove(caller); }
                 }
             }
         }

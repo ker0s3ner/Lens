@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Reuse explicit or inferred return types from already-decompiled direct callees when typing calls in the current function; unknown architecture-width fallbacks are not propagated, and cached callers refresh when a new summary appears.
 - Resolve ARM32 indexed `ldr pc` table bases materialized by ADR, PC-relative ADD/SUB, PC-relative literal loads, or paired `movw`/`movt` constants.
 - Resolve Thumb `TBB`/`TBH` table bases built by `movw`/`movt`; retain the existing ADR, PC-relative arithmetic, and literal-pool paths.
 - Recover Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables with PC-relative ADR/ADD/SUB, literal-pool, or `movw`/`movt` bases; validate absolute and signed-relative entries and normalize the Thumb mode bit before code checks.

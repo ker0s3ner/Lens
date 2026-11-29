@@ -457,7 +457,8 @@ fn call_return_type(callee: &Ex) -> Option<String> {
 
 fn call_return_type_with_types(callee: &Ex, types: &HashMap<String, String>, structs: &[crate::types::StructDef]) -> Option<String> {
     call_return_type(callee).or_else(|| match callee {
-        Ex::Var(name) => types.get(name).and_then(|ty| function_pointer_proto_with_aliases(ty, structs)).map(|proto| proto.ret),
+        Ex::Var(name) => types.get(name).and_then(|ty| function_pointer_proto_with_aliases(ty, structs)).map(|proto| proto.ret)
+            .or_else(|| types.get(&function_return_summary_key(name)).cloned()),
         Ex::Cast(ty, _) => function_pointer_proto_with_aliases(ty, structs).map(|proto| proto.ret),
         Ex::CastOwned(ty, _) => function_pointer_proto_with_aliases(ty, structs).map(|proto| proto.ret),
         Ex::Bin("+" | "-", base, _) => call_return_type_with_types(base, types, structs),
@@ -2008,6 +2009,8 @@ pub struct DLine {
 
 pub struct Decompiled {
     pub lines: Vec<DLine>,
+    /// Explicit or body-inferred function return type, if known.
+    pub return_type: Option<String>,
 }
 
 fn cc_expr(cc: ConditionCode, fl: &Flags) -> Ex {
@@ -3627,6 +3630,26 @@ pub fn decompile_with_variable_types(
     decompile_inner(bin, an, names, f, conv, comp_note, &enums, &all_structs, var_types)
 }
 
+/// Decompile using return types already recovered for other functions in the
+/// current analysis session. Explicit prototypes retain precedence.
+pub fn decompile_with_return_summaries(
+    bin: &Binary, an: &Analysis, names: &HashMap<u64, (String, NameKind)>, f: &Function,
+    conv: CallConv, comp_note: &str, structs: &[crate::types::StructDef],
+    var_types: &HashMap<String, String>, return_types: &HashMap<String, String>,
+) -> Decompiled {
+    let mut typed_names = var_types.clone();
+    for (name, ty) in return_types {
+        if !name.is_empty() && !ty.is_empty() && ty != "void" {
+            typed_names.insert(function_return_summary_key(name), ty.clone());
+        }
+    }
+    decompile_with_variable_types(bin, an, names, f, conv, comp_note, structs, &typed_names)
+}
+
+fn function_return_summary_key(name: &str) -> String {
+    format!("\u{1f}lens_function_return:{name}")
+}
+
 fn decompile_inner(
     bin: &Binary,
     an: &Analysis,
@@ -3644,7 +3667,7 @@ fn decompile_inner(
     let mut dc = Dc { bin, an, names, conv, word, fp: false, locals: BTreeMap::new(), stack_args: BTreeSet::new(), tmp: 0, dem: Default::default(), spills: BTreeSet::new(), enum_constants };
     let name = names.get(&f.start).map(|n| display_symbol(&n.0)).unwrap_or_else(|| format!("sub_{:X}", f.start));
     if f.blocks.is_empty() {
-        return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }] };
+        return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }], return_type: None };
     }
     // frame pointer?
     if let Some(first) = f.blocks.first().filter(|_| x86) {
@@ -4023,6 +4046,11 @@ fn decompile_inner(
             type_seeds.entry(display_symbol(name)).or_insert_with(|| ty.clone());
         }
     }
+    for (key, ty) in var_type_overrides {
+        if key.starts_with("\u{1f}lens_function_return:") && !ty.trim().is_empty() {
+            type_seeds.insert(key.clone(), ty.trim().to_string());
+        }
+    }
     let rename_ref = rename.clone();
     let scalar_abi = ScalarAbi::for_binary(bin);
     let mut render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi);
@@ -4030,6 +4058,8 @@ fn decompile_inner(
     for (key, ty) in var_type_overrides {
         if let Some(name) = key.strip_prefix(&var_prefix) {
             if !ty.trim().is_empty() { render_types.insert(name.to_string(), ty.trim().to_string()); }
+        } else if key.starts_with("\u{1f}lens_function_return:") && !ty.trim().is_empty() {
+            render_types.insert(key.clone(), ty.trim().to_string());
         }
     }
     let enum_return = own_proto.as_ref().and_then(|p| p.ret.trim().strip_prefix("enum ").map(str::to_string));
@@ -4072,7 +4102,18 @@ fn decompile_inner(
     // the function's own prototype (built in or typed by the person) gives it real types and parameter names
     let own = own_proto;
     let mut param_names: Vec<(String, String)> = vec![];
-    let (ret_ty, params) = match &own {
+    let inferred_return_type = if own.is_none() {
+        if returns_value {
+            infer_return_type(&outs, &render_types, structs, scalar_abi)
+        } else {
+            Some("void".to_string())
+        }
+    } else {
+        None
+    };
+    let return_type = own.as_ref().map(|p| p.ret.clone()).or(inferred_return_type);
+    let ret_ty = return_type.clone().unwrap_or_else(|| ptype.to_string());
+    let params = match &own {
         Some(p) => {
             let mut ps: Vec<String> = vec![];
             for (k, (t, n)) in p.params.iter().enumerate() {
@@ -4081,16 +4122,9 @@ fn decompile_inner(
                 ps.push(if t.ends_with('*') { format!("{t}{n}") } else { format!("{t} {n}") });
             }
             if p.variadic { ps.push("...".into()); }
-            (p.ret.clone(), ps)
+            ps
         }
-        None => {
-            let inferred = if returns_value {
-                infer_return_type(&outs, &render_types, structs, scalar_abi).unwrap_or_else(|| ptype.to_string())
-            } else {
-                "void".to_string()
-            };
-            (inferred, params)
-        }
+        None => params,
     };
     lines.push(DLine {
         text: format!("{} {}({})", ret_ty, name, if params.is_empty() { "void".to_string() } else { params.join(", ") }),
@@ -4308,7 +4342,7 @@ fn decompile_inner(
             }
         }
     }
-    Decompiled { lines }
+    Decompiled { lines, return_type }
 }
 
 pub fn render_text(d: &Decompiled) -> String {

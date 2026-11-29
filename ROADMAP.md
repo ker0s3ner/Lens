@@ -295,6 +295,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - DWARF array declarations retain all direct dimensions and calculate bounds with signed lower indices. Fixed dimension counts also contribute checked element byte sizes when importing array members; unknown or overflowing extents are rejected.
 
 ## Phase 3 - Decompiler
+- 0.6.529 candidate: calls now inherit explicit or body-inferred return types from direct callees the analyst has already decompiled in this session; uncertain architecture-width fallbacks are excluded, and cached caller pseudocode is invalidated when a callee summary becomes available.
 - 0.6.529 candidate: enum type recovery now follows final CFG-edge register definitions as well as ordinary statements, and includes those definitions in its bounded propagation passes.
 - 0.6.529 candidate: inferred function return types now merge compatible scalar return paths using target-aware C conversions, while enum, pointer, and incompatible return types remain conservative.
 - 0.6.529 candidate: convergent constant propagation now updates final register definitions in the merge block, preserving the same agreed value for downstream blocks unless an assignment barrier intervenes.
