@@ -1,3 +1,30 @@
+# Lens 0.6.557 — Fourier
+
+Live debugger events now preserve and interpret more bounded post-call output values. After an explicit step-over, Lens captures outputs from `CheckRemoteDebuggerPresent`, `GetExitCodeProcess`, and `GetExitCodeThread`, alongside the supported `Nt/ZwQueryInformationProcess` debug classes added in 0.6.556. Event outcomes distinguish debugger-presence results, debug-port/object/flags values, process/thread exit codes, and `STILL_ACTIVE`. Win32 BOOL and NTSTATUS rules gate reads separately; failed and pending calls do not trigger output reads.
+
+- Capture the `CheckRemoteDebuggerPresent` output BOOL after an explicit successful step-over.
+- Interpret that BOOL as the API's reported debugger-present or debugger-absent result.
+- Capture the output DWORD from `GetExitCodeProcess` after an explicit successful step-over.
+- Capture the output DWORD from `GetExitCodeThread` after an explicit successful step-over.
+- Identify process exit code 259 as the reported `STILL_ACTIVE` value.
+- Identify thread exit code 259 as the reported `STILL_ACTIVE` value.
+- Preserve other process exit codes as their reported hexadecimal value.
+- Preserve other thread exit codes as their reported hexadecimal value.
+- Interpret zero and nonzero `ProcessDebugPort` values in the event outcome.
+- Interpret zero and nonzero `ProcessDebugObjectHandle` values in the event outcome.
+- Explain the debugger indication represented by zero and nonzero `ProcessDebugFlags` values.
+- Gate remote-debug and exit-code output reads using Win32 BOOL success semantics.
+- Gate process-information output reads using NTSTATUS success semantics.
+- Skip output reads when the selected API reports failure.
+- Skip NT process-information output reads for `STATUS_PENDING`.
+- Require a non-null output pointer and the supported query's declared output size.
+- Bound post-call scalar reads to the supported one-, four-, or eight-byte width.
+- Resolve output pointers from the x86/x64 argument registers and stack slots.
+- Interpret a scalar only when the complete expected number of bytes was read.
+- Keep raw bytes and their interpretation with the originating event for event details and JSON/TSV export.
+
+Candidate checks are tracked on [draft PR #26](https://github.com/ker0s3ner/Lens/pull/26). No local build or installation was performed. The last scored candidate, 0.6.555, was estimated at 49.7% weighted IDA Pro capability (approximate 46.2–53.2% range); 0.6.557 has not yet been re-scored.
+
 # Lens 0.6.556 — Fourier
 
 Lens now keeps manual code/data re-analysis off the interface thread and retains the current listing while the new analysis runs. When a watched `NtQueryInformationProcess` or `ZwQueryInformationProcess` call is explicitly stepped over, Lens can also capture the bounded output value for `ProcessDebugPort`, `ProcessDebugObjectHandle`, or `ProcessDebugFlags` after an NT-success result. These output bytes stay linked to their event in the debugger and exports; failed and pending calls do not trigger output reads.
@@ -26,7 +53,7 @@ Lens now keeps manual code/data re-analysis off the interface thread and retains
 - Include captured output bytes in copied event JSON.
 - Add an `output_preview` column to copied event TSV.
 
-GitHub Actions candidate checks are pending. No local build or installation was performed. The last scored candidate, 0.6.555, was estimated at 49.7% weighted IDA Pro capability (approximate 46.2–53.2% range); this candidate has not yet been scored and 50% remains unverified.
+GitHub Actions run [46302921607](https://github.com/ker0s3ner/Lens/actions/runs/46302921607) passed unit tests, the analysis smoke corpus, deterministic golden analysis, Apple Silicon app packaging, and artifact upload. PR-only release publication and version-tag steps were skipped. No local build or installation was performed. The last scored candidate remains 0.6.555 at 49.7% (approximate 46.2–53.2% range); 0.6.556 has not been re-scored.
 
 # Lens 0.6.555 — Fourier
 

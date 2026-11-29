@@ -506,6 +506,13 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
             "reported NT failure status; output data was not read"
         }.into());
     }
+    if matches!(name.as_str(), "getexitcodeprocess" | "getexitcodethread") {
+        return Some(if numeric == 0 {
+            "reported API failure; process/thread exit code was not read"
+        } else {
+            "reported API success; process/thread exit code is shown below"
+        }.into());
+    }
     if matches!(name.as_str(), "queryfullprocessimagenamea" | "queryfullprocessimagenamew") {
         return Some(if numeric == 0 { "reported image-path query failure; inspect GetLastError" } else { "reported image-path query success; inspect the output buffer and character count" }.into());
     }
@@ -635,12 +642,16 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
     Some(outcome.to_string())
 }
 
-fn ntstatus_succeeded(raw_value: &str) -> bool {
+fn api_reported_success(api: &str, raw_value: &str) -> bool {
+    let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
     let value = raw_value.trim().trim_start_matches('$');
     let numeric = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .or_else(|| value.parse::<u64>().ok());
-    numeric.is_some_and(|status| status != 0x103 && status & (1u64 << 31) == 0)
+    numeric.is_some_and(|status| {
+        if matches!(name.as_str(), "checkremotedebuggerpresent" | "getexitcodeprocess" | "getexitcodethread") { status != 0 }
+        else { status != 0x103 && status & (1u64 << 31) == 0 }
+    })
 }
 
 fn narrow_string_pointer(ty: &str) -> bool {
@@ -700,6 +711,13 @@ fn buffer_argument_indices(api: &str) -> Option<(usize, usize)> {
 
 fn parse_buffer_preview(lines: &[String], limit: usize) -> Option<String> {
     let limit = limit.min(64);
+    let bytes = parse_memory_bytes(lines, limit)?;
+    let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
+    let ascii = bytes.iter().map(|byte| if byte.is_ascii_graphic() || *byte == b' ' { *byte as char } else { '.' }).collect::<String>();
+    Some(format!("captured {} bytes: {hex} |{ascii}|", bytes.len()))
+}
+
+fn parse_memory_bytes(lines: &[String], limit: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(limit);
     for line in lines {
         let Some((_, values)) = line.split_once(':') else { continue };
@@ -712,9 +730,7 @@ fn parse_buffer_preview(lines: &[String], limit: usize) -> Option<String> {
         if bytes.len() == limit { break; }
     }
     if bytes.is_empty() { return None; }
-    let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
-    let ascii = bytes.iter().map(|byte| if byte.is_ascii_graphic() || *byte == b' ' { *byte as char } else { '.' }).collect::<String>();
-    Some(format!("captured {} bytes: {hex} |{ascii}|", bytes.len()))
+    Some(bytes)
 }
 
 fn runtime_event_arguments(
@@ -753,7 +769,7 @@ fn runtime_event_arguments(
     out
 }
 
-fn process_information_output(
+fn post_call_output_spec(
     api: &str,
     arch: crate::loader::Arch,
     argument_registers: &[String],
@@ -761,7 +777,10 @@ fn process_information_output(
     stack: &[String],
 ) -> Option<(String, u64, usize)> {
     let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
-    if !matches!(name.as_str(), "ntqueryinformationprocess" | "zwqueryinformationprocess") { return None; }
+    let query_process = matches!(name.as_str(), "ntqueryinformationprocess" | "zwqueryinformationprocess");
+    let check_remote = name == "checkremotedebuggerpresent";
+    let exit_code = matches!(name.as_str(), "getexitcodeprocess" | "getexitcodethread");
+    if !query_process && !check_remote && !exit_code { return None; }
     let pointer_width = match arch {
         crate::loader::Arch::X86 => 4,
         crate::loader::Arch::X64 => 8,
@@ -777,17 +796,39 @@ fn process_information_output(
         let (offset, width) = stack_argument_location(arch, argument_registers.len(), index, &prototype.params)?;
         read_stack_argument(&stack_words, offset, width)
     };
-    let info_class = argument(1)?;
-    let (label, width) = match info_class {
-        7 => ("ProcessDebugPort", pointer_width),
-        30 => ("ProcessDebugObjectHandle", pointer_width),
-        31 => ("ProcessDebugFlags", 4),
-        _ => return None,
+    let (label, pointer_index, width) = if check_remote {
+        ("DebuggerPresent", 1, 4)
+    } else if exit_code {
+        (if name == "getexitcodeprocess" { "ProcessExitCode" } else { "ThreadExitCode" }, 1, 4)
+    } else {
+        let info_class = argument(1)?;
+        let (label, width) = match info_class {
+            7 => ("ProcessDebugPort", pointer_width),
+            30 => ("ProcessDebugObjectHandle", pointer_width),
+            31 => ("ProcessDebugFlags", 4),
+            _ => return None,
+        };
+        (label, 2, width)
     };
-    let output = argument(2)?;
-    let supplied = usize::try_from(argument(3)?).ok()?;
-    if output == 0 || supplied < width { return None; }
+    let output = argument(pointer_index)?;
+    if output == 0 { return None; }
+    if query_process && usize::try_from(argument(3)?).ok()? < width { return None; }
     Some((label.to_string(), output, width))
+}
+
+fn post_call_output_interpretation(name: &str, value: u64) -> Option<String> {
+    match name {
+        "DebuggerPresent" => Some(if value != 0 { "reported a debugger in the remote process" } else { "reported no debugger in the remote process" }.to_string()),
+        "ProcessDebugPort" => Some(if value != 0 { "reported a non-zero debug port" } else { "reported a zero debug port" }.to_string()),
+        "ProcessDebugObjectHandle" => Some(if value != 0 { "reported a non-zero debug-object handle" } else { "reported no debug-object handle" }.to_string()),
+        "ProcessDebugFlags" => Some(if value == 0 { "reported flags consistent with a debugger being present" } else { "reported flags consistent with no debugger" }.to_string()),
+        "ProcessExitCode" | "ThreadExitCode" => Some(if value == 259 {
+            "reported STILL_ACTIVE (259)".to_string()
+        } else {
+            format!("reported exit code 0x{value:X}")
+        }),
+        _ => return None,
+    }
 }
 
 fn symbolic_runtime_value(format: &str, api: &str, index: usize, value: &str) -> Option<String> {
@@ -1663,7 +1704,7 @@ impl Dbg {
                 let register = crate::protos::find(api).filter(|prototype| prototype.ret.trim() != "void")
                     .and_then(|_| abi_return_register(self.stack_arch));
                 let event = self.dynamic_events.iter().rev().find(|event| event.address == Some(address))?;
-                let output = process_information_output(api, self.stack_arch, &self.argument_registers, &self.regs, &self.stack);
+                let output = post_call_output_spec(api, self.stack_arch, &self.argument_registers, &self.regs, &self.stack);
                 Some((event.id, return_address, register, api.clone(), output))
             })
         } else {
@@ -1980,7 +2021,7 @@ impl Dbg {
                                 let value = self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register)).map(|(_, value)| value.clone());
                                 if let Some(value) = value {
                                     event.return_outcome = api_return_outcome(&api, &value);
-                                    call_succeeded = ntstatus_succeeded(&value);
+                                    call_succeeded = api_reported_success(&api, &value);
                                     event.return_value = Some(value);
                                 }
                             }
@@ -2039,9 +2080,15 @@ impl Dbg {
                 }
             }
             Kind::OutputArgument { event_id, name, captured } => {
-                if let Some(value) = parse_buffer_preview(&lines, captured) {
+                if let Some(preview) = parse_buffer_preview(&lines, captured) {
+                    let bytes = parse_memory_bytes(&lines, captured).unwrap_or_default();
+                    let interpretation = (bytes.len() == captured).then(|| {
+                        let value = bytes.iter().enumerate().fold(0u64, |acc, (index, byte)| acc | ((*byte as u64) << (index * 8)));
+                        post_call_output_interpretation(&name, value)
+                    }).flatten();
                     if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == event_id) {
-                        event.output_arguments.push((name, value));
+                        event.output_arguments.push((name, interpretation.as_ref().map(|text| format!("{preview}; {text}")).unwrap_or(preview)));
+                        if interpretation.is_some() { event.return_outcome = interpretation; }
                     }
                 }
             }
