@@ -16,17 +16,23 @@ pub struct DebugInfo {
     pub types: String,
     /// Structs, unions and enums with member offsets taken directly from DWARF.
     pub parsed_types: Vec<crate::types::StructDef>,
-    /// Unambiguous stack locals whose DWARF frame-base location maps to the
-    /// frame-pointer slots used by the decompiler.
+    /// Unambiguous stack/register locals mapped to variables used by the x86
+    /// decompiler.
     pub locals: Vec<DebugLocal>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DebugLocal {
     pub function: u64,
-    pub stack_offset: i64,
+    pub location: DebugLocalLocation,
     pub name: String,
     pub ty: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugLocalLocation {
+    Stack(i64),
+    Register(u16),
 }
 
 type R<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
@@ -316,23 +322,51 @@ fn frame_base(entry: &gimli::DebuggingInformationEntry<'_, '_, R<'_>>, encoding:
     operations.next().ok()?.is_none().then_some(base)
 }
 
-fn frame_local_offset(
-    entry: &gimli::DebuggingInformationEntry<'_, '_, R<'_>>,
+fn frame_local_expression_location(
+    expression: gimli::Expression<R<'_>>,
     encoding: gimli::Encoding,
-    frame_base: FrameBase,
-) -> Option<i64> {
-    let AttributeValue::Exprloc(expression) = entry.attr_value(gimli::DW_AT_location).ok().flatten()? else { return None; };
+    frame_base: Option<FrameBase>,
+) -> Option<DebugLocalLocation> {
     let mut operations = expression.operations(encoding);
-    let offset = match operations.next().ok()?? {
-        gimli::Operation::FrameOffset { offset } => match frame_base {
-            FrameBase::Register(_) => offset,
-            FrameBase::CallFrameCfa(delta) => offset.checked_add(delta)?,
+    let location = match operations.next().ok()?? {
+        gimli::Operation::FrameOffset { offset } => match frame_base? {
+            FrameBase::Register(_) => DebugLocalLocation::Stack(offset),
+            FrameBase::CallFrameCfa(delta) => DebugLocalLocation::Stack(offset.checked_add(delta)?),
         },
         gimli::Operation::RegisterOffset { register, offset, .. }
-            if matches!(frame_base, FrameBase::Register(base) if register.0 == base) => offset,
+            if frame_base.is_some_and(|base| matches!(base, FrameBase::Register(base) if register.0 == base)) => DebugLocalLocation::Stack(offset),
+        gimli::Operation::Register { register } => DebugLocalLocation::Register(register.0),
         _ => return None,
     };
-    operations.next().ok()?.is_none().then_some(offset)
+    operations.next().ok()?.is_none().then_some(location)
+}
+
+fn frame_local_location(
+    dwarf: &gimli::Dwarf<R<'_>>,
+    unit: &gimli::Unit<R<'_>>,
+    entry: &gimli::DebuggingInformationEntry<'_, '_, R<'_>>,
+    encoding: gimli::Encoding,
+    frame_base: Option<FrameBase>,
+) -> Option<DebugLocalLocation> {
+    let location = entry.attr_value(gimli::DW_AT_location).ok().flatten()?;
+    match location {
+        AttributeValue::Exprloc(expression) => frame_local_expression_location(expression, encoding, frame_base),
+        location @ (AttributeValue::LocationListsRef(_) | AttributeValue::DebugLocListsIndex(_)) => {
+            let mut locations = dwarf.attr_locations(unit, location).ok()??;
+            let mut storage = None;
+            let mut count = 0usize;
+            loop {
+                let Some(location) = locations.next().ok()? else { break; };
+                count += 1;
+                if count > 256 { return None; }
+                let candidate = frame_local_expression_location(location.data, encoding, frame_base)?;
+                if storage.as_ref().is_some_and(|existing| existing != &candidate) { return None; }
+                storage = Some(candidate);
+            }
+            storage
+        }
+        _ => None,
+    }
 }
 
 fn inherited_frame_base<'a>(
@@ -640,18 +674,18 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                     if let Some(f) = cur.as_mut() { f.4 = true; }
                 }
                 gimli::DW_TAG_variable if cur.is_some() && depth > fdepth => {
-                    let Some(frame_base) = local_frame_base else { continue; };
                     if matches!(e.attr_value(gimli::DW_AT_artificial).ok().flatten(), Some(AttributeValue::Flag(true))) {
                         continue;
                     }
                     let Some(name) = inherited_name(&c, &unit, e.offset(), 0) else { continue; };
                     if name.is_empty() { continue; }
-                    let Some(stack_offset) = frame_local_offset(e, unit.encoding(), frame_base).filter(|offset| *offset < 0) else { continue; };
+                    let Some(location) = frame_local_location(&dwarf, &unit, e, unit.encoding(), local_frame_base) else { continue; };
+                    if matches!(location, DebugLocalLocation::Stack(offset) if offset >= 0) { continue; }
                     let Some(type_offset) = inherited_type(&unit, e.offset(), 0) else { continue; };
                     let ty = tidy(&type_name(&c, &unit, Some(type_offset), 0));
                     if ty == "void" { continue; }
                     let function = cur.as_ref().unwrap().0;
-                    debug_locals.push(DebugLocal { function, stack_offset, name, ty });
+                    debug_locals.push(DebugLocal { function, location, name, ty });
                 }
                 _ => {}
             }
