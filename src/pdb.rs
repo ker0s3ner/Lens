@@ -81,7 +81,13 @@ fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::
     }).collect::<Vec<_>>();
     declarations.extend(pdb_aliases(db).into_iter().filter_map(|(_, target, name)| {
         let target_name = if target.0 < 0x1000 { type_name(target, types) } else { types.get(&target).cloned().unwrap_or_default() };
-        (!target_name.is_empty()).then(|| format!("typedef {target_name} {name};"))
+        if target_name.is_empty() { return None; }
+        let declarator = if target_name.contains("(*)(") {
+            target_name.replacen("(*)", &format!("(*{name})"), 1)
+        } else {
+            format!("{target_name} {name}")
+        };
+        Some(format!("typedef {declarator};"))
     }));
     declarations
 }

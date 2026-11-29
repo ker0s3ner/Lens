@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Import PDB function-pointer typedef aliases into the Types database with the alias name in the correct C declarator position.
 - Type remote-debugger checks, thread-information controls, and debug-output calls; summarize `IsDebuggerPresent` detections and distinguish `CheckRemoteDebuggerPresent` API success from its output result.
 - Recover x86/x64 indirect jump tables with a scaled index and base register initialized by RIP-relative `LEA` or an immediate `MOV`.
 - Recover Thumb TBB/TBH tables when the table base is held in a register established by an `ADR` or PC-relative `ADD`/`SUB`.
