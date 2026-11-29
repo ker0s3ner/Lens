@@ -1,5 +1,10 @@
 # Lens 0.6.529 — Fourier
 
+- Read up to 128 bytes from a user-entered address in paused Linux x86_64 native sessions.
+- Prefill the memory address field from RIP when a native x86_64 register snapshot is available.
+- Read local child memory through `process_vm_readv` and keep attached-target reads inside the isolated ptrace helper.
+- Display bounded hex and ASCII rows, report partial reads and OS errors, and copy the returned bytes.
+- Show when an attached-target memory request is pending and accept results only while the target remains paused, discarding stale replies after resume or a later stop.
 - Correlate observed `WriteFile`, `NtWriteFile`, `fwrite`, `write`, and positional/vector write APIs with a later process launch.
 - Correlate the same bounded write-API window with later `LoadLibrary`, `LdrLoadDll`, or `dlopen` calls.
 - Export ordered write/launch and write/code-loading sequences with trace steps, PCs, API names, and heuristic labels.

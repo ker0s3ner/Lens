@@ -9,6 +9,10 @@
 <li>Show general-purpose register values when a Linux x86_64 native-debugger target stops, for local traced children and attached targets.</li>
 <li>Copy the register snapshot as stable name/value text for analysis handoffs.</li>
 <li>Read attached-target registers inside the isolated helper and label the view's Linux x86_64 scope.</li>
+<li>Read up to 128 bytes at a user-entered address while a Linux x86_64 native target is paused, for both local children and attached targets.</li>
+<li>Default the address to RIP when register state is available; show hex/ASCII rows and copy the returned bytes.</li>
+<li>Use the isolated helper for attached-target reads and the Linux process memory API for local children; show short reads and OS errors.</li>
+<li>Show pending attached-target reads and discard asynchronous results when the target resumes or enters a later stop.</li>
 <li>Lift RISC-V atomic swap, add, XOR, AND, and OR instructions as memory updates that return the previous value.</li>
 <li>Lift signed and unsigned RISC-V atomic minimum and maximum for both word and doubleword operations.</li>
 <li>Preserve RV64 sign extension for old values returned by 32-bit atomic operations.</li>

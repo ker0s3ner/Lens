@@ -37,6 +37,7 @@ pub(crate) struct NativeDebugger {
     environment: String,
     working_directory: String,
     input_line: String,
+    memory_address: String,
     start_paused: bool,
 }
 
@@ -57,6 +58,9 @@ struct NativeSession {
     stop_reason: Option<String>,
     stop_signal: Option<libc::c_int>,
     native_registers: Vec<(String, u64)>,
+    memory_snapshot: Option<(u64, Vec<u8>)>,
+    memory_error: Option<String>,
+    memory_pending: bool,
     step_remaining: u32,
     step_target: u32,
     step_completed: u32,
@@ -68,6 +72,10 @@ struct NativeSession {
 enum AttachEvent {
     Stopped(libc::c_int),
     Registers(Vec<(String, u64)>),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Memory(u64, Vec<u8>),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    MemoryError(u64, i32),
     Exited(i32),
     Detached,
     Error(String),
@@ -132,6 +140,14 @@ fn parse_attach_event(line: &str) -> Option<AttachEvent> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(registers) = parse_native_registers(line) {
         return Some(AttachEvent::Registers(registers));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some((address, bytes)) = parse_native_memory(line) {
+        return Some(AttachEvent::Memory(address, bytes));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some((address, code)) = parse_native_memory_error(line) {
+        return Some(AttachEvent::MemoryError(address, code));
     }
     if let Some(signal) = line.strip_prefix("STOP ") {
         return signal.parse().ok().map(AttachEvent::Stopped);
@@ -224,11 +240,33 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                 let command = command.trim();
                 let mut parts = command.split_whitespace();
                 let action = parts.next().unwrap_or("");
-                let signal = parts
-                    .next()
+                let argument = parts.next();
+                let signal = argument
                     .and_then(|value| value.parse::<libc::c_int>().ok())
                     .unwrap_or(0);
                 match action {
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    "READ" => {
+                        let address = argument.and_then(|value| {
+                            u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+                        });
+                        let Some(address) = address else {
+                            let _ = send(
+                                &mut output,
+                                &format!("MEMERR 0000000000000000 {}", libc::EINVAL),
+                            );
+                            continue;
+                        };
+                        if running {
+                            let _ = send(
+                                &mut output,
+                                &format!("MEMERR {address:016x} {}", libc::EBUSY),
+                            );
+                        } else if let Err(error) = send_native_memory(pid, address, &mut output) {
+                            let code = error.raw_os_error().unwrap_or(libc::EIO);
+                            let _ = send(&mut output, &format!("MEMERR {address:016x} {code}"));
+                        }
+                    }
                     "CONTINUE" => match trace_continue(pid, signal) {
                         Ok(()) => running = true,
                         Err(error) => {
@@ -553,6 +591,69 @@ fn parse_native_registers(line: &str) -> Option<Vec<(String, u64)>> {
     (!registers.is_empty()).then_some(registers)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_native_memory(pid: libc::pid_t, address: u64, length: usize) -> io::Result<Vec<u8>> {
+    if length == 0 || length > 256 || address == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "memory read must be 1–256 bytes at a nonzero address",
+        ));
+    }
+    let mut bytes = vec![0_u8; length];
+    let local = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: address as usize as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: both iovecs reference valid buffers for this synchronous read; the target
+    // is stopped and ptrace ownership is held by this process or its isolated helper.
+    let count = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bytes.truncate(count as usize);
+    Ok(bytes)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn send_native_memory(pid: libc::pid_t, address: u64, output: &mut impl Write) -> io::Result<()> {
+    let bytes = read_native_memory(pid, address, 128)?;
+    write!(output, "MEM {address:016x} ")?;
+    for byte in bytes {
+        write!(output, "{byte:02x}")?;
+    }
+    writeln!(output)?;
+    output.flush()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn parse_native_memory(line: &str) -> Option<(u64, Vec<u8>)> {
+    let payload = line.strip_prefix("MEM ")?;
+    let (address, encoded) = payload.split_once(' ')?;
+    let address = u64::from_str_radix(address, 16).ok()?;
+    if encoded.len() > 512
+        || encoded.len() % 2 != 0
+        || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some((address, bytes))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn parse_native_memory_error(line: &str) -> Option<(u64, i32)> {
+    let payload = line.strip_prefix("MEMERR ")?;
+    let (address, code) = payload.split_once(' ')?;
+    Some((u64::from_str_radix(address, 16).ok()?, code.parse().ok()?))
+}
+
 #[cfg(target_os = "macos")]
 fn trace_step(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: address 1 means step the stopped traced child from its current instruction.
@@ -577,6 +678,8 @@ impl NativeSession {
         self.step_remaining = 0;
         self.step_target = 0;
         self.step_completed = 0;
+        self.memory_snapshot = None;
+        self.memory_pending = false;
         self.input_tx = None;
         let status = ExitStatus::from_raw(status);
         let event = if let Some(code) = status.code() {
@@ -593,6 +696,9 @@ impl NativeSession {
         self.state = State::Paused;
         self.stop_signal = Some(signal);
         self.native_registers.clear();
+        self.memory_snapshot = None;
+        self.memory_error = None;
+        self.memory_pending = false;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if !self.attached {
             self.native_registers = read_native_registers(self.pid).unwrap_or_default();
@@ -701,6 +807,9 @@ impl NativeSession {
             stop_reason: None,
             stop_signal: None,
             native_registers: Vec::new(),
+            memory_snapshot: None,
+            memory_error: None,
+            memory_pending: false,
             step_remaining: 0,
             step_target: 0,
             step_completed: 0,
@@ -778,6 +887,15 @@ impl NativeSession {
                     "attach helper returned registers before its initial stop",
                 ));
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            AttachEvent::Memory(_, _) | AttachEvent::MemoryError(_, _) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "attach helper returned memory before the session started",
+                ));
+            }
             AttachEvent::Exited(status) => (State::Exited(ExitStatus::from_raw(status)), None),
             AttachEvent::Error(error) => {
                 let _ = helper.kill();
@@ -845,6 +963,9 @@ impl NativeSession {
             stop_reason: None,
             stop_signal,
             native_registers: Vec::new(),
+            memory_snapshot: None,
+            memory_error: None,
+            memory_pending: false,
             step_remaining: 0,
             step_target: 0,
             step_completed: 0,
@@ -1001,11 +1122,21 @@ impl NativeSession {
             let mut detached = false;
             let mut helper_error = None;
             let mut registers = None;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let mut memory = None;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let mut memory_error = None;
             if let Some(events) = &self.attach_events {
                 loop {
                     match events.try_recv() {
                         Ok(AttachEvent::Stopped(signal)) => stopped = Some(signal),
                         Ok(AttachEvent::Registers(snapshot)) => registers = Some(snapshot),
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        Ok(AttachEvent::Memory(address, bytes)) => memory = Some((address, bytes)),
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        Ok(AttachEvent::MemoryError(address, code)) => {
+                            memory_error = Some((address, code))
+                        }
                         Ok(AttachEvent::Exited(status)) => exited = Some(status),
                         Ok(AttachEvent::Detached) => detached = true,
                         Ok(AttachEvent::Error(error)) => helper_error = Some(error),
@@ -1023,11 +1154,15 @@ impl NativeSession {
                 self.state = State::Detached;
                 self.traced = false;
                 self.detach_pending = false;
+                self.memory_snapshot = None;
+                self.memory_pending = false;
                 self.record_event("Detached; target process continues without Lens".into());
                 return Ok(());
             }
             if let Some(error) = helper_error {
                 self.state = State::OwnershipLost;
+                self.memory_snapshot = None;
+                self.memory_pending = false;
                 self.record_event(format!("Native attach helper stopped: {error}"));
                 return Err(io::Error::other(error));
             }
@@ -1064,6 +1199,25 @@ impl NativeSession {
                 }
             } else if let Some(snapshot) = registers {
                 self.native_registers = snapshot;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some((address, bytes)) = memory {
+                if stopped.is_none() && self.state == State::Paused {
+                    self.memory_snapshot = Some((address, bytes));
+                    self.memory_error = None;
+                    self.memory_pending = false;
+                }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some((address, code)) = memory_error {
+                if stopped.is_none() && self.state == State::Paused {
+                    self.memory_snapshot = None;
+                    self.memory_error = Some(format!(
+                        "Read at 0x{address:016x} failed: {}",
+                        io::Error::from_raw_os_error(code)
+                    ));
+                    self.memory_pending = false;
+                }
             }
             return Ok(());
         }
@@ -1148,6 +1302,8 @@ impl NativeSession {
                 .unwrap_or(0);
             self.send_attach_command(&format!("CONTINUE {signal}"))?;
             self.native_registers.clear();
+            self.memory_snapshot = None;
+            self.memory_pending = false;
             self.stop_signal = None;
             self.state = State::Running;
             return Ok(());
@@ -1159,6 +1315,8 @@ impl NativeSession {
                 .unwrap_or(0);
             trace_continue(self.pid, signal)?;
             self.native_registers.clear();
+            self.memory_snapshot = None;
+            self.memory_pending = false;
             self.stop_signal = None;
             self.state = State::Running;
             Ok(())
@@ -1232,6 +1390,27 @@ impl NativeSession {
                     io::Error::new(io::ErrorKind::BrokenPipe, "attach helper has exited")
                 }
             })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn read_memory(&mut self, address: u64) -> io::Result<()> {
+        self.poll()?;
+        if self.state != State::Paused {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "memory inspection requires a paused native process",
+            ));
+        }
+        self.memory_snapshot = None;
+        self.memory_error = None;
+        if self.attached {
+            self.send_attach_command(&format!("READ {address:016x}"))?;
+            self.memory_pending = true;
+            Ok(())
+        } else {
+            self.memory_snapshot = Some((address, read_native_memory(self.pid, address, 128)?));
+            Ok(())
+        }
     }
 
     fn send_line(&self, line: &str) -> io::Result<()> {
@@ -1512,6 +1691,85 @@ impl LensApp {
                         ui.end_row();
                     }
                 });
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if self.native_debugger.memory_address.is_empty() {
+                if let Some((_, rip)) = session
+                    .native_registers
+                    .iter()
+                    .find(|(name, _)| name == "rip")
+                {
+                    self.native_debugger.memory_address = format!("0x{rip:016x}");
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Memory address");
+                ui.text_edit_singleline(&mut self.native_debugger.memory_address)
+                    .on_hover_text("Read up to 128 bytes from a paused Linux x86_64 target. Enter a hexadecimal address.");
+                let address = self.native_debugger.memory_address.trim()
+                    .strip_prefix("0x").or_else(|| self.native_debugger.memory_address.trim().strip_prefix("0X"))
+                    .and_then(|value| u64::from_str_radix(value, 16).ok());
+                if ui.add_enabled(session.state == State::Paused, egui::Button::new("Read 128 bytes")).clicked() {
+                    match address {
+                        Some(address) => {
+                            if let Err(error) = session.read_memory(address) {
+                                session.memory_error = Some(error.to_string());
+                            }
+                        }
+                        None => session.memory_error = Some("Enter a valid hexadecimal address.".into()),
+                    }
+                }
+            });
+            if let Some(error) = &session.memory_error {
+                ui.label(error);
+            }
+            if session.memory_pending {
+                ui.label("Reading target memory…");
+            }
+            if let Some((address, bytes)) = &session.memory_snapshot {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Memory at 0x{address:016x} · {} byte(s) read",
+                        bytes.len()
+                    ));
+                    if ui.small_button("Copy bytes").clicked() {
+                        ui.ctx().copy_text(
+                            bytes
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("native-memory-preview")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for (line, chunk) in bytes.chunks(16).enumerate() {
+                            let hex = chunk
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let ascii = chunk
+                                .iter()
+                                .map(|byte| {
+                                    if byte.is_ascii_graphic() || *byte == b' ' {
+                                        *byte as char
+                                    } else {
+                                        '.'
+                                    }
+                                })
+                                .collect::<String>();
+                            ui.monospace(format!(
+                                "{:016x}  {hex:<47}  {ascii}",
+                                address.saturating_add((line * 16) as u64)
+                            ));
+                        }
+                    });
+            }
         }
         if session.live() && !session.attached {
             ui.horizontal(|ui| {
