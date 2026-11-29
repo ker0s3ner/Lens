@@ -715,6 +715,7 @@ impl Fmt<'_> {
         if depth > self.structs.len() { return None; }
         if def.is_union && def.fields.len() > 1 { return None; }
         let mut fields = def.fields.iter().filter(|field| {
+            if field.name.is_empty() { return false; }
             let end = field.off as i64 + field.size as i64;
             offset >= field.off as i64 && offset < end
         });
@@ -760,6 +761,7 @@ impl Fmt<'_> {
     ) -> Option<(String, i64, i64, Option<String>)> {
         if depth > self.structs.len() || def.is_union && def.fields.len() > 1 { return None; }
         let mut fields = def.fields.iter().filter(|field| {
+            if field.name.is_empty() { return false; }
             let start = field.off as i64;
             offset >= start && offset < start + field.size as i64
         });

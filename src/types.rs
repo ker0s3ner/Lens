@@ -291,7 +291,10 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
             (Some(a), Some(b)) if b > a => (format!("{}{}", &d[..a], &d[b + 1..]), d[a + 1..b].trim().parse::<u32>().ok().or_else(|| u32::from_str_radix(d[a + 1..b].trim().trim_start_matches("0x"), 16).ok()).ok_or(format!("Unsupported array size in `{decl}`"))?),
             _ => (d.to_string(), 1),
         };
-        let (fname, ty, stars) = if let Some((ret, tail)) = d.split_once("(*") {
+        let (fname, ty, stars) = if bit_width.is_some() && integer_bitfield_type(d, known) && size_align(d, ptr, known).is_some() {
+            // C permits unnamed nonzero-width bitfields as explicit padding.
+            (String::new(), d.trim().to_string(), 0)
+        } else if let Some((ret, tail)) = d.split_once("(*") {
             // Common C function-pointer field: `int (*callback)(int, void *)`.
             let (name, params) = tail.split_once(')').ok_or(format!("Can't read the function-pointer field `{}`", decl.trim()))?;
             let stars = 1 + name.chars().take_while(|c| *c == '*').count();
@@ -317,6 +320,9 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
         if let Some(width) = bit_width {
             if stars != 0 || !integer_bitfield_type(&ty, known) || !matches!(sz, 1 | 2 | 4 | 8) || width as u32 > sz * 8 {
                 return Err(format!("Bitfield `{}` must fit an integer storage type of at most 64 bits", fname));
+            }
+            if !fname.is_empty() && fields.iter().any(|field: &Field| field.name == fname) {
+                return Err(format!("Duplicate field name `{fname}`"));
             }
             let share = bit_unit.as_ref().filter(|(_, unit_size, used, unit_ty)| *unit_size == sz && compatible_bitfield_storage(unit_ty, &ty) && *used + width as u32 <= sz * 8).cloned();
             let (unit_addr, bit_off, used) = if is_union {

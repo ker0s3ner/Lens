@@ -1525,6 +1525,7 @@ pub fn build_names(an: &Analysis, ann: &Annotations, det: &Detection, bin: &Bina
             }
         } else {
             for field in crate::types::flatten_fields(&bin.debug_structs, def) {
+                if field.name.is_empty() { continue; }
                 let address = a.saturating_add(field.off as u64);
                 m.entry(address).or_insert((field.name, NameKind::Data));
             }
