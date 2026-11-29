@@ -118,7 +118,7 @@
 <li>Preserve single- and double-precision PowerPC and RISC-V <code>fmadd</code>, <code>fmsub</code>, <code>fnmadd</code>, and <code>fnmsub</code> instructions as fused <code>fmaf()</code>/<code>fma()</code> pseudocode expressions, retaining fused rounding and addend/result negation.</li>
 <li>Preserve RISC-V <code>fmin</code>/<code>fmax</code> and Zfa <code>fminm</code>/<code>fmaxm</code> as explicit pseudocode calls, keeping their distinct NaN behavior and the architectural <code>-0.0 &lt; +0.0</code> rule.</li>
 <li>Preserve MIPS Release 6 <code>min</code>/<code>max</code> with explicit NaN-suppressing <code>fmin</code>/<code>fmax</code> pseudocode semantics.</li>
-<li>Preserve MIPS floating-point compare predicates in named FCC values and make <code>bc1t</code>/<code>bc1f</code> branches consume the selected condition code, retaining unordered predicates as explicit architecture operations.</li>
+<li>Preserve all 16 standard MIPS floating-point compare predicates in named FCC values and make <code>bc1t</code>/<code>bc1f</code> branches consume the selected condition code, retaining ordered and unordered predicates as explicit architecture operations.</li>
 <li>Capture native Linux AArch64 general registers using <code>NT_PRSTATUS</code> and read up to 128 bytes from paused local or attached targets.</li>
 <li>Recover Thumb-2 register-indexed <code>ldr pc</code> switch tables from PC-relative, literal-pool, or <code>movw</code>/<code>movt</code> address setup and validate absolute or signed-relative case entries.</li>
 <li>Recover ARM32 indexed <code>ldr pc</code> switch tables with ADR, PC-relative arithmetic, literal loads, or paired <code>movw</code>/<code>movt</code> table bases.</li>

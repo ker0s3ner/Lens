@@ -1225,7 +1225,10 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let helper = if base_mn == "min" { "fmin" } else { "fmax" };
             set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![left, right]));
         }
-        (Fam::Mips, m) if matches!(m, "c.eq" | "c.lt" | "c.le" | "c.ueq" | "c.ult" | "c.ule") && ops.len() >= 2 => {
+        (Fam::Mips, m) if matches!(m,
+            "c.f" | "c.un" | "c.eq" | "c.ueq" | "c.olt" | "c.ult" | "c.ole" | "c.ule"
+                | "c.sf" | "c.ngle" | "c.seq" | "c.ngl" | "c.lt" | "c.nge" | "c.le" | "c.ngt"
+        ) && ops.len() >= 2 => {
             let cc_index = ops.iter().position(|op| {
                 let token = op.trim().trim_start_matches('$');
                 token.strip_prefix("fcc").and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n < 8)
