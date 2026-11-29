@@ -16,7 +16,7 @@
 - Preserve the existing integer-only behavior for non-RISC-V architectures and RISC-V soft-float binaries.
 - Avoid guessing register assignments for typed signatures that exceed currently modeled register capacity.
 
-Homogeneous aggregate classification, stack-passed typed arguments, indirect-call prototype recovery, and compiler-generated hard-float corpus validation remain roadmap work. GitHub Actions release gates must pass before publication. No local app build or installation was performed.
+Homogeneous aggregate classification, stack-passed typed arguments, indirect-call prototype recovery, and compiler-generated hard-float corpus validation remain roadmap work. GitHub Actions passed unit tests, smoke corpus, golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `3797ffc01ace9d754437cdaab2d7c80291a0292b816e56a1febbdf0dc629ec1a`. No local app build or installation was performed.
 
 
 # Lens 0.6.533 — Fourier
