@@ -1,3 +1,28 @@
+# Lens 0.6.530 — Fourier
+
+- Lift common RISC-V compressed integer ALU forms (`c.sub`, `c.and`, `c.or`, `c.xor`, and `c.andi`) into expressions using the destination's current value where the ISA uses a two-operand form.
+- Recover compressed `c.addw`, `c.subw`, and `c.addiw` with explicit 32-bit arithmetic and sign extension on RV64.
+- Resolve `c.addi4spn` from the architectural stack pointer, including disassemblers that omit the implicit source operand.
+- Lift compressed `c.lui` as a RISC-V upper-immediate load.
+- Lift compressed `c.slli`, `c.srli`, and `c.srai` with XLEN-specific shift masks and signed right-shift behavior.
+- Correct RISC-V arithmetic-right-shift widths for RV32 versus RV64 instead of always treating the input as 64-bit.
+- Render `csrrw`, `csrrs`, and `csrrc` as named CSR write, set-bit, and clear-bit operations while preserving the returned old CSR value.
+- Preserve immediate CSR variants with explicit immediate-operation names and values.
+- Handle CSR aliases such as `csrr`, `csrw`, `csrs`, and `csrc`, including side effects when the destination is `zero`.
+- Render cycle, time, and retired-instruction counter reads, including RV32 high-half aliases.
+- Track MIPS `mthi` and `mtlo` writes so later HI/LO reads and multiply-accumulate operations use the assigned values.
+- Invalidate MIPS HI/LO values across calls because the ABI treats these implicit registers as caller-clobbered.
+- Recognize PDB pointer-to-array declarators as pointers in type classification and pointer-member navigation.
+- Preserve PDB pointer-to-array pointee types through decompiler dereferences, conditional merges, and pointer arithmetic.
+- Include pointer-to-array members in pointer xref discovery for PDB and analyst-applied layouts.
+- Lift PowerPC `add.` and `addic.` results into condition state for following branches.
+- Preserve PowerPC `subf.` operand order and compare its result for following conditional branches.
+- Preserve condition state from PowerPC `and.`, `andi.`, and `andis.` record forms.
+- Preserve condition state from PowerPC `or.` and `xor.` record forms.
+- Lift PowerPC `nor.` and retain its result in condition state.
+- Keep raw CSR names and values visible in pseudocode helper calls so unsupported CSR semantics are not silently discarded.
+- Continue to use conservative fallbacks for unsupported instruction families and unknown pointer layouts.
+
 # Lens 0.6.529 — Fourier
 
 - Import fieldless DWARF variant-part enums with explicit discriminant values; skip payload-bearing or incomplete variant layouts.

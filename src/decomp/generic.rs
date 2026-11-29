@@ -890,6 +890,13 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
                 };
                 if !skip {
                     dc.g_call(&mut st, addr, callee, nr);
+                    if fm == Fam::Mips {
+                        // MIPS ABIs treat HI/LO as caller-clobbered state. Do
+                        // not let a pre-call accumulator leak into an MADD,
+                        // MFHI, or MFLO after the call returns.
+                        st.env.remove(&MIPS_HI);
+                        st.env.remove(&MIPS_LO);
+                    }
                 }
                 if st.out_args_used {
                     term = Term::Stop;
@@ -1537,16 +1544,75 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 set(dc, st, 0, Ex::Num(((n << 12) as i64).wrapping_add(addr as i64)));
             }
         }
-        (Fam::Rv | Fam::Mips, "lui") => {
+        (Fam::Rv, "rdcycle" | "rdtime" | "rdinstret" | "rdcycleh" | "rdtimeh" | "rdinstreth") if !ops.is_empty() => {
+            let counter = base_mn.strip_prefix("rd").unwrap_or(base_mn);
+            set(dc, st, 0, Ex::Call(Box::new(var("__riscv_read_counter")), vec![var(counter)]));
+        }
+        (Fam::Rv, "csrrw" | "csrrs" | "csrrc" | "csrrwi" | "csrrsi" | "csrrci" | "csrr" | "csrw" | "csrs" | "csrc" | "csrwi" | "csrsi" | "csrci") if ops.len() >= 2 => {
+            let has_destination = matches!(base_mn, "csrrw" | "csrrs" | "csrrc" | "csrrwi" | "csrrsi" | "csrrci" | "csrr");
+            let csr_index = if has_destination { 1 } else { 0 };
+            let csr = Ex::Raw(o(csr_index).to_string());
+            let source_index = csr_index + 1;
+            let operation = match base_mn {
+                "csrrw" | "csrw" => "__riscv_csr_write",
+                "csrrs" | "csrs" => "__riscv_csr_set_bits",
+                "csrrc" | "csrc" => "__riscv_csr_clear_bits",
+                "csrrwi" | "csrwi" => "__riscv_csr_write_imm",
+                "csrrsi" | "csrsi" => "__riscv_csr_set_bits_imm",
+                "csrrci" | "csrci" => "__riscv_csr_clear_bits_imm",
+                "csrr" => "__riscv_csr_read",
+                _ => unreachable!("CSR operations were matched above"),
+            };
+            let immediate = matches!(base_mn, "csrrwi" | "csrrsi" | "csrrci" | "csrwi" | "csrsi" | "csrci");
+            let mut args = vec![csr];
+            if base_mn != "csrr" {
+                let source = if immediate {
+                    parse_imm(o(source_index)).map(Ex::Num).unwrap_or_else(|| Ex::Raw(o(source_index).to_string()))
+                } else {
+                    dc.g_val(st, o(source_index), None)
+                };
+                args.push(source);
+            }
+            let call = Ex::Call(Box::new(var(operation)), args);
+            if has_destination && reg(0).is_some_and(|destination| destination.i != ZERO) {
+                set(dc, st, 0, call);
+            } else {
+                st.stmts.push((addr, Stmt::Expr(call)));
+            }
+        }
+        (Fam::Rv | Fam::Mips, "lui") | (Fam::Rv, "c.lui") => {
             if let Some(n) = parse_imm(o(1)) {
                 set(dc, st, 0, Ex::Num(if fm == Fam::Rv { n << 12 } else { n << 16 }));
             }
         }
         // ---------------------------------------------------------- arithmetic
-        (Fam::Rv, "addw" | "addiw") if ops.len() >= 3 => {
-            let left = dc.g_val(st, o(1), None);
-            let right = dc.g_val(st, o(2), None);
+        (Fam::Rv, "addw" | "addiw" | "c.addw" | "c.addiw") if ops.len() >= 2 => {
+            let (left, right) = if ops.len() >= 3 {
+                (dc.g_val(st, o(1), None), dc.g_val(st, o(2), None))
+            } else {
+                // Some disassemblers print the compressed two-operand alias;
+                // its destination is also the first source.
+                (dc.g_val(st, o(0), None), dc.g_val(st, o(1), None))
+            };
             let result = rv_word_arithmetic("+", left, right);
+            set(dc, st, 0, result);
+        }
+        (Fam::Rv, "c.addi4spn") if ops.len() >= 2 => {
+            let stack = if ops.len() >= 3 {
+                dc.g_val(st, o(1), None)
+            } else {
+                dc.g_rd(st, R { i: abi_sp(), w: reg(0).map(|r| r.w).unwrap_or(8) })
+            };
+            let amount = dc.g_val(st, ops.len() - 1, None);
+            set(dc, st, 0, bin("+", stack, amount));
+        }
+        (Fam::Rv, "subw" | "c.subw") if ops.len() >= 2 => {
+            let (left, right) = if ops.len() >= 3 {
+                (dc.g_val(st, o(1), None), dc.g_val(st, o(2), None))
+            } else {
+                (dc.g_val(st, o(0), None), dc.g_val(st, o(1), None))
+            };
+            let result = rv_word_arithmetic("-", left, right);
             set(dc, st, 0, result);
         }
         (Fam::A64 | Fam::A32, "add") | (Fam::Rv, "add" | "addi" | "c.add" | "c.addi") | (Fam::Mips, "add" | "addu" | "addi" | "addiu" | "daddu" | "daddiu") | (Fam::Ppc, "add" | "addi" | "addis" | "addic" | "addic.") | (Fam::M68k, "add" | "adda" | "addq") => {
@@ -1556,9 +1622,10 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 let v = bin("+", a, match b { Ex::Num(n) => Ex::Num(n << 16), x => bin("<<", x, Ex::Num(16)) });
                 set(dc, st, 0, v);
             } else {
-                arith(dc, st, "+", fm == Fam::M68k && base_mn != "adda")
+                arith(dc, st, "+", fm == Fam::M68k && base_mn != "adda" || fm == Fam::Ppc && base_mn == "addic.")
             }
         }
+        (Fam::Ppc, "add.") => arith(dc, st, "+", true),
         (Fam::Rv, "sh1add" | "sh2add" | "sh3add" | "sh1add.uw" | "sh2add.uw" | "sh3add.uw") if ops.len() >= 3 => {
             let base = dc.g_val(st, o(1), None);
             let index = dc.g_val(st, o(2), None);
@@ -1578,17 +1645,12 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             set(dc, st, 0, bin(op, left, right));
         }
         (Fam::A64 | Fam::A32, "adds") => arith(dc, st, "+", true),
-        (Fam::Rv, "subw") if ops.len() >= 3 => {
-            let left = dc.g_val(st, o(1), None);
-            let right = dc.g_val(st, o(2), None);
-            let result = rv_word_arithmetic("-", left, right);
-            set(dc, st, 0, result);
-        }
-        (Fam::A64 | Fam::A32, "sub") | (Fam::Rv, "sub") | (Fam::Mips, "sub" | "subu" | "dsubu") | (Fam::M68k, "sub" | "suba" | "subq") => arith(dc, st, "-", fm == Fam::M68k && base_mn != "suba"),
+        (Fam::A64 | Fam::A32, "sub") | (Fam::Rv, "sub" | "c.sub") | (Fam::Mips, "sub" | "subu" | "dsubu") | (Fam::M68k, "sub" | "suba" | "subq") => arith(dc, st, "-", fm == Fam::M68k && base_mn != "suba"),
         (Fam::A64 | Fam::A32, "subs") => arith(dc, st, "-", true),
-        (Fam::Ppc, "subf") => {
+        (Fam::Ppc, "subf" | "subf.") => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
+            if base_mn == "subf." { st.flags = Flags::Cmp(b.clone(), a.clone()); }
             set(dc, st, 0, bin("-", b, a));
         }
         (Fam::Ppc, "subfic") if ops.len() >= 3 => {
@@ -1813,6 +1875,13 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 .unwrap_or_else(|| Ex::Call(Box::new(var(if base_mn == "mflo" { "__mips_lo" } else { "__mips_hi" })), vec![]));
             set(dc, st, 0, v);
         }
+        (Fam::Mips, "mtlo" | "mthi") if !ops.is_empty() => {
+            // These instructions explicitly seed the implicit HI/LO pair.
+            // Preserve that value so a following MADD/MSUB uses the actual
+            // accumulator instead of an unknown architectural-state helper.
+            let value = dc.g_val(st, o(0), None);
+            st.env.insert(if base_mn == "mtlo" { MIPS_LO } else { MIPS_HI }, value);
+        }
         (Fam::A32, "ubfx" | "sbfx") if ops.len() >= 4 => {
             let src = dc.g_val(st, o(1), None);
             let lsb = parse_imm(&ops[2]).unwrap_or(0).clamp(0, 31) as u32;
@@ -1900,7 +1969,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             arith(dc, st, operator, false)
         }
         (Fam::M68k, "divu" | "divs") => arith(dc, st, "/", true),
-        (Fam::A64 | Fam::A32, "and") | (Fam::Rv | Fam::Mips, "and" | "andi") | (Fam::Ppc, "and" | "andi." | "andis.") | (Fam::M68k, "and") => arith(dc, st, "&", fm == Fam::M68k),
+        (Fam::A64 | Fam::A32, "and") | (Fam::Rv | Fam::Mips, "and" | "andi") | (Fam::Rv, "c.and" | "c.andi") | (Fam::Ppc, "and" | "and." | "andi." | "andis.") | (Fam::M68k, "and") => arith(dc, st, "&", fm == Fam::M68k || fm == Fam::Ppc && matches!(base_mn, "and." | "andi." | "andis.")),
         (Fam::A64 | Fam::A32, "bic" | "bics" | "orn" | "orns" | "eon" | "eons") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
@@ -1908,29 +1977,31 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let op = if base == "bic" { "&" } else if base == "orn" { "|" } else { "^" };
             set(dc, st, 0, bin(op, a, Ex::Un("~", Box::new(b))));
         }
-        (Fam::Mips, "nor") | (Fam::Ppc, "nor" | "nand" | "eqv" | "andc" | "orc") if ops.len() >= 3 => {
+        (Fam::Mips, "nor") | (Fam::Ppc, "nor" | "nor." | "nand" | "eqv" | "andc" | "orc") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
             let inner = match base_mn {
-                "nor" => bin("|", a, b),
+                "nor" | "nor." => bin("|", a, b),
                 "nand" => bin("&", a, b),
                 "eqv" => bin("^", a, b),
                 "andc" => return set(dc, st, 0, bin("&", a, Ex::Un("~", Box::new(b)))),
                 _ => return set(dc, st, 0, bin("|", a, Ex::Un("~", Box::new(b)))),
             };
-            set(dc, st, 0, Ex::Un("~", Box::new(inner)));
+            let value = Ex::Un("~", Box::new(inner));
+            if base_mn == "nor." { st.flags = Flags::Op(value.clone()); }
+            set(dc, st, 0, value);
         }
         (Fam::A64 | Fam::A32, "ands") => arith(dc, st, "&", true),
-        (Fam::A64 | Fam::A32, "orr") | (Fam::Rv | Fam::Mips, "or" | "ori") | (Fam::Ppc, "or" | "ori" | "oris") | (Fam::M68k, "or") => {
+        (Fam::A64 | Fam::A32, "orr") | (Fam::Rv | Fam::Mips, "or" | "ori") | (Fam::Rv, "c.or") | (Fam::Ppc, "or" | "or." | "ori" | "oris") | (Fam::M68k, "or") => {
             if fm == Fam::Ppc && base_mn == "oris" {
                 let a = dc.g_val(st, o(1), None);
                 let b = dc.g_val(st, o(2), None);
                 set(dc, st, 0, bin("|", a, match b { Ex::Num(n) => Ex::Num(n << 16), x => x }));
             } else {
-                arith(dc, st, "|", fm == Fam::M68k)
+                arith(dc, st, "|", fm == Fam::M68k || fm == Fam::Ppc && base_mn == "or.")
             }
         }
-        (Fam::A64 | Fam::A32, "eor") | (Fam::Rv | Fam::Mips, "xor" | "xori") | (Fam::Ppc, "xor" | "xori") | (Fam::M68k, "eor") => arith(dc, st, "^", fm == Fam::M68k),
+        (Fam::A64 | Fam::A32, "eor") | (Fam::Rv | Fam::Mips, "xor" | "xori") | (Fam::Rv, "c.xor") | (Fam::Ppc, "xor" | "xor." | "xori") | (Fam::M68k, "eor") => arith(dc, st, "^", fm == Fam::M68k || fm == Fam::Ppc && base_mn == "xor."),
         (Fam::A64 | Fam::A32, "bic") => {
             let a = dc.g_val(st, o(1), None);
             let b = shifted(dc, st, 2);
@@ -2084,17 +2155,18 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let helper = match base_mn { "ror" => "ror", "roxl" => "rol_with_extend", "roxr" => "ror_with_extend", _ => "rol" };
             set(dc, st, 1, Ex::Call(Box::new(var(helper)), vec![value, amount]));
         }
-        (Fam::Rv, "sll" | "slli" | "sllw" | "slliw") if ops.len() >= 3 => {
+        (Fam::Rv, "sll" | "slli" | "sllw" | "slliw" | "c.slli") if ops.len() >= 2 => {
             let word_result = matches!(base_mn, "sllw" | "slliw");
             let width = if word_result { 4 } else { reg(0).map(|register| register.w).unwrap_or(8) };
-            let (value, amount) = unsigned_operands(width, dc.g_val(st, o(1), None), dc.g_val(st, o(2), None));
+            let (value_index, amount_index) = if ops.len() >= 3 { (1, 2) } else { (0, 1) };
+            let (value, amount) = unsigned_operands(width, dc.g_val(st, o(value_index), None), dc.g_val(st, o(amount_index), None));
             let amount = bin("&", amount, Ex::Num(i64::from(width * 8 - 1)));
             let result = bin("<<", value, amount);
             let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else { result };
             set(dc, st, 0, result);
         }
         (Fam::A64, "lsl" | "lslv") | (Fam::A32, "lsl") | (Fam::Mips, "sll" | "sllv" | "dsll") | (Fam::Ppc, "slw" | "slwi" | "sld") | (Fam::M68k, "lsl" | "asl") => arith(dc, st, "<<", fm == Fam::M68k),
-        (Fam::A64, "lsr" | "lsrv") | (Fam::A32, "lsr") | (Fam::Rv, "srl" | "srli" | "srlw" | "srliw") | (Fam::Mips, "srl" | "srlv" | "dsrl") | (Fam::Ppc, "srw" | "srwi" | "srd") | (Fam::M68k, "lsr") => {
+        (Fam::A64, "lsr" | "lsrv") | (Fam::A32, "lsr") | (Fam::Rv, "srl" | "srli" | "srlw" | "srliw" | "c.srli") | (Fam::Mips, "srl" | "srlv" | "dsrl") | (Fam::Ppc, "srw" | "srwi" | "srd") | (Fam::M68k, "lsr") => {
             let word_result = fm == Fam::Rv && matches!(base_mn, "srlw" | "srliw");
             let (value, amount, dst) = if fm == Fam::M68k && ops.len() >= 2 {
                 (m68k_value(dc, st, 1), m68k_value(dc, st, 0), 1)
@@ -2123,7 +2195,16 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let result = Ex::Cast("int32_t", Box::new(bin(">>", value, amount)));
             set(dc, st, 0, result);
         }
-        (Fam::A64, "asr" | "asrv") | (Fam::A32, "asr") | (Fam::Rv, "sra" | "srai") | (Fam::Mips, "sra" | "srav") | (Fam::Ppc, "sraw" | "srawi" | "srad") | (Fam::M68k, "asr") => {
+        (Fam::Rv, "sra" | "srai" | "c.srai") if ops.len() >= 2 => {
+            let width = reg(0).map(|register| register.w).unwrap_or(8);
+            let signed_type = if width == 4 { "int32_t" } else { "int64_t" };
+            let (value_index, amount_index) = if ops.len() >= 3 { (1, 2) } else { (0, 1) };
+            let value = Ex::Cast(signed_type, Box::new(dc.g_val(st, o(value_index), None)));
+            let amount = dc.g_val(st, amount_index, None);
+            let amount = bin("&", amount, Ex::Num(i64::from(width * 8 - 1)));
+            set(dc, st, 0, bin(">>", value, amount));
+        }
+        (Fam::A64, "asr" | "asrv") | (Fam::A32, "asr") | (Fam::Mips, "sra" | "srav") | (Fam::Ppc, "sraw" | "srawi" | "srad") | (Fam::M68k, "asr") => {
             let (a, b, dst) = if fm == Fam::M68k && ops.len() >= 2 {
                 (dc.g_val(st, o(1), None), dc.g_val(st, o(0), None), 1)
             } else if ops.len() >= 3 {

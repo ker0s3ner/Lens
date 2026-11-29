@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.530 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">GitHub candidate · release build pending</p><h1>0.6.530 — Fourier</h1><p class="lead">Broader compressed RISC-V decompilation, explicit CSR operations, improved PowerPC branch conditions, and deeper PDB pointer-to-array recovery.</p>
+<ul>
+<li>Lift compressed RISC-V <code>c.sub</code>, <code>c.and</code>, <code>c.or</code>, <code>c.xor</code>, and <code>c.andi</code> using the destination's current value for two-operand encodings.</li>
+<li>Recover <code>c.addw</code>, <code>c.subw</code>, and <code>c.addiw</code> with RV64 32-bit sign extension.</li>
+<li>Resolve <code>c.addi4spn</code> from SP even when the decoder omits the implicit source operand.</li>
+<li>Lift compressed <code>c.lui</code> and shift forms <code>c.slli</code>, <code>c.srli</code>, and <code>c.srai</code> with XLEN-aware semantics.</li>
+<li>Use RV32 or RV64 width for arithmetic right shifts instead of forcing a 64-bit operand.</li>
+<li>Render RISC-V CSR swap, bit-set, and bit-clear operations explicitly and preserve the previous CSR value returned to the destination.</li>
+<li>Keep immediate CSR operations distinct from register-source operations, including <code>csrrwi</code>, <code>csrrsi</code>, and <code>csrrci</code>.</li>
+<li>Handle <code>csrr</code>, <code>csrw</code>, <code>csrs</code>, and <code>csrc</code> aliases, including write side effects when the destination is <code>zero</code>.</li>
+<li>Render cycle, time, and retired-instruction counter reads, including high-half aliases.</li>
+<li>Track MIPS <code>mthi</code>/<code>mtlo</code> assignments through later HI/LO reads and multiply-accumulate operations in the same block.</li>
+<li>Clear tracked MIPS HI/LO state across function calls, which may clobber those implicit registers.</li>
+<li>Recognize PDB pointer-to-array declarators as pointers in type classification and pointer navigation.</li>
+<li>Preserve pointer-to-array pointee types through decompiler dereferences, conditional merges, and pointer arithmetic.</li>
+<li>Include pointer-to-array fields in typed pointer cross-reference discovery.</li>
+<li>Lift PowerPC <code>add.</code> and <code>addic.</code> condition results for following branches.</li>
+<li>Preserve PowerPC <code>subf.</code> operand order and condition result.</li>
+<li>Track condition results from PowerPC <code>and.</code>, <code>andi.</code>, and <code>andis.</code>.</li>
+<li>Track condition results from PowerPC <code>or.</code> and <code>xor.</code>.</li>
+<li>Lift PowerPC <code>nor.</code> and preserve its condition result.</li>
+<li>Keep unsupported instruction families and unknown pointer layouts on explicit conservative fallbacks.</li>
+</ul>
+<p class="note">The 50% IDA Pro parity goal remains unmet. The latest published release is 0.6.529; 0.6.530 awaits GitHub build and regression gates. No local build or installation is performed.</p>
+<p><a href="releases.html">Back to all releases</a></p></main></body></html>

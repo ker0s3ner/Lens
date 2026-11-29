@@ -105,6 +105,23 @@ fn pointer_target_type(ty: &str, structs: &[crate::types::StructDef]) -> Option<
     let mut pointer = false;
     for _ in 0..=structs.len() {
         current = unqualified_type(&current).to_string();
+        if let Some((prefix, tail)) = current.split_once("(*") {
+            if let Some((stars, suffix)) = tail.split_once(')') {
+                if suffix.trim_start().starts_with('[') {
+                    // The `(*` delimiter already consumes one pointer level;
+                    // the remaining stars describe the pointee declarator.
+                    let remaining = stars.trim().chars().filter(|ch| *ch == '*').collect::<String>();
+                    current = if remaining.is_empty() {
+                        format!("{} {}", prefix.trim(), suffix.trim())
+                    } else {
+                        format!("{} ({} ){}", prefix.trim(), remaining, suffix.trim()).replace(" )", ")")
+                    };
+                    pointer = true;
+                    if !remaining.is_empty() { return Some(current); }
+                    continue;
+                }
+            }
+        }
         if let Some(target) = current.strip_suffix('*') {
             pointer = true;
             current = target.trim().to_string();
