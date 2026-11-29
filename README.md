@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.539 — Fourier**. Lens now infers target-width `ptrdiff_t` for pointer differences with known compatible complete object targets, and uses one reverse pass for CFG merge reaching definitions. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.539), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `256f2f81b433d5bcfc6ec414553478561c8c4f4b60df4fa3bdd2fa73e5814774`. No local app build or installation was performed.
+Latest published GitHub build: **0.6.540 — Fourier**. Lens now recovers unary integer promotions, signed/unsigned 128-bit values, enum ranges, and fixed-width Windows/POSIX scalar types. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.540), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `a17ded76e306d54e02e8440dfcfb88ac978ee45c6f87f4665b9bfb431ec8e78a`. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
@@ -37,11 +37,11 @@ The **0.6.534 — Fourier** release reads the RISC-V ELF floating-point ABI and 
 
 The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument recovery for incoming parameters and direct calls, retaining prototype order across integer registers, floating-point registers, and stack slots. GitHub Actions passed the release gates. Artifact SHA-256: `87060b46b59fbd7cc6b140f7762226e3308115a6b884704e328587b9f0c8ed58`. The 50% parity goal remains unmet; the 44.2% provisional estimate is still based on the 0.6.529 source review and has not yet been re-audited.
 
-Next GitHub release in progress: **0.6.540 — Fourier** focuses on integer type recovery, enum ranges, and Windows/POSIX scalar coverage.
+0.6.540 adds 16 documented app-facing improvements across integer recovery, enum ranges, and Windows/POSIX scalar support.
 
 ## IDA Pro parity status
 
-The latest manual source review estimates **45.6% weighted IDA Pro capability coverage** for 0.6.539, with a **42–49% uncertainty range**. It weighs seven capability areas and reflects source changes through 0.6.539; it estimates feature coverage, not runtime accuracy or reliability. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
+The latest complete manual source review estimates **45.6% weighted IDA Pro capability coverage** through 0.6.539, with a **42–49% uncertainty range**. The 0.6.540 additions have not yet been rescored. The audit weighs seven capability areas and estimates feature coverage, not runtime accuracy or reliability. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 

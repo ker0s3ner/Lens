@@ -1,6 +1,10 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.539 — Fourier** adds conservative pointer-difference type recovery and a linear reverse pass for CFG merge reaching definitions. GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `256f2f81b433d5bcfc6ec414553478561c8c4f4b60df4fa3bdd2fa73e5814774`. No local app build or installation was performed. A source-based audit through 0.6.539 estimates 45.6% weighted IDA Pro capability coverage (uncertainty range 42–49%); the 50% goal remains unmet.
+Published update: **Lens 0.6.540 — Fourier** adds C integer promotions for unary expressions, 128-bit arithmetic type recovery, enum-range classification, and fixed-width Windows/POSIX scalar support across decompiler inference, prototypes, layouts, and bitfields. GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `a17ded76e306d54e02e8440dfcfb88ac978ee45c6f87f4665b9bfb431ec8e78a`. No local app build or installation was performed. The latest complete source audit remains the 0.6.539 estimate of 45.6% weighted IDA Pro capability (uncertainty range 42–49%); 0.6.540 has not yet been rescored and the 50% goal remains unmet.
+
+## Published release: 0.6.540 — Fourier
+
+Decompiler type recovery applies integer promotions to unary arithmetic, recovers signed and unsigned 128-bit arithmetic and enum classes from declared value ranges, and recognizes fixed-width Windows/POSIX scalar aliases across arithmetic, prototypes, record layouts, and bitfields. GitHub Actions passed all release gates. Artifact SHA-256: `a17ded76e306d54e02e8440dfcfb88ac978ee45c6f87f4665b9bfb431ec8e78a`. No local app build or installation was performed. The latest complete parity estimate remains 45.6% through 0.6.539; 0.6.540 awaits re-scoring.
 
 ## Published release: 0.6.539 — Fourier
 
@@ -31,7 +35,7 @@ This release adds explainable static filesystem-permission and replacement clues
 
 The 50% parity target remains unmet. A source review of 0.6.539 estimates 45.6% weighted capability coverage, with a 42–49% uncertainty range. Further gains should come from substantial decompiler/type-recovery work, broader processor semantics, debugger coverage, and real-binary validation rather than release count.
 
-Work in progress for 0.6.540: C integer promotions for unary operations; signed and unsigned 128-bit expression recovery; enum arithmetic classes selected from declared value ranges; and fixed-width Windows/POSIX aliases carried through decompiler arithmetic, prototypes, record layouts, and integer bitfields. The latest published release remains 0.6.539 until GitHub CI publishes this candidate.
+Published 0.6.540 includes C integer promotions for unary operations; signed and unsigned 128-bit expression recovery; enum arithmetic classes selected from declared value ranges; and fixed-width Windows/POSIX aliases carried through decompiler arithmetic, prototypes, record layouts, and integer bitfields. The 50% parity goal remains open.
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
@@ -928,7 +932,7 @@ The score rises from the 0.6.529 review because 0.6.530–0.6.539 add concrete p
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current published work: 0.6.539 adds conservative pointer-difference typing and faster CFG merge-value discovery. Candidate 0.6.540 extends integer and enum type recovery plus platform scalar coverage. The latest published source audit remains 45.6% weighted parity through 0.6.539; the 50% target is still open.
+Current published work: 0.6.540 extends integer and enum type recovery plus platform scalar coverage. The latest complete source audit remains 45.6% weighted parity through 0.6.539; re-score 0.6.540 during the next full audit. The 50% target is still open.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 
