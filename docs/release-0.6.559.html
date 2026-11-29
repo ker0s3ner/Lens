@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.559 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.559 — Fourier</h1><p class="lead">Bounded per-section entropy evidence for malware triage.</p><p>GitHub build pending. No local build or installation was performed.</p><ul>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.559 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.559 — Fourier</h1><p class="lead">Bounded per-section entropy evidence for malware triage.</p><p>GitHub Actions run <a href="https://github.com/ker0s3ner/Lens/actions/runs/46315216079">46315216079 passed unit, smoke, golden-analysis, and Apple Silicon packaging</a>; release publication was skipped because the PR is draft. No local build or installation was performed.</p><ul>
 <li>Calculate Shannon entropy for each file-backed section.</li>
 <li>Skip sections smaller than 1 KiB to avoid noisy tiny samples.</li>
 <li>Sample large sections evenly across their full byte range.</li>
@@ -15,4 +15,4 @@
 <li>Include section entropy records in CLI JSON analysis output.</li>
 <li>Report when the 128-section cap omits eligible sections in the overview, CLI, and JSON.</li>
 <li>Print section measurements in CLI report output.</li>
-</ul><p>The new signal is a triage clue, not proof of malware. No parity-score increment is claimed before the candidate build and review.</p></div></main></body></html>
+</ul><p>Source-based parity re-audit: <strong>50.2%</strong> weighted capability, with an approximate <strong>46.7–53.7%</strong> uncertainty range. This is feature-coverage evidence, not runtime equivalence. Entropy and permissions remain triage clues, not proof of malware.</p></div></main></body></html>

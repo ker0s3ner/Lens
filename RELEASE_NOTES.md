@@ -19,7 +19,7 @@ Static malware triage now measures entropy by file-backed section and gives anal
 - Report when the 128-section cap omits additional eligible sections in the overview, CLI, and JSON.
 - Print section measurements in CLI report output.
 
-GitHub build pending. No local build or installation was performed. No parity-score increment is claimed before the candidate build and review.
+GitHub Actions run [46315216079](https://github.com/ker0s3ner/Lens/actions/runs/46315216079) passed unit, smoke, golden-analysis, and Apple Silicon packaging; release publication was skipped on draft PR #26. No local build or installation was performed. Source-based re-audit: **50.2%** weighted capability (approximate **46.7–53.7%** uncertainty); runtime equivalence remains unverified.
 
 # Lens 0.6.558 — Fourier
 
