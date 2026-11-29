@@ -21,6 +21,7 @@
 <li>Render PDB pointers to procedures as C function-pointer declarators while preserving pointer-valued function returns and pointer-sized struct fields.</li>
 <li>Render PDB pointers to fixed arrays with correct C pointer-to-array precedence and pointer-sized field layout.</li>
 <li>Preserve callback parameters in PDB procedure prototypes by parsing the outer function signature with balanced parentheses.</li>
+<li>Preserve CodeView <code>LF_ALIAS</code> and legacy <code>LF_ALIAS_ST</code> typedef names and known storage widths in PDB type lookups.</li>
 <li>Parse DWARF32 and extended DWARF64 frame entries using target byte order and address width.</li>
 <li>Resolve section-relative CIE references and require complete, nonempty function ranges mapped to executable bytes.</li>
 <li>Bound malformed frame data and skip unsupported segment-selector layouts instead of guessing function roots.</li>

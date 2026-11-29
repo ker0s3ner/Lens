@@ -4,6 +4,46 @@ use pdb::{FallibleIterator, SymbolData};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Read typedef records that pdb-rs currently reports as unsupported type kinds.
+/// TPI records are length-prefixed, so every offset is checked before slicing.
+fn pdb_aliases(db: &mut pdb::PDB<std::fs::File>) -> Vec<(pdb::TypeIndex, pdb::TypeIndex, String)> {
+    let Ok(Some(stream)) = db.raw_stream(pdb::StreamIndex(2)) else { return Vec::new() };
+    let bytes = stream.as_slice();
+    if bytes.len() < 56 { return Vec::new(); }
+    let u16_at = |offset: usize| bytes.get(offset..offset + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let u32_at = |offset: usize| bytes.get(offset..offset + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let Some(header_size) = u32_at(4).map(|n| n as usize) else { return Vec::new() };
+    let Some(first_index) = u32_at(8) else { return Vec::new() };
+    if header_size < 56 || header_size > bytes.len() { return Vec::new(); }
+    let mut offset = header_size;
+    let mut index = first_index;
+    let mut aliases = Vec::new();
+    while offset + 4 <= bytes.len() {
+        let Some(length) = u16_at(offset).map(usize::from) else { break };
+        let end = match offset.checked_add(2).and_then(|n| n.checked_add(length)) {
+            Some(end) if length >= 2 && end <= bytes.len() => end,
+            _ => break,
+        };
+        let kind = u16_at(offset + 2).unwrap_or(0);
+        if matches!(kind, 0x150a | 0x1010) && offset + 8 <= end {
+            let target = u32_at(offset + 4).unwrap_or(0);
+            let name_bytes = &bytes[offset + 8..end];
+            let name = if kind == 0x150a {
+                let stop = name_bytes.iter().position(|b| *b == 0).unwrap_or(name_bytes.len());
+                std::str::from_utf8(&name_bytes[..stop]).ok()
+            } else if let Some((&size, rest)) = name_bytes.split_first() {
+                (rest.len() >= size as usize).then(|| std::str::from_utf8(&rest[..size as usize]).ok()).flatten()
+            } else { None };
+            if let Some(name) = name.filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+                aliases.push((pdb::TypeIndex(index), pdb::TypeIndex(target), name.to_owned()));
+            }
+        }
+        offset = end;
+        index = index.saturating_add(1);
+    }
+    aliases
+}
+
 fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>) -> Vec<String> {
     let Ok(info) = db.type_information() else { return Vec::new() };
     let mut iter = info.iter();
@@ -246,6 +286,7 @@ fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
 }
 
 fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIndex, String>, HashMap<pdb::TypeIndex, u32>) {
+    let aliases = pdb_aliases(db);
     let Ok(info) = db.type_information() else { return (HashMap::new(), HashMap::new()) };
     // Array records store their byte extent, while the element type may be a
     // struct, union, enum, or another array that has no scalar spelling size.
@@ -305,6 +346,13 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
             _ => continue,
         };
         out.insert(item.index(), name);
+    }
+    for (index, target, name) in aliases {
+        let target_name = if target.0 < 0x1000 { type_name(target, &out) } else { out.get(&target).cloned().unwrap_or_default() };
+        if !target_name.is_empty() { out.insert(index, name); }
+        if let Some(size) = type_sizes.get(&target).copied().or_else(|| pdb_type_size(&target_name, ptr)) {
+            type_sizes.insert(index, size);
+        }
     }
     (out, type_sizes)
 }
