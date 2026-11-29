@@ -177,6 +177,12 @@ impl<'a> Btf<'a> {
                     .to_string()
                 }
             }
+            2 if self
+                .get(ty.size_or_type)
+                .is_some_and(|target| target.kind == 13) =>
+            {
+                "void *".into()
+            }
             2 => format!("{} *", self.type_name(ty.size_or_type, depth + 1, seen)?),
             3 => {
                 let element = *ty.extra.first()?;
@@ -480,6 +486,76 @@ impl<'a> Btf<'a> {
         }
         globals
     }
+
+    fn function_prototypes(&self) -> Vec<String> {
+        let mut prototypes = Vec::new();
+        let mut names = HashSet::new();
+        for function in &self.types {
+            if function.kind != 12
+                || !valid_identifier(&function.name)
+                || !names.insert(function.name.clone())
+            {
+                continue;
+            }
+            let Some(signature) = self.get(function.size_or_type) else {
+                continue;
+            };
+            if signature.kind != 13 {
+                continue;
+            }
+            let Some(return_type) = self.type_spelling(signature.size_or_type) else {
+                continue;
+            };
+            let mut parameters = Vec::new();
+            let mut variadic = false;
+            let mut valid = true;
+            for (index, parameter) in signature.extra.chunks_exact(2).enumerate() {
+                let name = string_at(self.strings, parameter[0]).unwrap_or_default();
+                if parameter[1] == 0 {
+                    if index + 1 == signature.extra.len() / 2 && name.is_empty() {
+                        variadic = true;
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                    continue;
+                }
+                let Some(ty) = self.type_spelling(parameter[1]) else {
+                    valid = false;
+                    break;
+                };
+                let name = if valid_identifier(&name) {
+                    name
+                } else {
+                    format!("arg{index}")
+                };
+                parameters.push(if ty.ends_with('*') {
+                    format!("{ty}{name}")
+                } else if ty.contains('[') {
+                    format!(
+                        "{} {name}{}",
+                        ty.split('[').next().unwrap_or(&ty),
+                        &ty[ty.find('[').unwrap_or(ty.len())..]
+                    )
+                } else {
+                    format!("{ty} {name}")
+                });
+            }
+            if !valid {
+                continue;
+            }
+            if variadic {
+                parameters.push("...".into());
+            }
+            let parameters = if parameters.is_empty() {
+                "void".into()
+            } else {
+                parameters.join(", ")
+            };
+            prototypes.push(format!("{return_type} {}({parameters});", function.name));
+        }
+        prototypes
+    }
 }
 
 /// Import validated named layouts and global-variable types from an ELF `.BTF` section.
@@ -507,6 +583,19 @@ pub fn apply(bin: &mut Binary, elf: &Elf, bytes: &[u8], section_bases: &[Option<
         return 0;
     };
     let mut added = 0usize;
+    for prototype in btf.function_prototypes() {
+        if !bin
+            .debug_protos
+            .lines()
+            .any(|existing| existing == prototype)
+        {
+            if !bin.debug_protos.is_empty() {
+                bin.debug_protos.push('\n');
+            }
+            bin.debug_protos.push_str(&prototype);
+            added += 1;
+        }
+    }
     for definition in btf.layouts(bin) {
         if bin
             .debug_structs
@@ -583,7 +672,7 @@ pub fn apply(bin: &mut Binary, elf: &Elf, bytes: &[u8], section_bases: &[Option<
         }
     }
     if added > 0 {
-        bin.notes.push(format!("BTF metadata: imported {added} named type layout(s) and global variable type(s) from ELF."));
+        bin.notes.push(format!("BTF metadata: imported {added} function prototype, named layout, or global-variable type record(s) from ELF."));
     }
     added
 }

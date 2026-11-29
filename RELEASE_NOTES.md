@@ -1,6 +1,6 @@
 # Lens 0.6.554 — Fourier
 
-Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies named layouts and mapped global-data types. CO-RE relocation and kernel runtime verification remain outside this release.
+Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. CO-RE relocation and kernel runtime verification remain outside this release.
 
 - Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
 - Add eBPF to the architecture selector and CLI raw-architecture list.
@@ -34,6 +34,7 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Recover DWARF stack locals from supported x86 and non-x86 frame-pointer locations when the decompiler independently observes the matching stack slot.
 - Keep CFA-only, moving-location, conflicting, or unobserved stack slots on generated conservative paths.
 - Parse bounded base ELF `.BTF` headers, string tables, and supported type records.
+- Import supported BTF function signatures with parameter names/types and return types into decompiler prototypes.
 - Import named BTF integer aliases and typedefs into the existing type database.
 - Import supported BTF structure and union member layouts.
 - Preserve validated BTF bitfield storage offsets, widths, and target byte order.
@@ -47,8 +48,8 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Bound BTF section size, type count, string access, recursion depth, and all file/address ranges.
 - Keep unsupported BTF kinds and invalid or unmapped records out of imported type data.
 - Leave CO-RE relocations, `.BTF.ext`, split BTF, verifier semantics, and kernel runtime debugging unsupported.
-- Provisional IDA Pro parity estimate is 48.7% weighted capability coverage; the 50% target remains unmet.
-- GitHub Actions builds the release artifact; no local app build or installation is performed.
+- Provisional IDA Pro parity estimate is 48.8% weighted capability coverage; the 50% target remains unmet.
+- GitHub Actions built the Apple Silicon candidate in PR #26; unit, smoke-corpus, golden-analysis, and packaging checks passed. Artifact SHA-256: `efd2395fc32f60ad16dc115f04cc30ca6d84bc39b8a7bbd66630da49ad07eb94`. The release is not published yet; no local app build or installation was performed.
 
 # Lens 0.6.553 — Fourier
 
