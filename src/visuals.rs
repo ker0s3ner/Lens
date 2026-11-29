@@ -8,7 +8,7 @@ use crate::detect::Detection;
 use crate::loader::Binary;
 use crate::theme::Palette;
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 
