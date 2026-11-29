@@ -1,3 +1,25 @@
+# Lens 0.6.544 — Fourier
+
+The decompiler now renders eligible header-tested counting loops as C-style `for` loops. It preserves the original initialization, update order, and conservative control-flow fallbacks when it cannot prove the transformation safe.
+
+- Render header-tested counting loops as `for` statements instead of `while` blocks.
+- Place a constant loop initializer in the first clause when a unique unconditional preheader assigns the loop variable.
+- Keep the initializer in its original location when the preheader is shared, labeled, side-effecting, or non-constant.
+- Preserve the loop's actual condition polarity for either exit-branch direction.
+- Recover positive constant increments of any supported scalar size.
+- Recover negative constant decrements.
+- Recognize commuted constant addition such as `1 + i`.
+- Collect multiple pure scalar updates into one comma-separated `for` update expression.
+- Preserve the original order of statement updates before final register updates.
+- Recover updates represented as ordinary decompiler assignments.
+- Recover updates materialized from final register definitions at the block edge.
+- Remove moved updates from the loop body so they execute only once per iteration.
+- Require a unique latch so every path back to the loop condition performs the update.
+- Require at least one update variable to participate in the loop condition.
+- Decline zero-step, side-effecting, unsupported, and multiply materialized updates.
+- Retain the existing `while` representation for loops with header statements or unsafe step expressions.
+- Restore nested loop suppression state after structuring an inner loop.
+
 # Lens 0.6.543 — Fourier
 
 Decompiler conditionals now retain compatible object-pointer qualifiers, and debugger watch evaluation and console history have explicit bounds. These changes improve typed pointer expressions while keeping long tracing sessions responsive.

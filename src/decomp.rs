@@ -3532,6 +3532,8 @@ struct Emit<'a> {
     lines: Vec<DLine>,
     labels: HashSet<u64>,
     suppress: HashSet<usize>,
+    suppressed_stmts: HashSet<(usize, usize)>,
+    suppressed_mat: HashSet<(usize, u8)>,
     open: HashSet<usize>,
     loops: HashMap<usize, Vec<usize>>,
     done: HashSet<usize>,
@@ -3555,7 +3557,10 @@ impl Emit<'_> {
         }
         let outs = self.outs;
         let o = &outs[b];
-        for (addr, s) in &o.stmts {
+        for (statement_index, (addr, s)) in o.stmts.iter().enumerate() {
+            if self.suppressed_stmts.contains(&(b, statement_index)) {
+                continue;
+            }
             let t = match s {
                 Stmt::Assign(l, r) => format!("{} = {};", self.fmt.show(l), self.fmt.show(r)),
                 Stmt::Expr(e) => format!("{};", self.fmt.show(e)),
@@ -3564,6 +3569,9 @@ impl Emit<'_> {
             self.line(ind, *addr, t);
         }
         for (r, e) in self.mat[b].clone() {
+            if self.suppressed_mat.contains(&(b, r)) {
+                continue;
+            }
             let n = self.fmt.show(&var(&reg_name(r)));
             let v = self.fmt.show(&e);
             if n != v {
@@ -3574,6 +3582,113 @@ impl Emit<'_> {
 
     fn stmts_empty(&self, b: usize) -> bool {
         self.outs[b].stmts.is_empty() && self.mat[b].is_empty()
+    }
+
+    fn simple_loop_step(&self, b: usize, condition: &Ex) -> Option<(Vec<usize>, Vec<u8>, String, Vec<String>)> {
+        let block = self.outs.get(b)?;
+        let materialized = self.mat.get(b)?;
+        if (block.stmts.is_empty() && materialized.is_empty())
+            || block.stmts.iter().any(|(_, stmt)| !matches!(stmt, Stmt::Assign(Ex::Var(_), _)))
+            || materialized.len() > 1
+        {
+            return None;
+        }
+        let mut statement_indices = Vec::new();
+        let mut registers = Vec::new();
+        let mut steps = Vec::new();
+        let mut controls_condition = false;
+        let mut condition_variables = Vec::new();
+        for (index, (_, stmt)) in block.stmts.iter().enumerate() {
+            let Stmt::Assign(Ex::Var(destination), value) = stmt else { return None };
+            let (matches_condition, step) = self.simple_loop_step_assignment(destination, value, condition)?;
+            controls_condition |= matches_condition;
+            if matches_condition {
+                condition_variables.push(destination.clone());
+            }
+            statement_indices.push(index);
+            steps.push(step);
+        }
+        for (register, value) in materialized {
+            let destination = reg_name(*register);
+            let (matches_condition, step) = self.simple_loop_step_assignment(&destination, value, condition)?;
+            controls_condition |= matches_condition;
+            if matches_condition {
+                condition_variables.push(destination);
+            }
+            registers.push(*register);
+            steps.push(step);
+        }
+        controls_condition.then_some((statement_indices, registers, steps.join(", "), condition_variables))
+    }
+
+    fn simple_loop_initializer(&self, head: usize, latches: &[usize], control_variables: &[String]) -> Option<(u64, String)> {
+        if head == 0 {
+            return None;
+        }
+        let preheader = head - 1;
+        let preheader_start = self.f.blocks.get(preheader)?.start;
+        let head_start = self.f.blocks.get(head)?.start;
+        if self.labels.contains(&preheader_start)
+            || !matches!(&self.outs[preheader].term, Term::Jmp(target) if *target == head_start)
+            || !self.mat[preheader].is_empty()
+        {
+            return None;
+        }
+        let predecessors: HashSet<usize> = self.f.blocks.iter().enumerate()
+            .filter(|(_, block)| block.succs.iter().any(|(target, _)| *target == head_start))
+            .map(|(index, _)| index)
+            .filter(|index| !latches.contains(index))
+            .collect();
+        if predecessors.len() != 1 || !predecessors.contains(&preheader) {
+            return None;
+        }
+        let [(address, Stmt::Assign(Ex::Var(initialized), value))] = self.outs[preheader].stmts.as_slice() else {
+            return None;
+        };
+        if enum_const_int(value).is_none()
+            || !control_variables.iter().any(|variable| self.fmt.show(&var(variable)) == self.fmt.show(&var(initialized)))
+        {
+            return None;
+        }
+        Some((*address, format!("{} = {}", self.fmt.show(&var(initialized)), self.fmt.show(value))))
+    }
+
+    fn simple_loop_step_assignment(&self, destination: &str, value: &Ex, condition: &Ex) -> Option<(bool, String)> {
+        let destination_expr = var(destination);
+        let matches_condition = mentions(condition, &destination_expr)
+            || self.expression_mentions_formatted_variable(condition, &self.fmt.show(&destination_expr));
+        let Ex::Bin(operator, left, right) = value else { return None };
+        let (assignment_operator, increment) = match (*operator, &**left, &**right) {
+            ("+", Ex::Var(name), value) if name.as_str() == destination && enum_const_int(value).is_some() => ("+=", value),
+            ("+", value, Ex::Var(name)) if name.as_str() == destination && enum_const_int(value).is_some() => ("+=", value),
+            ("-", Ex::Var(name), value) if name.as_str() == destination && enum_const_int(value).is_some() => ("-=", value),
+            _ => return None,
+        };
+        if enum_const_int(increment) == Some(0) {
+            return None;
+        }
+        Some((matches_condition, format!(
+            "{} {assignment_operator} {}",
+            self.fmt.show(&destination_expr),
+            self.fmt.show(increment),
+        )))
+    }
+
+    fn expression_mentions_formatted_variable(&self, expression: &Ex, target: &str) -> bool {
+        match expression {
+            Ex::Var(name) => self.fmt.show(&var(name)) == target,
+            Ex::Bin(_, left, right) => self.expression_mentions_formatted_variable(left, target)
+                || self.expression_mentions_formatted_variable(right, target),
+            Ex::Un(_, inner) | Ex::Cast(_, inner) | Ex::CastOwned(_, inner) | Ex::Deref(inner, _) => {
+                self.expression_mentions_formatted_variable(inner, target)
+            }
+            Ex::Call(function, args) => self.expression_mentions_formatted_variable(function, target)
+                || args.iter().any(|argument| self.expression_mentions_formatted_variable(argument, target)),
+            Ex::Tern(condition, yes, no) => self.expression_mentions_formatted_variable(condition, target)
+                || self.expression_mentions_formatted_variable(yes, target)
+                || self.expression_mentions_formatted_variable(no, target),
+            Ex::Num(_) | Ex::Raw(_) => false,
+        }
     }
 
     fn cond_for(&self, b: usize) -> Option<Ex> {
@@ -3759,17 +3874,46 @@ impl Emit<'_> {
                 self.cond_for(h).map(|cond| if repeat_taken { cond } else { negate(cond) })
             });
             if let Some(c) = header_condition.filter(|_| h < k && matches!(&latch_term, Term::Jmp(t) if self.idx.get(t) == Some(&h))) {
-                if self.stmts_empty(h) {
+                if self.stmts_empty(h) && latches.len() == 1 {
+                    if let Some((statement_indices, registers, step, control_variables)) = self.simple_loop_step(k, &c) {
+                        let initializer = self.simple_loop_initializer(h, &latches, &control_variables);
+                        if let Some((address, _)) = &initializer {
+                            self.lines.retain(|line| line.addr != *address);
+                        }
+                        let init = initializer.map(|(_, clause)| clause).unwrap_or_default();
+                        self.line(ind, ba, format!("for ({init}; {}; {}) {{", self.fmt.show(&c), step));
+                        self.suppress.insert(k);
+                        let previous_suppressed_stmts = self.suppressed_stmts.clone();
+                        let previous_suppressed_mat = self.suppressed_mat.clone();
+                        self.suppressed_stmts.extend(statement_indices.into_iter().map(|index| (k, index)));
+                        self.suppressed_mat.extend(registers.into_iter().map(|register| (k, register)));
+                        self.done.insert(h);
+                        self.emit(h + 1, k + 1, ind + 1, lp);
+                        self.suppressed_stmts = previous_suppressed_stmts;
+                        self.suppressed_mat = previous_suppressed_mat;
+                        self.line(ind, ba, "}".into());
+                    } else {
+                        self.line(ind, ba, format!("while ({}) {{", self.fmt.show(&c)));
+                        self.suppress.insert(k);
+                        self.done.insert(h);
+                        self.emit(h + 1, k + 1, ind + 1, lp);
+                        self.line(ind, ba, "}".into());
+                    }
+                } else if self.stmts_empty(h) {
                     self.line(ind, ba, format!("while ({}) {{", self.fmt.show(&c)));
+                    self.suppress.insert(k);
+                    self.done.insert(h);
+                    self.emit(h + 1, k + 1, ind + 1, lp);
+                    self.line(ind, ba, "}".into());
                 } else {
                     self.line(ind, ba, "while (1) {".into());
                     self.block_stmts(h, ind + 1);
                     self.line(ind + 1, ba, format!("if (!({})) break;", self.fmt.show(&c)));
+                    self.suppress.insert(k);
+                    self.done.insert(h);
+                    self.emit(h + 1, k + 1, ind + 1, lp);
+                    self.line(ind, ba, "}".into());
                 }
-                self.suppress.insert(k);
-                self.done.insert(h);
-                self.emit(h + 1, k + 1, ind + 1, lp);
-                self.line(ind, ba, "}".into());
             } else {
                 self.line(ind, ba, "while (1) {".into());
                 self.suppress.insert(k);
@@ -4531,6 +4675,8 @@ fn decompile_inner(
         lines: vec![],
         labels,
         suppress: HashSet::new(),
+        suppressed_stmts: HashSet::new(),
+        suppressed_mat: HashSet::new(),
         open: HashSet::new(),
         loops: loops.clone(),
         done: HashSet::new(),
@@ -5032,7 +5178,7 @@ mod tests {
         let params = HashMap::from([(String::from("a1"), String::from("Color"))]);
         let switches = HashMap::new();
         let switch_case_indices = HashMap::new();
-        let emit = Emit { f: &function, outs: &outs, mat: vec![], idx: HashMap::new(), fmt: Fmt { rename: &empty, types: &empty, structs: &[] }, lines: vec![], labels: HashSet::new(), suppress: HashSet::new(), open: HashSet::new(), loops: HashMap::new(), done: HashSet::new(), switches: &switches, switch_case_indices: &switch_case_indices, enum_constants: &constants, enum_return: None, enum_vars: params };
+        let emit = Emit { f: &function, outs: &outs, mat: vec![], idx: HashMap::new(), fmt: Fmt { rename: &empty, types: &empty, structs: &[] }, lines: vec![], labels: HashSet::new(), suppress: HashSet::new(), suppressed_stmts: HashSet::new(), suppressed_mat: HashSet::new(), open: HashSet::new(), loops: HashMap::new(), done: HashSet::new(), switches: &switches, switch_case_indices: &switch_case_indices, enum_constants: &constants, enum_return: None, enum_vars: params };
         let expression = emit.enumize(Ex::Bin("==", Box::new(Ex::Cast("int", Box::new(Ex::Var("a1".into())))), Box::new(Ex::Num(1))));
         assert_eq!(emit.fmt.show(&expression), "(int)a1 == Color::One");
         let flags = emit.enumize(Ex::Bin("==", Box::new(Ex::Var("a1".into())), Box::new(Ex::Num(3))));
@@ -5837,5 +5983,83 @@ mod tests {
         let f = an.functions.get(&0x1000).unwrap();
         let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
         assert!(text.contains("__sign_extend_high"), "unexpected pseudocode:\n{text}");
+    }
+
+    #[test]
+    fn structures_header_tested_counting_loop_as_for() {
+        let mut blocks: Vec<_> = (0..5).map(|index| crate::analysis::Block {
+            start: 0x1000 + index,
+            end: 0x1001 + index,
+            insns: vec![0x1000 + index],
+            succs: vec![],
+        }).collect();
+        blocks[0].succs = vec![(0x1001, crate::analysis::EdgeKind::Always)];
+        blocks[1].succs = vec![
+            (0x1004, crate::analysis::EdgeKind::Taken),
+            (0x1002, crate::analysis::EdgeKind::NotTaken),
+        ];
+        blocks[2].succs = vec![(0x1003, crate::analysis::EdgeKind::Always)];
+        blocks[3].succs = vec![(0x1001, crate::analysis::EdgeKind::Always)];
+        let function = crate::analysis::Function {
+            start: 0x1000,
+            end: 0x1005,
+            blocks,
+            insn_count: 5,
+            kind: crate::analysis::FuncKind::Normal,
+            noreturn: false,
+            calls: vec![],
+            has_symbol: false,
+            thunk_target: None,
+        };
+        let outs = vec![
+            BlockOut {
+                stmts: vec![(0x1000, Stmt::Assign(var("rax"), Ex::Num(0)))],
+                defs: BTreeMap::new(), uses: BTreeSet::new(),
+                term: Term::Jmp(0x1001), term_addr: 0x1000,
+            },
+            BlockOut {
+                stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+                term: Term::Cond {
+                    cond: Ex::Bin(">=", Box::new(var("rax")), Box::new(var("n"))),
+                    taken: 0x1004, fall: 0x1002,
+                }, term_addr: 0x1001,
+            },
+            BlockOut {
+                stmts: vec![(0x1002, Stmt::Assign(var("sum"), Ex::Bin("+", Box::new(var("sum")), Box::new(var("rax")))))],
+                defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Jmp(0x1003), term_addr: 0x1002,
+            },
+            BlockOut {
+                stmts: vec![(0x1003, Stmt::Assign(var("sum"), Ex::Bin("+", Box::new(var("sum")), Box::new(Ex::Num(1)))))],
+                defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Jmp(0x1001), term_addr: 0x1003,
+            },
+            BlockOut {
+                stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+                term: Term::Ret(Some(var("sum"))), term_addr: 0x1004,
+            },
+        ];
+        let empty = HashMap::new();
+        let rename = HashMap::from([(String::from("rax"), String::from("i"))]);
+        let switches = HashMap::new();
+        let switch_case_indices = HashMap::new();
+        let mut emit = Emit {
+            f: &function, outs: &outs,
+            mat: vec![vec![], vec![], vec![], vec![(RAX, Ex::Bin("+", Box::new(var("rax")), Box::new(Ex::Num(1))))], vec![]],
+            idx: (0..5).map(|i| (0x1000 + i as u64, i)).collect(),
+            fmt: Fmt { rename: &rename, types: &empty, structs: &[] },
+            lines: vec![], labels: HashSet::new(), suppress: HashSet::new(),
+            suppressed_stmts: HashSet::new(), suppressed_mat: HashSet::new(), open: HashSet::new(), loops: HashMap::new(),
+            done: HashSet::new(), switches: &switches,
+            switch_case_indices: &switch_case_indices, enum_constants: &empty,
+            enum_return: None, enum_vars: HashMap::new(),
+        };
+
+        emit.emit_one(0, 5, 0, None);
+        assert_eq!(emit.emit_loop(1, vec![3], 5, 0, None), 4);
+        let output = emit.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(output.contains("for (i = 0; i < n; sum += 1, i += 1) {"), "unexpected pseudocode:\n{output}");
+        assert!(output.contains("sum = sum + i;"), "loop body was lost:\n{output}");
+        assert_eq!(output.matches("i = 0;").count(), 1, "initializer was emitted twice or lost:\n{output}");
+        assert!(!output.contains("i = i + 1;"), "step was emitted twice:\n{output}");
+        assert!(!output.contains("sum = sum + 1;"), "step assignment was emitted twice:\n{output}");
     }
 }
