@@ -1,3 +1,24 @@
+# Lens 0.6.550 — Fourier
+
+DWARF local recovery now reads supported stack/register locations from direct expressions and bounded location lists. x86 pseudocode imports locals when every supported range agrees on one storage location; locals that move between unsupported or conflicting locations keep conservative generated names and types.
+
+- Read legacy `.debug_loc` stack-local location lists.
+- Read DWARF 5 `.debug_loclists` entries.
+- Resolve DWARF 5 `loclistx` location-list indexes.
+- Resolve address-indexed and base-address-relative location ranges through gimli.
+- Reuse supported frame-offset and frame-register-plus-offset stack expressions in location lists.
+- Recover x86 register-resident locals described by direct register expressions.
+- Map x86-64 DWARF general-purpose register numbers to Lens register identities.
+- Map i386 DWARF general-purpose register numbers to Lens register identities.
+- Map x86-64 DWARF XMM registers to Lens vector-register identities.
+- Map i386 DWARF XMM registers to Lens vector-register identities.
+- Preserve a local only when all supported location-list entries agree on its storage.
+- Reject location lists that move a local between conflicting stack slots or registers.
+- Bound location-list traversal to 256 entries per local.
+- Emit recovered types on register-backed local declarations.
+- Keep argument-register names when a local location conflicts with an ABI parameter.
+- Retain frame-pointer checks for stack locals and generated fallbacks for unsupported expressions.
+
 # Lens 0.6.549 — Fourier
 
 DWARF import now follows bounded same-compilation-unit abstract-origin and specification references when optimized concrete DIEs omit declaration attributes. Function signatures and supported frame-based locals can retain source names and types from their abstract declarations. Direct concrete-DIE attributes keep precedence; unsupported cross-unit references and malformed chains retain existing fallbacks.

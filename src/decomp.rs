@@ -2126,6 +2126,28 @@ fn reg_name(i: u8) -> String {
     }
 }
 
+fn x86_dwarf_register_name(arch: crate::loader::Arch, dwarf_register: u16) -> Option<String> {
+    let gpr = match arch {
+        crate::loader::Arch::X64 => match dwarf_register {
+            0 => "rax", 1 => "rdx", 2 => "rcx", 3 => "rbx",
+            4 => "rsp", 5 => "rbp", 6 => "rsi", 7 => "rdi",
+            8..=15 => return Some(format!("r{}", dwarf_register)),
+            _ => return match dwarf_register {
+                17..=32 => Some(format!("xmm{}", dwarf_register - 17)),
+                _ => None,
+            },
+        },
+        crate::loader::Arch::X86 | crate::loader::Arch::X16 => match dwarf_register {
+            0 => "rax", 1 => "rcx", 2 => "rdx", 3 => "rbx",
+            4 => "rsp", 5 => "rbp", 6 => "rsi", 7 => "rdi",
+            21..=28 => return Some(format!("xmm{}", dwarf_register - 21)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(gpr.to_string())
+}
+
 fn argument_variable(index: usize, registers: &[String]) -> String {
     registers.get(index).cloned().unwrap_or_else(|| format!("a{}", index + 1))
 }
@@ -4476,15 +4498,24 @@ fn decompile_inner(
             abi.args.iter().map(|i| abi.names[*i as usize].clone()).collect()
         }).unwrap_or_default())
     };
-    // DWARF frame offsets can only be matched directly to Lens stack slots
-    // when the function uses the same recognized x86 frame-pointer base.
-    // If lexical scopes reuse a slot for different locals, keep the existing
-    // generated name and inferred type rather than choosing one arbitrarily.
+    // Match DWARF stack/register locations to Lens variables. Stack offsets are
+    // accepted only for recognized frame-pointer functions; register locals
+    // use x86 DWARF numbering. If scopes reuse storage, keep conservative names.
     let mut debug_local_slots = BTreeMap::<String, Option<(String, String)>>::new();
-    if x86 && dc.fp {
+    if x86 {
         for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
-            let slot = format!("var_{:X}", local.stack_offset.unsigned_abs());
-            if !dc.locals.contains_key(&slot) { continue; }
+            let slot = match local.location {
+                crate::dwarf::DebugLocalLocation::Stack(offset) if dc.fp && offset < 0 => {
+                    let slot = format!("var_{:X}", offset.unsigned_abs());
+                    if !dc.locals.contains_key(&slot) { continue; }
+                    slot
+                }
+                crate::dwarf::DebugLocalLocation::Register(register) => {
+                    let Some(register) = x86_dwarf_register_name(bin.arch, register) else { continue; };
+                    register
+                }
+                crate::dwarf::DebugLocalLocation::Stack(_) => continue,
+            };
             let candidate = (local.name.clone(), local.ty.clone());
             debug_local_slots.entry(slot).and_modify(|existing| {
                 if existing.as_ref() != Some(&candidate) { *existing = None; }
@@ -4957,6 +4988,17 @@ fn decompile_inner(
         _ => true,
         }
     });
+    for (slot, candidate) in &debug_local_slots {
+        if slot.starts_with("var_") { continue; }
+        let Some((_, ty)) = candidate else { continue; };
+        let shown = rename.get(slot).cloned().unwrap_or_else(|| slot.clone());
+        if decl_regs.iter().any(|name| name == &shown) {
+            decl_regs.retain(|name| name != &shown);
+            if !typed.iter().any(|(_, name)| name == &shown) {
+                typed.push((ty.clone(), shown));
+            }
+        }
+    }
     // A person's explicit local type takes precedence over inferred assignment
     // types and must also produce a typed declaration when inference found none.
     let var_prefix = format!("{:X}:", f.start);
