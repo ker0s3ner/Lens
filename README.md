@@ -2,9 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.541 — Fourier**. Lens now recovers typed array subscripts from pointer arithmetic, scaled indexes, and aligned byte offsets. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.541), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `7fe1dae7cc852623f76218e38f29e507408c162931aaef176e51a11927a41a1c`. No local app build or installation was performed.
+Latest published GitHub build: **0.6.542 — Fourier**. Lens now validates complete ELF, PE, and Mach-O file-backed ranges, skips malformed segments and metadata with bounded diagnostics, and avoids silently analyzing truncated section contents. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.542), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `bbe3439766fc2dfd10ba168c79a2122f43a1a92a3f314ef07790703b0b28ce00`. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
+
+0.6.542 improves loader range validation and malformed-file diagnostics across ELF, PE, and Mach-O.
 
 0.6.541 improves typed pointer arithmetic and array subscript recovery.
 
@@ -39,11 +41,11 @@ The **0.6.534 — Fourier** release reads the RISC-V ELF floating-point ABI and 
 
 The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument recovery for incoming parameters and direct calls, retaining prototype order across integer registers, floating-point registers, and stack slots. GitHub Actions passed the release gates. Artifact SHA-256: `87060b46b59fbd7cc6b140f7762226e3308115a6b884704e328587b9f0c8ed58`. The 50% parity goal remains unmet; the 44.2% provisional estimate is still based on the 0.6.529 source review and has not yet been re-audited.
 
-0.6.541 adds 16 documented app-facing improvements across typed pointer arithmetic and array subscript recovery.
+0.6.542 adds 13 documented app-facing improvements across checked file ranges, malformed segment handling, and bounded diagnostics. 0.6.541 added 16 typed pointer and array recovery improvements.
 
 ## IDA Pro parity status
 
-A manual source re-audit through **0.6.541 estimates 46.1% weighted IDA Pro capability coverage**, with a **42.5–49.5% uncertainty range**. This is up from 45.6% through 0.6.539, mainly from decompiler type recovery and pointer/array reconstruction. The score estimates feature coverage, not runtime accuracy, reliability, or performance. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
+A manual source re-audit through **0.6.542 estimates 46.2% weighted IDA Pro capability coverage**, with a **42.6–49.6% uncertainty range**. This is up from 46.1% through 0.6.541, reflecting stronger malformed-input handling across native executable formats. The score estimates feature coverage, not runtime accuracy, reliability, or performance. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
