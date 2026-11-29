@@ -1149,8 +1149,8 @@ fn sequence_call_sites(sequence: &RuntimeBehaviorSequence, calls: &[RuntimeCall]
     let mut cursor = calls.partition_point(|call| call.0 < sequence.first_step);
     let mut sites = Vec::with_capacity(sequence.apis.len());
     for api in &sequence.apis {
-        let relative = calls[cursor..].iter().take_while(|call| call.0 <= sequence.last_step)
-            .position(|call| call.4.as_str() == api.as_str())?;
+        let Some(relative) = calls[cursor..].iter().take_while(|call| call.0 <= sequence.last_step)
+            .position(|call| call.4.as_str() == api.as_str()) else { break };
         cursor += relative;
         let call = &calls[cursor];
         sites.push((call.0, call.1, api.clone()));
