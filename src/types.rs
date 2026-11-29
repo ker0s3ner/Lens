@@ -10,7 +10,7 @@ pub struct Field {
     pub name: String,
     pub ty: String,
     pub size: u32,
-    /// Bit position within the storage unit for a C bitfield (LSB-first layout).
+    /// Bit position from the first allocated bit; interpretation follows target byte order.
     #[serde(default)]
     pub bit_offset: Option<u8>,
     #[serde(default)]
@@ -679,7 +679,8 @@ pub fn value(bin: &Binary, addr: u64, f: &Field) -> String {
         } else {
             extracted as i64
         };
-        return format!("{shown} (bits {bit_offset}..{})", bit_offset as u32 + bit_width as u32 - 1);
+        let bit_order = if be { "MSB-first" } else { "LSB-first" };
+        return format!("{shown} (bits {bit_offset}..{}, {bit_order})", bit_offset as u32 + bit_width as u32 - 1);
     }
     match f.size {
         1 | 2 | 4 | 8 => {

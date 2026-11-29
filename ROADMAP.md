@@ -873,6 +873,8 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
+0.6.529 candidate: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
+
 ## Current boundaries
 - Lens is an analysis and disassembly workbench, not yet a replacement for IDA's mature debugger, decompiler, type system, processor modules or database ecosystem.
 - ARM64/ARM/RISC-V/MIPS/PowerPC decoding is available, but CPU-specific analysis and pseudocode semantics still vary in depth.

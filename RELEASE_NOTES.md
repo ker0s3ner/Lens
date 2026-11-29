@@ -19,6 +19,7 @@
 - Cancel queued LLDB target commands, pending step-over results, and active trace stepping after the target exits or launch/resume fails, preventing stale stop-context reads against a dead process.
 - Preserve unnamed nonzero-width C bitfields as occupied storage in user-defined layouts while keeping them out of decompiler member-name recovery and symbol labels.
 - Display anonymous bitfield rows as `<unnamed>` in the type inspector without exposing them as selectable field labels or xref destinations; omit empty names when flattening nested record layouts.
+- Show bitfield values with an explicit LSB-first or MSB-first label based on the target byte order, so offsets on big-endian binaries are not mistaken for little-endian positions.
 - Scope GCC `__attribute__((packed))` and `__attribute__((__packed__))` on individual fields to that member's alignment instead of incorrectly packing the entire record; record-level packed attributes remain record-wide.
 - Cap call-graph expansion work at 128 recovered switch tables per function, and report when additional tables are omitted by the responsiveness limit.
 - Highlight bounded service creation/reconfiguration → startup call sequences, optionally prefixed by `OpenSCManager`, as heuristic Windows persistence evidence; traces do not prove API success or shared service-handle identity.

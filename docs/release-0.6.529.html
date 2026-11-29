@@ -16,6 +16,7 @@
 <li>Discard queued LLDB target work and pending step-over/trace state after target exit or launch/resume failure.</li>
 <li>Retain unnamed nonzero-width C bitfields in type layouts as occupied storage without generating synthetic decompiler member names.</li>
 <li>Show anonymous bitfields as <code>&lt;unnamed&gt;</code> in the type inspector while excluding them from field navigation and xref destinations.</li>
+<li>Label displayed bitfield positions as LSB-first or MSB-first according to the target byte order.</li>
 <li>Honor both GCC field-level <code>packed</code> spellings without incorrectly packing the entire record.</li>
 <li>Limit call-graph expansion to 128 switch tables per function and disclose when further tables are omitted.</li>
 <li>Highlight bounded Windows service creation/reconfiguration followed by service startup, optionally including the service-manager open, as heuristic persistence evidence.</li>
