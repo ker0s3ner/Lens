@@ -91,6 +91,26 @@ impl Segment {
 static ZERO_FILL: [u8; 1024 * 1024] = [0; 1024 * 1024];
 const MAX_MATERIALIZED_ZERO_FILL: usize = 64 * 1024 * 1024;
 
+/// Return a file-backed range only when the complete declared extent exists.
+/// Truncating to EOF makes malformed section tables look like valid short data
+/// and can hide corruption in large inputs.
+fn checked_file_range(bytes: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let len = usize::try_from(size).ok()?;
+    let end = start.checked_add(len)?;
+    bytes.get(start..end)
+}
+
+fn note_invalid_file_range(bin: &mut Binary, message: String) {
+    const LIMIT: usize = 64;
+    const SUPPRESSED: &str = "Additional invalid file ranges were omitted from the loader notes.";
+    if bin.notes.len() < LIMIT {
+        bin.notes.push(message);
+    } else if !bin.notes.iter().any(|note| note == SUPPRESSED) {
+        bin.notes.push(SUPPRESSED.into());
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Import {
     /// Address of the pointer slot (GOT / IAT / lazy pointer).
@@ -509,9 +529,11 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         let (data, foff) = if sh.sh_type == SHT_NOBITS {
             (vec![], None)
         } else {
-            let s = sh.sh_offset as usize;
-            let e = s.saturating_add(sh.sh_size as usize).min(bytes.len());
-            (bytes.get(s..e).unwrap_or(&[]).to_vec(), Some(sh.sh_offset))
+            let Some(data) = checked_file_range(bytes, sh.sh_offset, sh.sh_size) else {
+                note_invalid_file_range(bin, format!("Skipped ELF section `{name}` because its declared file range is outside the input."));
+                continue;
+            };
+            (data.to_vec(), Some(sh.sh_offset))
         };
         bin.segments.push(Segment {
             name,
@@ -529,9 +551,15 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             if ph.p_type != goblin::elf::program_header::PT_LOAD {
                 continue;
             }
-            let s = ph.p_offset as usize;
-            let e = s.saturating_add(ph.p_filesz as usize).min(bytes.len());
-            let data = bytes.get(s..e).unwrap_or(&[]).to_vec();
+            if ph.p_filesz > ph.p_memsz {
+                note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its file size exceeds its memory size.", ph.p_vaddr));
+                continue;
+            }
+            let Some(data) = checked_file_range(bytes, ph.p_offset, ph.p_filesz) else {
+                note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its declared file range is outside the input.", ph.p_vaddr));
+                continue;
+            };
+            let data = data.to_vec();
             bin.segments.push(Segment {
                 name: format!("LOAD{}", bin.segments.len()),
                 start: ph.p_vaddr,
@@ -798,9 +826,14 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
     for s in &pe.sections {
         let name = s.name().unwrap_or("?").to_string();
         let vsize = (s.virtual_size.max(s.size_of_raw_data)) as u64;
-        let st = s.pointer_to_raw_data as usize;
-        let en = st.saturating_add(s.size_of_raw_data as usize).min(bytes.len());
-        let data = bytes.get(st..en).unwrap_or(&[]).to_vec();
+        let data = if s.size_of_raw_data == 0 {
+            Vec::new()
+        } else if let Some(data) = checked_file_range(bytes, s.pointer_to_raw_data as u64, s.size_of_raw_data as u64) {
+            data.to_vec()
+        } else {
+            note_invalid_file_range(bin, format!("Skipped PE section `{name}` because its declared file range is outside the input."));
+            continue;
+        };
         let ch = s.characteristics;
         bin.segments.push(Segment {
             name,
@@ -1019,8 +1052,10 @@ fn load_mach(bin: &mut Binary, mach: goblin::mach::Mach, bytes: &[u8]) -> Result
             let _ = bytes;
             match fat.get(idx).map_err(|e| e.to_string())? {
                 SingleArch::MachO(m) => {
-                    let fb = bin.file_base as usize;
-                    load_macho(bin, &m, bytes.get(fb..).unwrap_or(&[]));
+                    let Some(fb) = usize::try_from(bin.file_base).ok().filter(|offset| *offset <= bytes.len()) else {
+                        return Err("The selected Mach-O slice starts outside the input file.".into());
+                    };
+                    load_macho(bin, &m, &bytes[fb..]);
                     Ok(())
                 }
                 SingleArch::Archive(_) => Err("This universal file holds a static library archive.".into()),
@@ -1040,8 +1075,11 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
             if let Some(want) = wanted.as_deref() {
                 if id != want { continue; }
             }
-            let offset = entry.fileoff as usize;
-            let Some(child_slice) = slice.get(offset..) else { continue };
+            let Some(offset) = usize::try_from(entry.fileoff).ok().filter(|offset| *offset < slice.len()) else {
+                note_invalid_file_range(bin, format!("Skipped Mach-O fileset entry `{id}` because its file offset is outside the input."));
+                continue;
+            };
+            let child_slice = &slice[offset..];
             let Ok(child) = goblin::mach::MachO::parse(child_slice, 0) else { continue };
             if wanted.as_deref().is_some_and(|want| id != want) {
                 if fallback.is_none() { fallback = Some((id.to_string(), offset)); }
@@ -1158,8 +1196,12 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
     if !object_file {
         for lc in &m.load_commands {
             let goblin::mach::load_command::CommandVariant::DataInCode(c) = &lc.command else { continue };
+            let Some(table) = checked_file_range(slice, c.dataoff as u64, c.datasize as u64) else {
+                note_invalid_file_range(bin, "Skipped Mach-O LC_DATA_IN_CODE because its declared file range is outside the input.".into());
+                continue;
+            };
             let start = c.dataoff as usize;
-            let end = start.saturating_add(c.datasize as usize).min(slice.len());
+            let end = start + table.len();
             let mut off = start;
             while off.saturating_add(8) <= end {
                 let u32_at = |p: usize| -> u32 {
@@ -1202,9 +1244,10 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
     }
     for lc in &m.load_commands {
         if let goblin::mach::load_command::CommandVariant::FunctionStarts(c) = &lc.command {
-            let (o, n) = (c.dataoff as usize, c.datasize as usize);
-            if let Some(blob) = o.checked_add(n).and_then(|end| slice.get(o..end)) {
+            if let Some(blob) = checked_file_range(slice, c.dataoff as u64, c.datasize as u64) {
                 bin.func_hints = crate::hints::macho_starts(blob, text_base);
+            } else {
+                note_invalid_file_range(bin, "Skipped Mach-O function-start data because its declared file range is outside the input.".into());
             }
         }
     }
