@@ -1,6 +1,6 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.538 — Fourier** deepens decompiler merge propagation and conditional pointer/function-pointer type recovery. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release publication. Artifact SHA-256: `6b843bcdba9e9e70ebfbd5c5dcf304fdf4a5d698c7687fc1d27e250268beaec7`. No local app build or installation was performed. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.538 have not been re-audited and the 50% goal remains unmet.
+Published update: **Lens 0.6.538 — Fourier** deepens decompiler merge propagation and conditional pointer/function-pointer type recovery. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release publication. Artifact SHA-256: `0900a44ca5bc82177aa5c89ecee7292e2059cf6cf41d34e2cca1f5779cbbfa3f`. No local app build or installation was performed. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.538 have not been re-audited and the 50% goal remains unmet.
 
 ## Published release: 0.6.533 — Fourier
 
