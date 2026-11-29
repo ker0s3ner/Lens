@@ -448,6 +448,17 @@ fn binary_result_type(
         literal || ty.is_some_and(|ty| matches!(scalar_class(ty, structs, 0), Some(ScalarClass::Integer { .. })))
     };
 
+    // Subtracting compatible pointers yields ptrdiff_t, not another pointer.
+    // Require a known complete object target; void and function pointers stay
+    // unresolved because they do not provide enough type evidence.
+    if op == "-" && left_pointer && right_pointer {
+        let (Some(left_type), Some(right_type)) = (left.as_deref(), right.as_deref()) else { return None };
+        let left_target = complete_pointer_difference_target(left_type, structs)?;
+        let right_target = complete_pointer_difference_target(right_type, structs)?;
+        if left_target != right_target { return None; }
+        return Some("ptrdiff_t".into());
+    }
+
     if matches!(op, "+" | "-") {
         if left_pointer
             && !right_pointer
@@ -493,6 +504,28 @@ fn binary_result_type(
 
 fn boolean_result_operator(op: &str) -> bool {
     matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+}
+
+fn complete_pointer_difference_target(ty: &str, structs: &[crate::types::StructDef]) -> Option<String> {
+    if function_pointer_proto_with_aliases(ty, structs).is_some() {
+        return None;
+    }
+    let target = pointer_target_type(ty, structs)?;
+    let target = unqualified_type(&target);
+    if scalar_class(target, structs, 0).is_some() {
+        return Some(format!("scalar:{target}"));
+    }
+    let name = target
+        .strip_prefix("struct ")
+        .or_else(|| target.strip_prefix("union "))
+        .or_else(|| target.strip_prefix("enum "))
+        .unwrap_or(target)
+        .trim();
+    let def = structs.iter().find(|def| def.name == name)?;
+    if def.is_enum {
+        return Some(format!("enum:{name}"));
+    }
+    (def.size > 0).then(|| format!("{}:{name}", if def.is_union { "union" } else { "struct" }))
 }
 
 fn call_return_type(callee: &Ex) -> Option<String> {
@@ -1527,21 +1560,26 @@ fn merge_safe_expression(e: &Ex) -> bool {
     visit(e, &mut 256)
 }
 
-/// Find a predecessor assignment that still reaches its outgoing edge. Later
-/// statements may use unrelated temporaries, but cannot redefine the merged
-/// destination or any variable used by its value.
-fn reaching_merge_value(out: &BlockOut, dst: &str) -> Option<Ex> {
-    let position = out.stmts.iter().rposition(|(_, stmt)| writes_var(stmt, dst))?;
-    let Stmt::Assign(Ex::Var(assigned), value) = &out.stmts[position].1 else { return None };
-    if assigned != dst || mentions(value, &Ex::Var(dst.to_string())) || !merge_safe_expression(value) {
-        return None;
+/// Collect predecessor assignments that still reach the outgoing edge. A
+/// reverse pass tracks later writes once, so harmless trailing statements are
+/// allowed without rescanning the whole block for every temporary.
+fn reaching_merge_values(out: &BlockOut) -> HashMap<String, Ex> {
+    let mut candidates: HashMap<String, Option<Ex>> = HashMap::new();
+    let mut later_writes = HashSet::new();
+    for (_, stmt) in out.stmts.iter().rev() {
+        let Stmt::Assign(Ex::Var(dst), value) = stmt else { continue };
+        if !candidates.contains_key(dst) {
+            let mut value_vars = HashMap::new();
+            count_vars(value, &mut value_vars);
+            let clobbered = value_vars.keys().any(|name| later_writes.contains(name));
+            let safe = !clobbered
+                && !mentions(value, &Ex::Var(dst.clone()))
+                && merge_safe_expression(value);
+            candidates.insert(dst.clone(), safe.then(|| value.clone()));
+        }
+        later_writes.insert(dst.clone());
     }
-    let mut value_vars = HashMap::new();
-    count_vars(value, &mut value_vars);
-    if out.stmts[position + 1..].iter().any(|(_, stmt)| value_vars.keys().any(|name| writes_var(stmt, name))) {
-        return None;
-    }
-    Some(value.clone())
+    candidates.into_iter().filter_map(|(dst, value)| value.map(|value| (dst, value))).collect()
 }
 
 /// Fold a value through a merge block when every incoming edge assigns the
@@ -1555,6 +1593,7 @@ fn propagate_convergent_copy(outs: &mut [BlockOut], f: &Function) -> bool {
             if let Some(&ti) = index.get(target) { incoming[ti].push(source); }
         }
     }
+    let reaching: Vec<HashMap<String, Ex>> = outs.iter().map(reaching_merge_values).collect();
     let mut any_changed = false;
     let mut merge_order: Vec<usize> = (0..f.blocks.len()).collect();
     merge_order.sort_by_key(|&i| f.blocks[i].start);
@@ -1567,8 +1606,8 @@ fn propagate_convergent_copy(outs: &mut [BlockOut], f: &Function) -> bool {
         for (_, stmt) in &outs[preds[0]].stmts {
             let Stmt::Assign(Ex::Var(dst), _) = stmt else { continue };
             if !(dst.starts_with('v') || dst.starts_with('t')) || !candidate_names.insert(dst.clone()) { continue; }
-            let Some(value) = reaching_merge_value(&outs[preds[0]], dst) else { continue };
-            if preds.iter().skip(1).all(|&pred| reaching_merge_value(&outs[pred], dst).as_ref() == Some(&value)) {
+            let Some(value) = reaching[preds[0]].get(dst) else { continue };
+            if preds.iter().skip(1).all(|&pred| reaching[pred].get(dst) == Some(value)) {
                 candidate = Some((dst.clone(), value));
                 break;
             }
@@ -1620,6 +1659,7 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
             if let Some(&ti) = index.get(target) { incoming[ti].push(source); }
         }
     }
+    let reaching: Vec<HashMap<String, Ex>> = outs.iter().map(reaching_merge_values).collect();
     let mut any_changed = false;
     let mut merge_order: Vec<usize> = (0..f.blocks.len()).collect();
     merge_order.sort_by_key(|&i| f.blocks[i].start);
@@ -1632,9 +1672,9 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
         for (_, stmt) in &outs[preds[0]].stmts {
             let Stmt::Assign(Ex::Var(dst), _) = stmt else { continue };
             if !(dst.starts_with('v') || dst.starts_with('t')) || !candidate_names.insert(dst.clone()) { continue; }
-            let Some(value) = reaching_merge_value(&outs[preds[0]], dst).and_then(|value| constant_value(&value)) else { continue };
+            let Some(value) = reaching[preds[0]].get(dst).and_then(constant_value) else { continue };
             if preds.iter().skip(1).all(|&pred| {
-                reaching_merge_value(&outs[pred], dst).and_then(|value| constant_value(&value)).as_ref() == Some(&value)
+                reaching[pred].get(dst).and_then(constant_value).as_ref() == Some(&value)
             }) {
                 candidate = Some((dst.clone(), value));
                 break;
