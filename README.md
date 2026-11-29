@@ -6,6 +6,8 @@ Latest published GitHub build: **0.6.540 — Fourier**. Lens now recovers unary 
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
+Next GitHub release in progress: **0.6.541 — Fourier** improves typed pointer arithmetic and array subscript recovery.
+
 Release 0.6.522 groups more than ten concrete app improvements: cached large-map treemap aggregates; typed unsigned RISC-V/MIPS branches and comparisons; unsigned division/remainder across RISC-V, ARM, and PowerPC; RV64 word-width arithmetic, shifts, rotates, bit counts, division, and remainder; and corrected three-source VEX arithmetic lifting. AArch64 lane-wise min/max operations remain explicit intrinsics.
 
 Release 0.6.523 adds VEX scalar arithmetic, moves, conversions, comparisons, square roots, AVX bitwise operations, and ordered runtime behavior-sequence highlighting across more than ten concrete app changes. GitHub Actions passed the release gates and published the Apple Silicon artifact. No local app build or installation was performed.

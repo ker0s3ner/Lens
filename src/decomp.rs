@@ -975,27 +975,69 @@ impl Fmt<'_> {
     }
 
     fn pointer_index(&self, address: &Ex) -> Option<(String, String)> {
-        let (base, offset, reverse) = match address {
-            Ex::Bin("+", base, offset) => (base, offset, false),
-            Ex::Bin("-", base, offset) => (base, offset, true),
-            _ => return None,
-        };
-        let (index, stride) = match &**offset {
-            Ex::Bin("*", left, right) => match (&**left, &**right) {
-                (index, Ex::Num(stride)) => (index, *stride),
-                (Ex::Num(stride), index) => (index, *stride),
-                _ => return None,
-            },
-            Ex::Bin("<<", index, shift) => {
-                let Ex::Num(shift) = **shift else { return None };
-                if !(0..=6).contains(&shift) { return None; }
-                (&**index, 1_i64 << shift as u32)
+        fn collect(expression: &Ex, sign: i64, terms: &mut Vec<(Ex, i64)>, displacement: &mut i64) -> Option<()> {
+            match expression {
+                Ex::Num(value) => {
+                    *displacement = (*displacement).checked_add((*value).checked_mul(sign)?)?;
+                }
+                Ex::Bin("+", left, right) => {
+                    collect(left, sign, terms, displacement)?;
+                    collect(right, sign, terms, displacement)?;
+                }
+                Ex::Bin("-", left, right) => {
+                    collect(left, sign, terms, displacement)?;
+                    collect(right, sign.checked_neg()?, terms, displacement)?;
+                }
+                other => terms.push((other.clone(), sign)),
             }
-            _ => return None,
-        };
-        if stride <= 0 || stride > u8::MAX as i64 { return None; }
-        if self.pointed_element_size(base)? != stride { return None; }
-        let index = if reverse { Ex::Un("-", Box::new(index.clone())) } else { index.clone() };
+            Some(())
+        }
+
+        let mut terms = Vec::new();
+        let mut displacement = 0i64;
+        collect(address, 1, &mut terms, &mut displacement)?;
+        let mut base_slot = None;
+        for (slot, (term, sign)) in terms.iter().enumerate() {
+            let Some(ty) = self.expression_type(term) else { continue };
+            if self.pointer_target(&ty).is_some() {
+                if *sign != 1 || base_slot.replace(slot).is_some() { return None; }
+            }
+        }
+        let base_slot = base_slot?;
+        let base = &terms[base_slot].0;
+        let mut index = None;
+        for (slot, (term, sign)) in terms.iter().enumerate() {
+            if slot == base_slot { continue; }
+            let (candidate, stride) = match term {
+                Ex::Bin("*", left, right) => match (&**left, &**right) {
+                    (candidate, Ex::Num(stride)) => (candidate, *stride),
+                    (Ex::Num(stride), candidate) => (candidate, *stride),
+                    _ => return None,
+                },
+                Ex::Bin("<<", candidate, shift) => {
+                    let Ex::Num(shift) = **shift else { return None };
+                    if !(0..=31).contains(&shift) { return None; }
+                    (&**candidate, 1_i64 << shift as u32)
+                }
+                candidate if self.pointed_element_size(base) == Some(1) => (candidate, 1),
+                _ => return None,
+            };
+            if index.is_some()
+                || (*sign != 1 && *sign != -1)
+                || self.expression_type(candidate)
+                    .is_some_and(|ty| crate::types::is_pointer_type(&ty, self.structs))
+            { return None; }
+            index = Some((candidate.clone(), *sign, stride));
+        }
+        let (mut index, sign, stride) = index?;
+        if stride <= 0 || self.pointed_element_size(base)? != stride
+            || displacement % stride != 0
+        { return None; }
+        if sign < 0 { index = Ex::Un("-", Box::new(index)); }
+        let bias = displacement / stride;
+        if bias != 0 {
+            index = Ex::Bin("+", Box::new(index), Box::new(Ex::Num(bias)));
+        }
         Some((self.at(base, 3), self.at(&index, 99)))
     }
 
@@ -1044,7 +1086,7 @@ impl Fmt<'_> {
                 },
                 Ex::Bin("<<", index, shift) => {
                     let Ex::Num(shift) = **shift else { return None };
-                    if !(0..=6).contains(&shift) { return None; }
+                    if !(0..=31).contains(&shift) { return None; }
                     (&**index, 1_i64 << shift as u32)
                 }
                 _ => return None,

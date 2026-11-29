@@ -37,6 +37,8 @@ The 50% parity target remains unmet. A source review of 0.6.539 estimates 45.6% 
 
 Published 0.6.540 includes C integer promotions for unary operations; signed and unsigned 128-bit expression recovery; enum arithmetic classes selected from declared value ranges; and fixed-width Windows/POSIX aliases carried through decompiler arithmetic, prototypes, record layouts, and integer bitfields. The 50% parity goal remains open.
 
+Work in progress for 0.6.541: recover array indexes from nested pointer arithmetic, scaled variables, and aligned byte displacements. The latest published release remains 0.6.540 while GitHub CI validates this candidate.
+
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
 DWARF variant parts with complete fieldless variants and explicit numeric discriminants now import as enum layouts. Payload-bearing, ranged, or incomplete variants remain outside the imported enum representation.
@@ -932,7 +934,7 @@ The score rises from the 0.6.529 review because 0.6.530–0.6.539 add concrete p
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current published work: 0.6.540 extends integer and enum type recovery plus platform scalar coverage. The latest complete source audit remains 45.6% weighted parity through 0.6.539; re-score 0.6.540 during the next full audit. The 50% target is still open.
+Current published work: 0.6.540 extends integer and enum type recovery plus platform scalar coverage. Candidate 0.6.541 works on typed array-index recovery from pointer arithmetic. The latest complete source audit remains 45.6% weighted parity through 0.6.539; re-score later versions during the next full audit. The 50% target is still open.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 
