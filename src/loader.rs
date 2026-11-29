@@ -551,6 +551,10 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             if ph.p_type != goblin::elf::program_header::PT_LOAD {
                 continue;
             }
+            if ph.p_filesz > ph.p_memsz {
+                note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its file size exceeds its memory size.", ph.p_vaddr));
+                continue;
+            }
             let Some(data) = checked_file_range(bytes, ph.p_offset, ph.p_filesz) else {
                 note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its declared file range is outside the input.", ph.p_vaddr));
                 continue;

@@ -4,6 +4,7 @@ Lens now validates complete file-backed ranges before accepting loader sections 
 
 - Reject ELF section ranges that overflow or extend beyond the input file.
 - Reject ELF load-segment ranges that are incomplete instead of decoding truncated bytes.
+- Reject ELF load segments whose declared file size exceeds their memory size.
 - Preserve valid ELF zero-fill sections without requiring file-backed bytes.
 - Reject incomplete PE raw-section data instead of silently shortening the section.
 - Keep zero-length PE raw sections valid as virtual-only sections.
