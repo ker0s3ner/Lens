@@ -387,7 +387,6 @@ pub fn load(path: &str) -> Result<Binary, String> {
     match Object::parse(&bytes) {
         Ok(Object::Elf(elf)) => {
             load_elf(&mut bin, &elf, &bytes);
-            bin.func_hints = crate::hints::eh_frame(&bin);
         }
         Ok(Object::PE(pe)) => {
             load_pe(&mut bin, &pe, &bytes);
@@ -627,6 +626,28 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
     }
     bin.imports.sort_by_key(|i| i.slot);
     bin.imports.dedup_by_key(|i| i.slot);
+    if !relocatable {
+        let mut function_hints = crate::hints::eh_frame(bin);
+        for section in &elf.section_headers {
+            if elf.shdr_strtab.get_at(section.sh_name) != Some(".debug_frame")
+                || section.sh_size == 0
+                || section.sh_flags as u32 & SHF_COMPRESSED != 0
+            {
+                continue;
+            }
+            let (Ok(start), Ok(size)) = (
+                usize::try_from(section.sh_offset),
+                usize::try_from(section.sh_size),
+            ) else { continue };
+            let Some(end) = start.checked_add(size) else { continue };
+            if let Some(blob) = bytes.get(start..end) {
+                function_hints.extend(crate::hints::debug_frame(blob, bin));
+            }
+        }
+        function_hints.sort_unstable();
+        function_hints.dedup();
+        bin.func_hints = function_hints;
+    }
 }
 
 fn read_elf_word(bin: &Binary, addr: u64, width: usize) -> Option<i64> {
@@ -863,13 +884,18 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         bin.debug_noreturn.extend(noreturn);
         bin.debug_noreturn.sort();
         bin.debug_noreturn.dedup();
-        for decl in enum_decls {
-            if let Ok(def) = crate::types::parse_c(&decl, (bin.bitness() / 8) as u32, &bin.debug_structs) {
+        for decl in enum_decls.iter().filter(|decl| !decl.starts_with("typedef ")) {
+            if let Ok(def) = crate::types::parse_c_for_binary(decl, bin, &bin.debug_structs) {
                 if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
             }
         }
         for def in pdb_structs {
             if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
+        }
+        for decl in enum_decls.iter().filter(|decl| decl.starts_with("typedef ")) {
+            if let Ok(def) = crate::types::parse_c_for_binary(decl, bin, &bin.debug_structs) {
+                if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
+            }
         }
         if added > 0 {
             bin.notes.push(format!("PDB symbols: {added} function name(s) imported from {}.", candidate.display()));
@@ -1302,27 +1328,41 @@ fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
     }) else { return };
     let Some(le) = m.segments.iter().find(|s| s.name().map(|n| n == "__LINKEDIT").unwrap_or(false)) else { return };
     let Some(rel) = off.checked_sub(le.fileoff as usize) else { return };
-    let Some(blob) = le.data.get(rel..rel + size) else { return };
-    let u32_at = |o: usize| blob.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let u16_at = |o: usize| blob.get(o..o + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()));
-    let u64_at = |o: usize| blob.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
-    let (Some(starts_off), Some(imports_off), Some(syms_off), Some(count), Some(fmt)) =
-        (u32_at(4), u32_at(8), u32_at(12), u32_at(16), u32_at(20)) else { return };
+    let Some(rel_end) = rel.checked_add(size) else { return };
+    let Some(blob) = le.data.get(rel..rel_end) else { return };
+    let u32_at = |o: usize| {
+        let end = o.checked_add(4)?;
+        blob.get(o..end).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u16_at = |o: usize| {
+        let end = o.checked_add(2)?;
+        blob.get(o..end).map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+    };
+    let u64_at = |o: usize| {
+        let end = o.checked_add(8)?;
+        blob.get(o..end).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    };
+    let (Some(starts_off), Some(imports_off), Some(syms_off), Some(count), Some(fmt), Some(symbols_fmt)) =
+        (u32_at(4), u32_at(8), u32_at(12), u32_at(16), u32_at(20), u32_at(24)) else { return };
+    if symbols_fmt != 0 { return; }
     let (starts_off, imports_off, syms_off, count) = (starts_off as usize, imports_off as usize, syms_off as usize, count as usize);
     let sym = |name_off: usize| -> String {
-        let s = syms_off + name_off;
-        let end = blob[s.min(blob.len())..].iter().position(|b| *b == 0).map(|e| s + e).unwrap_or(blob.len());
-        String::from_utf8_lossy(&blob[s.min(blob.len())..end]).to_string()
+        let Some(s) = syms_off.checked_add(name_off).filter(|s| *s < blob.len()) else { return String::new() };
+        let end = blob[s..].iter().position(|b| *b == 0).and_then(|e| s.checked_add(e)).unwrap_or(blob.len());
+        String::from_utf8_lossy(&blob[s..end]).to_string()
     };
     let mut imps: Vec<(String, String)> = vec![];
     for i in 0..count.min(200_000) {
         let (ord, name_off) = match fmt {
             1 | 2 => {
-                let Some(v) = u32_at(imports_off + i * if fmt == 1 { 4 } else { 8 }) else { break };
+                let stride = if fmt == 1 { 4 } else { 8 };
+                let Some(offset) = i.checked_mul(stride).and_then(|offset| imports_off.checked_add(offset)) else { break };
+                let Some(v) = u32_at(offset) else { break };
                 ((v & 0xFF) as usize, (v >> 9) as usize)
             }
             3 => {
-                let Some(v) = u64_at(imports_off + i * 16) else { break };
+                let Some(offset) = i.checked_mul(16).and_then(|offset| imports_off.checked_add(offset)) else { break };
+                let Some(v) = u64_at(offset) else { break };
                 ((v & 0xFFFF) as usize, (v >> 32) as usize)
             }
             _ => return,
@@ -1334,38 +1374,91 @@ fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
         imps.push((sym(name_off), lib));
     }
     let Some(seg_count) = u32_at(starts_off) else { return };
-    for si in 0..seg_count as usize {
-        let Some(so) = u32_at(starts_off + 4 + si * 4) else { break };
+    for si in 0..(seg_count as usize).min(m.segments.len()) {
+        let Some(offset) = si.checked_mul(4).and_then(|offset| starts_off.checked_add(4)?.checked_add(offset)) else { break };
+        let Some(so) = u32_at(offset) else { break };
         if so == 0 { continue; }
-        let seg = starts_off + so as usize;
-        let (Some(page_size), Some(ptr_fmt), Some(seg_off), Some(pages)) = (u16_at(seg + 4), u16_at(seg + 6), u64_at(seg + 8), u16_at(seg + 20)) else { continue };
+        let Some(seg) = starts_off.checked_add(so as usize) else { continue };
+        let (Some(seg_size), Some(page_size), Some(ptr_fmt), Some(seg_off), Some(pages)) = (
+            u32_at(seg),
+            seg.checked_add(4).and_then(u16_at),
+            seg.checked_add(6).and_then(u16_at),
+            seg.checked_add(8).and_then(u64_at),
+            seg.checked_add(20).and_then(u16_at),
+        ) else { continue };
+        if page_size == 0 { continue; }
+        let Some(seg_end) = seg.checked_add(seg_size as usize).filter(|end| *end <= blob.len()) else { continue };
+        let Some(page_starts) = seg.checked_add(22) else { continue };
+        let Some(extra_starts) = (pages as usize).checked_mul(2).and_then(|size| page_starts.checked_add(size)) else { continue };
+        if extra_starts > seg_end { continue; }
+        let extra_count = (seg_end - extra_starts) / 2;
         // find the segment this belongs to (offset is relative to the image's first segment address)
-        let base = m.segments.iter().find(|s| s.name().map(|n| n == "__TEXT").unwrap_or(false)).map(|s| s.vmaddr).unwrap_or(0);
-        let vm = base + seg_off;
+        let Some(base) = m.segments.iter().find(|s| s.name().map(|n| n == "__TEXT").unwrap_or(false)).map(|s| s.vmaddr) else { continue };
+        let Some(vm) = base.checked_add(seg_off) else { continue };
         let Some(sg) = m.segments.iter().find(|s| s.vmaddr == vm) else { continue };
-        let (stride, next_shift, next_bits) = match ptr_fmt { 1 | 9 | 12 => (8u64, 51u32, 11u32), 2 | 6 => (4, 51, 12), _ => continue };
+        let (stride, next_shift, next_bits, pointer_width) = match ptr_fmt {
+            1 | 9 | 12 => (8u64, 51u32, 11u32, 8usize),
+            2 | 6 => (4, 51, 12, 8),
+            3 => (4, 26, 5, 4),
+            _ => continue,
+        };
         for p in 0..pages as usize {
-            let Some(mut start) = u16_at(seg + 22 + p * 2) else { break };
+            let Some(page_offset) = p.checked_mul(2).and_then(|offset| page_starts.checked_add(offset)) else { break };
+            let Some(start) = u16_at(page_offset) else { break };
             if start == 0xFFFF { continue; }
-            let mut addr = vm + p as u64 * page_size as u64 + start as u64;
-            for _ in 0..(page_size as usize / 4 + 1) {
-                let o = (addr - sg.vmaddr) as usize;
-                let Some(raw) = sg.data.get(o..o + 8) else { break };
-                let v = u64::from_le_bytes(raw.try_into().unwrap());
-                let (bind, ord) = match ptr_fmt {
-                    1 | 9 | 12 => ((v >> 62) & 1 == 1, (v & 0xFFFF) as usize),
-                    _ => ((v >> 63) & 1 == 1, (v & 0xFF_FFFF) as usize),
-                };
-                if bind {
-                    if let Some((name, lib)) = imps.get(ord) {
-                        bin.imports.push(Import { slot: addr, name: name.clone(), library: lib.clone() });
+            let chain_starts = if start & 0x8000 == 0 {
+                vec![start]
+            } else {
+                let mut starts = Vec::new();
+                let mut index = (start & 0x7FFF) as usize;
+                let mut terminated = false;
+                for _ in 0..extra_count.min(page_size as usize / 4 + 1) {
+                    if index >= extra_count { break; }
+                    let Some(offset) = index.checked_mul(2).and_then(|offset| extra_starts.checked_add(offset)) else { break };
+                    let Some(extra) = u16_at(offset) else { break };
+                    starts.push(extra & 0x7FFF);
+                    if extra & 0x8000 != 0 {
+                        terminated = true;
+                        break;
                     }
+                    index += 1;
                 }
-                let next = (v >> next_shift) & ((1u64 << next_bits) - 1);
-                if next == 0 { break; }
-                addr += next * stride;
-                start = 0;
-                let _ = start;
+                if !terminated { continue; }
+                starts
+            };
+            let Some(page_base) = u64::try_from(p).ok()
+                .and_then(|page| page.checked_mul(page_size as u64))
+                .and_then(|offset| vm.checked_add(offset)) else { continue };
+            let Some(page_end) = page_base.checked_add(page_size as u64) else { continue };
+            for chain_start in chain_starts {
+                if chain_start >= page_size { continue; }
+                let Some(mut addr) = page_base.checked_add(chain_start as u64) else { continue };
+                for _ in 0..(page_size as usize / 4 + 1) {
+                    let Some(o) = addr.checked_sub(sg.vmaddr).and_then(|offset| usize::try_from(offset).ok()) else { break };
+                    let Some(end) = o.checked_add(pointer_width) else { break };
+                    let Some(raw) = sg.data.get(o..end) else { break };
+                    let v = if pointer_width == 4 {
+                        u32::from_le_bytes(raw.try_into().unwrap()) as u64
+                    } else {
+                        u64::from_le_bytes(raw.try_into().unwrap())
+                    };
+                    let (bind, ord) = match ptr_fmt {
+                        3 => ((v >> 31) & 1 == 1, (v & 0xF_FFFF) as usize),
+                        1 | 9 => ((v >> 62) & 1 == 1, (v & 0xFFFF) as usize),
+                        12 => ((v >> 62) & 1 == 1, (v & 0xFF_FFFF) as usize),
+                        _ => ((v >> 63) & 1 == 1, (v & 0xFF_FFFF) as usize),
+                    };
+                    if bind {
+                        if let Some((name, lib)) = imps.get(ord) {
+                            bin.imports.push(Import { slot: addr, name: name.clone(), library: lib.clone() });
+                        }
+                    }
+                    let next = (v >> next_shift) & ((1u64 << next_bits) - 1);
+                    if next == 0 { break; }
+                    let Some(next_addr) = next.checked_mul(stride).and_then(|delta| addr.checked_add(delta)) else { break };
+                    if next_addr >= page_end { break; }
+                    addr = next_addr;
+                }
             }
         }
     }

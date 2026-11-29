@@ -51,7 +51,7 @@ fn function_pointer_proto(ty: &str) -> Option<crate::protos::Proto> {
     } else {
         let (ret, tail) = t.split_once("(*")?;
         let (name, params) = tail.split_once(')')?;
-        if !name.trim().is_empty() || !params.trim_start().starts_with('(') { return None; }
+        if !name.trim().chars().all(|ch| ch == '*') || !params.trim_start().starts_with('(') { return None; }
         (ret.trim(), params.trim().trim_start_matches('(').trim_end_matches(')'))
     };
     let (mut parsed, _) = crate::protos::parse(&format!("{ret} __indirect({params});"));
@@ -457,9 +457,11 @@ fn call_return_type(callee: &Ex) -> Option<String> {
 
 fn call_return_type_with_types(callee: &Ex, types: &HashMap<String, String>, structs: &[crate::types::StructDef]) -> Option<String> {
     call_return_type(callee).or_else(|| match callee {
-        Ex::Var(name) => types.get(name).and_then(|ty| function_pointer_proto_with_aliases(ty, structs)).map(|proto| proto.ret),
+        Ex::Var(name) => types.get(name).and_then(|ty| function_pointer_proto_with_aliases(ty, structs)).map(|proto| proto.ret)
+            .or_else(|| types.get(&function_return_summary_key(name)).cloned()),
         Ex::Cast(ty, _) => function_pointer_proto_with_aliases(ty, structs).map(|proto| proto.ret),
         Ex::CastOwned(ty, _) => function_pointer_proto_with_aliases(ty, structs).map(|proto| proto.ret),
+        Ex::Deref(inner, _) => call_return_type_with_types(inner, types, structs),
         Ex::Bin("+" | "-", base, _) => call_return_type_with_types(base, types, structs),
         _ => None,
     }).filter(|ret| ret != "void")
@@ -611,6 +613,9 @@ impl Fmt<'_> {
                 .or_else(|| self.types.get(name).and_then(|ty| self.function_proto(ty))),
             Ex::Cast(ty, _) => self.function_proto(ty),
             Ex::CastOwned(ty, _) => self.function_proto(ty),
+            Ex::Deref(..) | Ex::Bin(..) | Ex::Tern(..) | Ex::Call(..) => self
+                .expression_type(callee)
+                .and_then(|ty| self.function_proto(&ty)),
             _ => None,
         }
     }
@@ -710,6 +715,7 @@ impl Fmt<'_> {
         if depth > self.structs.len() { return None; }
         if def.is_union && def.fields.len() > 1 { return None; }
         let mut fields = def.fields.iter().filter(|field| {
+            if field.name.is_empty() { return false; }
             let end = field.off as i64 + field.size as i64;
             offset >= field.off as i64 && offset < end
         });
@@ -755,6 +761,7 @@ impl Fmt<'_> {
     ) -> Option<(String, i64, i64, Option<String>)> {
         if depth > self.structs.len() || def.is_union && def.fields.len() > 1 { return None; }
         let mut fields = def.fields.iter().filter(|field| {
+            if field.name.is_empty() { return false; }
             let start = field.off as i64;
             offset >= start && offset < start + field.size as i64
         });
@@ -1451,8 +1458,11 @@ fn merge_safe_expression(e: &Ex) -> bool {
             Ex::Num(_) | Ex::Var(_) => true,
             Ex::Bin(_, a, b) => visit(a, budget) && visit(b, budget),
             Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => visit(a, budget),
-            // Do not duplicate loads, calls, ternaries, or opaque expressions across a merge.
-            Ex::Deref(..) | Ex::Call(..) | Ex::Tern(..) | Ex::Raw(..) => false,
+            Ex::Tern(condition, yes, no) => {
+                visit(condition, budget) && visit(yes, budget) && visit(no, budget)
+            }
+            // Do not duplicate loads, calls, or opaque expressions across a merge.
+            Ex::Deref(..) | Ex::Call(..) | Ex::Raw(..) => false,
         }
     }
     visit(e, &mut 256)
@@ -1564,6 +1574,11 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
             *stmt = new;
         }
         if !stopped {
+            for expression in outs[target].defs.values_mut() {
+                let new = subst(expression, &Ex::Var(dst.clone()), &value);
+                changed |= *expression != new;
+                *expression = new;
+            }
             let term = std::mem::replace(&mut outs[target].term, Term::Stop);
             let new = match term.clone() {
                 Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
@@ -1841,6 +1856,9 @@ fn reg_by_name(n: &str) -> Option<u8> {
 }
 
 fn reg_name(i: u8) -> String {
+    if (64..96).contains(&i) {
+        return format!("f{}", i - 64);
+    }
     let custom = ABI.with(|a| a.borrow().as_ref().filter(|x| !x.x86).and_then(|x| x.names.get(i as usize).cloned()));
     if let Some(n) = custom {
         return n;
@@ -1850,6 +1868,15 @@ fn reg_name(i: u8) -> String {
     } else {
         format!("xmm{}", i - 16)
     }
+}
+
+fn argument_variable(index: usize, registers: &[String]) -> String {
+    registers.get(index).cloned().unwrap_or_else(|| format!("a{}", index + 1))
+}
+
+fn parameter_index(name: &str) -> Option<usize> {
+    let number = name.strip_prefix('a')?.parse::<usize>().ok()?;
+    number.checked_sub(1)
 }
 
 fn is_callee_saved(i: u8, conv: CallConv) -> bool {
@@ -1958,7 +1985,11 @@ fn enum_var_source(e: &Ex, vars: &HashMap<String, String>, current_name: &str, e
 
 fn infer_enum_vars(outs: &[BlockOut], seed: &HashMap<String, String>, current_name: &str, enum_return: Option<&str>) -> HashMap<String, String> {
     let mut vars = seed.clone();
-    let max_passes = outs.iter().map(|block| block.stmts.len()).sum::<usize>().max(1);
+    let max_passes = outs
+        .iter()
+        .map(|block| block.stmts.len().saturating_add(block.defs.len()))
+        .sum::<usize>()
+        .max(1);
     for _ in 0..max_passes {
         let mut definitions: HashMap<String, Vec<Option<String>>> = HashMap::new();
         for block in outs {
@@ -1967,6 +1998,11 @@ fn infer_enum_vars(outs: &[BlockOut], seed: &HashMap<String, String>, current_na
                     let source = enum_var_source(rhs, &vars, current_name, enum_return);
                     definitions.entry(dst.clone()).or_default().push(source);
                 }
+            }
+            for (register, value) in &block.defs {
+                let dst = reg_name(*register);
+                let source = enum_var_source(value, &vars, current_name, enum_return);
+                definitions.entry(dst).or_default().push(source);
             }
         }
         let mut inferred = seed.clone();
@@ -1994,6 +2030,8 @@ pub struct DLine {
 
 pub struct Decompiled {
     pub lines: Vec<DLine>,
+    /// Explicit or body-inferred function return type, if known.
+    pub return_type: Option<String>,
 }
 
 fn cc_expr(cc: ConditionCode, fl: &Flags) -> Ex {
@@ -2379,6 +2417,11 @@ impl<'a> Dc<'a> {
             Ex::Var(n) => crate::protos::find(n),
             Ex::Cast(ty, _) => function_pointer_proto(ty),
             Ex::CastOwned(ty, _) => function_pointer_proto(ty),
+            Ex::Deref(inner, _) => match inner.as_ref() {
+                Ex::Cast(ty, _) => function_pointer_proto(ty),
+                Ex::CastOwned(ty, _) => function_pointer_proto(ty),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(p) = &proto {
@@ -3114,6 +3157,111 @@ impl PipeNonEmpty for String {
     }
 }
 
+fn cfg_dominator_intersection(
+    mut left: usize,
+    mut right: usize,
+    immediate: &[Option<usize>],
+    rpo_index: &[usize],
+) -> usize {
+    while left != right {
+        while rpo_index[left] > rpo_index[right] {
+            let Some(parent) = immediate[left] else { return 0 };
+            if parent == left { return 0; }
+            left = parent;
+        }
+        while rpo_index[right] > rpo_index[left] {
+            let Some(parent) = immediate[right] else { return 0 };
+            if parent == right { return 0; }
+            right = parent;
+        }
+    }
+    left
+}
+
+/// Compute immediate dominators with the Cooper-Harvey-Kennedy algorithm.
+/// Storage is linear in the CFG size, unlike materializing one full dominator
+/// set per block; the resulting tree gives constant-time dominance checks.
+fn cfg_dominators(
+    successors: &[Vec<usize>],
+    predecessors: &[Vec<usize>],
+) -> (Vec<Option<usize>>, Vec<usize>, Vec<usize>) {
+    let count = successors.len();
+    let mut visited = vec![false; count];
+    let mut postorder = Vec::with_capacity(count);
+    if count == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    visited[0] = true;
+    let mut dfs = vec![(0usize, 0usize)];
+    while !dfs.is_empty() {
+        let last = dfs.len() - 1;
+        let node = dfs[last].0;
+        if dfs[last].1 < successors[node].len() {
+            let next = successors[node][dfs[last].1];
+            dfs[last].1 += 1;
+            if next < count && !visited[next] {
+                visited[next] = true;
+                dfs.push((next, 0));
+            }
+        } else {
+            postorder.push(node);
+            dfs.pop();
+        }
+    }
+    postorder.reverse();
+    let mut rpo_index = vec![usize::MAX; count];
+    for (order, &node) in postorder.iter().enumerate() {
+        rpo_index[node] = order;
+    }
+
+    let mut immediate = vec![None; count];
+    immediate[0] = Some(0);
+    loop {
+        let mut changed = false;
+        for &node in postorder.iter().skip(1) {
+            let mut known = predecessors[node]
+                .iter()
+                .copied()
+                .filter(|pred| immediate[*pred].is_some());
+            let Some(mut next) = known.next() else { continue };
+            for pred in known {
+                next = cfg_dominator_intersection(next, pred, &immediate, &rpo_index);
+            }
+            if immediate[node] != Some(next) {
+                immediate[node] = Some(next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut children = vec![Vec::new(); count];
+    for (node, parent) in immediate.iter().enumerate().skip(1) {
+        if let Some(parent) = parent {
+            children[*parent].push(node);
+        }
+    }
+    let mut entered = vec![usize::MAX; count];
+    let mut exited = vec![usize::MAX; count];
+    let mut timer = 0usize;
+    let mut walk = vec![(0usize, false)];
+    while let Some((node, leaving)) = walk.pop() {
+        if leaving {
+            exited[node] = timer;
+            continue;
+        }
+        entered[node] = timer;
+        timer += 1;
+        walk.push((node, true));
+        for &child in children[node].iter().rev() {
+            walk.push((child, false));
+        }
+    }
+    (immediate, entered, exited)
+}
+
 // ------------------------------------------------------------------ structuring
 
 struct Emit<'a> {
@@ -3397,14 +3545,21 @@ impl Emit<'_> {
                 cases.push((block, vec![case_value]));
             }
         }
+        cases.sort_by_key(|(block, _)| *block);
+        let case_blocks: HashSet<usize> = cases.iter().map(|(block, _)| *block).collect();
 
         let mut common_exit = None;
-        for (block, _) in &cases {
+        for (position, (block, _)) in cases.iter().enumerate() {
             match &self.outs[*block].term {
                 Term::Ret(_) => {}
                 Term::Jmp(target) | Term::Fall(target) => {
-                    if common_exit.is_some_and(|known| known != *target) { return None; }
-                    common_exit = Some(*target);
+                    let target_block = self.idx.get(target).copied();
+                    if target_block.is_some_and(|target| case_blocks.contains(&target)) {
+                        if cases.get(position + 1).is_none_or(|(next, _)| Some(*next) != target_block) { return None; }
+                    } else {
+                        if common_exit.is_some_and(|known| known != *target) { return None; }
+                        common_exit = Some(*target);
+                    }
                 }
                 _ => return None,
             }
@@ -3412,43 +3567,49 @@ impl Emit<'_> {
         let exit_block = if let Some(exit) = common_exit {
             let Some(&block) = self.idx.get(&exit) else { return None };
             block
-        } else if cases.iter().all(|(block, _)| matches!(self.outs[*block].term, Term::Ret(_))) {
+        } else if cases.last().is_some_and(|(block, _)| matches!(self.outs[*block].term, Term::Ret(_))) {
             cases.iter().map(|(block, _)| *block).max()?.saturating_add(1)
         } else {
             return None;
         };
         if exit_block <= dispatch || cases.iter().any(|(block, _)| *block == exit_block) { return None; }
-        let case_blocks: HashSet<usize> = cases.iter().map(|(block, _)| *block).collect();
         if (dispatch + 1..exit_block).any(|block| !case_blocks.contains(&block)) { return None; }
 
-        // A case block with another incoming edge cannot be moved into the
-        // switch body without changing the function's control flow.
+        // External incoming edges change the dispatch semantics. Forward
+        // fallthrough from one adjacent case block to the next is preserved.
         let case_starts: HashSet<u64> = cases.iter().map(|(block, _)| self.f.blocks[*block].start).collect();
         for (source, block) in self.f.blocks.iter().enumerate() {
             if source == dispatch { continue; }
-            if block.succs.iter().any(|(target, _)| case_starts.contains(target)) {
-                return None;
+            let incoming_cases = block.succs.iter().filter_map(|(target, _)| case_starts.contains(target).then_some(*target)).collect::<Vec<_>>();
+            if !incoming_cases.is_empty() {
+                let Some(position) = cases.iter().position(|(case_block, _)| *case_block == source) else { return None };
+                let Some((next, _)) = cases.get(position + 1) else { return None };
+                if incoming_cases.iter().any(|target| self.f.blocks[*next].start != *target) {
+                    return None;
+                }
             }
         }
 
         self.line(ind, addr, format!("switch ({}) {{", self.fmt.at(expression, 3)));
-        for (block, values) in cases {
+        for (position, (block, values)) in cases.iter().enumerate() {
             for case_value in values {
                 let label = enum_ty.as_ref()
-                    .and_then(|ty| self.enum_constants.get(ty).and_then(|known| known.get(&case_value).map(|member| format!("{ty}::{member}"))))
+                    .and_then(|ty| self.enum_constants.get(ty).and_then(|known| known.get(case_value).map(|member| format!("{ty}::{member}"))))
                     .unwrap_or_else(|| case_value.to_string());
                 self.line(ind + 1, addr, format!("case {label}:"));
             }
-            self.block_stmts(block, ind + 2);
-            let case_term = self.outs[block].term.clone();
-            let case_addr = self.outs[block].term_addr;
+            self.block_stmts(*block, ind + 2);
+            let case_term = self.outs[*block].term.clone();
+            let case_addr = self.outs[*block].term_addr;
             match case_term {
                 Term::Ret(Some(value)) => self.line(ind + 2, case_addr, format!("return {};", self.fmt.show(&value))),
                 Term::Ret(None) => self.line(ind + 2, case_addr, "return;".into()),
+                Term::Jmp(target) | Term::Fall(target)
+                    if cases.get(position + 1).is_some_and(|(next, _)| self.f.blocks[*next].start == target) => {}
                 Term::Jmp(_) | Term::Fall(_) => self.line(ind + 2, case_addr, "break;".into()),
                 _ => unreachable!("switch case terms were validated above"),
             }
-            self.done.insert(block);
+            self.done.insert(*block);
         }
         self.line(ind, addr, "}".into());
         Some(exit_block)
@@ -3600,6 +3761,49 @@ pub fn decompile_with_variable_types(
     decompile_inner(bin, an, names, f, conv, comp_note, &enums, &all_structs, var_types)
 }
 
+/// Decompile using return types already recovered for other functions in the
+/// current analysis session. Explicit prototypes retain precedence.
+pub fn decompile_with_return_summaries(
+    bin: &Binary, an: &Analysis, names: &HashMap<u64, (String, NameKind)>, f: &Function,
+    conv: CallConv, comp_note: &str, structs: &[crate::types::StructDef],
+    var_types: &HashMap<String, String>, return_types: &HashMap<String, String>,
+) -> Decompiled {
+    let mut typed_names = var_types.clone();
+    for (name, ty) in return_types {
+        if !name.is_empty() && !ty.is_empty() && ty != "void" {
+            typed_names.insert(function_return_summary_key(name), ty.clone());
+        }
+    }
+    decompile_with_variable_types(bin, an, names, f, conv, comp_note, structs, &typed_names)
+}
+
+fn function_return_summary_key(name: &str) -> String {
+    format!("\u{1f}lens_function_return:{name}")
+}
+
+fn mips_float_register_types(bin: &Binary, function: &Function) -> HashMap<String, String> {
+    if !matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64) {
+        return HashMap::new();
+    }
+    let mut types = HashMap::<String, Option<&'static str>>::new();
+    for block in &function.blocks {
+        for addr in &block.insns {
+            let Some(ins) = crate::multiarch::one(bin, *addr) else { continue };
+            let ty = if ins.mnemonic.ends_with(".s") { "float" }
+                else if ins.mnemonic.ends_with(".d") { "double" }
+                else { continue };
+            for operand in ins.ops.split(',') {
+                let token = operand.trim().trim_start_matches('$');
+                let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) else { continue };
+                types.entry(format!("f{index}"))
+                    .and_modify(|current| if *current != Some(ty) { *current = None })
+                    .or_insert(Some(ty));
+            }
+        }
+    }
+    types.into_iter().filter_map(|(name, ty)| ty.map(|ty| (name, ty.to_string()))).collect()
+}
+
 fn decompile_inner(
     bin: &Binary,
     an: &Analysis,
@@ -3617,7 +3821,7 @@ fn decompile_inner(
     let mut dc = Dc { bin, an, names, conv, word, fp: false, locals: BTreeMap::new(), stack_args: BTreeSet::new(), tmp: 0, dem: Default::default(), spills: BTreeSet::new(), enum_constants };
     let name = names.get(&f.start).map(|n| display_symbol(&n.0)).unwrap_or_else(|| format!("sub_{:X}", f.start));
     if f.blocks.is_empty() {
-        return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }] };
+        return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }], return_type: None };
     }
     // frame pointer?
     if let Some(first) = f.blocks.first().filter(|_| x86) {
@@ -3829,101 +4033,81 @@ fn decompile_inner(
     }
     // A loop back edge must return to a block that dominates its source.
     // Address order alone also matches ordinary backward gotos and can turn
-    // them into false while/do structures. Bound the quadratic dominator sets;
-    // functions above 512 blocks keep explicit goto control flow.
+    // them into false while/do structures. Immediate dominators keep this
+    // analysis linear in storage and available for larger functions.
     let mut loops: HashMap<usize, Vec<usize>> = HashMap::new();
-    if n <= 512 {
-        let mut reachable = vec![false; n];
-        let mut reach_work = vec![0usize];
-        reachable[0] = true;
-        while let Some(block) = reach_work.pop() {
-            for successor in &succ_idx[block] {
-                if !reachable[*successor] {
-                    reachable[*successor] = true;
-                    reach_work.push(*successor);
-                }
+    let mut predecessors = vec![Vec::new(); n];
+    for (block, successors) in succ_idx.iter().enumerate() {
+        for successor in successors {
+            predecessors[*successor].push(block);
+        }
+    }
+    for incoming in &mut predecessors {
+        incoming.sort_unstable();
+        incoming.dedup();
+    }
+    let (immediate, dom_enter, dom_exit) = cfg_dominators(&succ_idx, &predecessors);
+    // Collect natural-loop members for each dominating back edge, then
+    // structure only a contiguous region without entries into its body.
+    // Forward-address loops and irreducible regions remain explicit gotos.
+    let mut back_edges: HashMap<usize, Vec<usize>> = HashMap::new();
+    for b in 0..n {
+        if immediate[b].is_none() {
+            continue;
+        }
+        for s in &succ_idx[b] {
+            let s = *s;
+            if s <= b
+                && dom_enter[s] != usize::MAX
+                && dom_enter[b] >= dom_enter[s]
+                && dom_exit[b] <= dom_exit[s]
+            {
+                back_edges.entry(s).or_default().push(b);
             }
         }
-        let mut predecessors = vec![Vec::new(); n];
-        for (block, successors) in succ_idx.iter().enumerate() {
-            for successor in successors {
-                predecessors[*successor].push(block);
-            }
-        }
-        for incoming in &mut predecessors {
-            incoming.sort_unstable();
-            incoming.dedup();
-        }
-        let mut dominators: Vec<BTreeSet<usize>> = (0..n)
-            .map(|block| {
-                if reachable[block] {
-                    (0..n).filter(|candidate| reachable[*candidate]).collect()
-                } else {
-                    BTreeSet::from([block])
-                }
-            })
-            .collect();
-        dominators[0] = BTreeSet::from([0]);
-        loop {
-            let mut changed = false;
-            for block in 1..n {
-                if !reachable[block] {
-                    continue;
-                }
-                let mut preds = predecessors[block]
-                    .iter()
-                    .copied()
-                    .filter(|pred| reachable[*pred]);
-                let Some(first) = preds.next() else { continue };
-                let mut next = dominators[first].clone();
-                for pred in preds {
-                    next.retain(|candidate| dominators[pred].contains(candidate));
-                }
-                next.insert(block);
-                if next != dominators[block] {
-                    dominators[block] = next;
-                    changed = true;
-                }
-            }
-            if !changed {
+    }
+    let mut loop_analysis_budget = 1_000_000usize;
+    'loop_candidates: for (head, mut latches) in back_edges {
+        latches.sort_unstable();
+        latches.dedup();
+        let mut members = BTreeSet::from([head]);
+        let mut work = latches.clone();
+        let mut budget_exceeded = false;
+        while let Some(block) = work.pop() {
+            if loop_analysis_budget == 0 {
+                budget_exceeded = true;
                 break;
             }
-        }
-        // Collect natural-loop members for each dominating back edge, then
-        // structure only a contiguous region without entries into its body.
-        // Forward-address loops and irreducible regions remain explicit gotos.
-        let mut back_edges: HashMap<usize, Vec<usize>> = HashMap::new();
-        for b in 0..n {
-            if !reachable[b] {
+            loop_analysis_budget -= 1;
+            if block == head || !members.insert(block) {
                 continue;
             }
-            for s in &succ_idx[b] {
-                if *s <= b && dominators[b].contains(s) {
-                    back_edges.entry(*s).or_default().push(b);
-                }
-            }
+            work.extend(
+                predecessors[block]
+                    .iter()
+                    .copied()
+                    .filter(|pred| immediate[*pred].is_some()),
+            );
         }
-        for (head, mut latches) in back_edges {
-            latches.sort_unstable();
-            latches.dedup();
-            let mut members = BTreeSet::from([head]);
-            let mut work = latches.clone();
-            while let Some(block) = work.pop() {
-                if block == head || !members.insert(block) {
-                    continue;
-                }
-                work.extend(predecessors[block].iter().copied().filter(|pred| reachable[*pred]));
-            }
-            let end = *latches.last().unwrap();
-            let contiguous = members.iter().all(|block| *block >= head && *block <= end)
-                && (head..=end).all(|block| members.contains(&block));
-            let no_body_entries = (head + 1..=end).all(|block| {
-                members.contains(&block)
-                    && predecessors[block].iter().all(|pred| !reachable[*pred] || members.contains(pred))
-            });
-            if contiguous && no_body_entries {
-                loops.insert(head, latches);
-            }
+        if budget_exceeded {
+            break 'loop_candidates;
+        }
+        let end = *latches.last().unwrap();
+        let span_cost = end.saturating_sub(head).saturating_add(1).saturating_mul(2);
+        if span_cost > loop_analysis_budget {
+            break 'loop_candidates;
+        }
+        loop_analysis_budget -= span_cost;
+        let contiguous = members.iter().all(|block| *block >= head && *block <= end)
+            && (head..=end).all(|block| members.contains(&block));
+        let no_body_entries = (head + 1..=end).all(|block| {
+            members.contains(&block)
+                && predecessors[block]
+                    .iter()
+                    .all(|pred| immediate[*pred].is_none() || members.contains(pred))
+        });
+        if contiguous && no_body_entries {
+            loops.insert(head, latches);
         }
     }
     // Remove dead temporary chains to a fixed point. Recount after each pass:
@@ -3985,9 +4169,16 @@ fn decompile_inner(
 
     // emit (twice: the first run finds which blocks are jump targets, the second prints their labels)
     let own_proto = crate::protos::find(&name);
-    let mut type_seeds: HashMap<String, String> = own_proto.as_ref().map(|proto| {
-        proto.params.iter().enumerate().map(|(index, (ty, _))| (format!("a{}", index + 1), ty.trim().to_string())).collect()
-    }).unwrap_or_default();
+    let mut type_seeds = HashMap::<String, String>::new();
+    if let Some(proto) = &own_proto {
+        for (index, (ty, _)) in proto.params.iter().enumerate() {
+            type_seeds.insert(argument_variable(index, &arg_regs), ty.trim().to_string());
+        }
+    }
+    let mips_fp_types = mips_float_register_types(bin, f);
+    for (register, ty) in &mips_fp_types {
+        type_seeds.entry(register.clone()).or_insert_with(|| ty.clone());
+    }
     // PDB globals are expressions in the lifted body too. Seeding their
     // recovered types lets assignments and dereferences inherit the pointee
     // or record layout instead of falling back to an untyped integer.
@@ -3996,17 +4187,37 @@ fn decompile_inner(
             type_seeds.entry(display_symbol(name)).or_insert_with(|| ty.clone());
         }
     }
+    let var_prefix = format!("{:X}:", f.start);
+    for (key, ty) in var_type_overrides {
+        if ty.trim().is_empty() { continue; }
+        if key.starts_with("\u{1f}lens_function_return:") {
+            type_seeds.insert(key.clone(), ty.trim().to_string());
+        } else if let Some(name) = key.strip_prefix(&var_prefix) {
+            let variable = parameter_index(name).map(|index| argument_variable(index, &arg_regs)).unwrap_or_else(|| name.to_string());
+            type_seeds.insert(variable, ty.trim().to_string());
+        }
+    }
     let rename_ref = rename.clone();
     let scalar_abi = ScalarAbi::for_binary(bin);
     let mut render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi);
-    let var_prefix = format!("{:X}:", f.start);
     for (key, ty) in var_type_overrides {
         if let Some(name) = key.strip_prefix(&var_prefix) {
-            if !ty.trim().is_empty() { render_types.insert(name.to_string(), ty.trim().to_string()); }
+            if !ty.trim().is_empty() {
+                let variable = parameter_index(name).map(|index| argument_variable(index, &arg_regs)).unwrap_or_else(|| name.to_string());
+                render_types.insert(variable, ty.trim().to_string());
+            }
+        } else if key.starts_with("\u{1f}lens_function_return:") && !ty.trim().is_empty() {
+            render_types.insert(key.clone(), ty.trim().to_string());
         }
     }
     let enum_return = own_proto.as_ref().and_then(|p| p.ret.trim().strip_prefix("enum ").map(str::to_string));
-    let enum_params: HashMap<String, String> = own_proto.as_ref().map(|p| p.params.iter().enumerate().filter_map(|(i, (ty, _))| ty.trim().strip_prefix("enum ").map(|name| (format!("a{}", i + 1), name.to_string()))).collect()).unwrap_or_default();
+    let mut enum_params: HashMap<String, String> = own_proto.as_ref().map(|p| p.params.iter().enumerate().filter_map(|(i, (ty, _))| ty.trim().strip_prefix("enum ").map(|name| (argument_variable(i, &arg_regs), name.to_string()))).collect()).unwrap_or_default();
+    for (key, ty) in var_type_overrides {
+        let Some(parameter) = key.strip_prefix(&var_prefix).and_then(parameter_index) else { continue };
+        if let Some(enum_name) = ty.trim().strip_prefix("enum ") {
+            enum_params.insert(argument_variable(parameter, &arg_regs), enum_name.to_string());
+        }
+    }
     let enum_vars = infer_enum_vars(&outs, &enum_params, &name, enum_return.as_deref());
     let make = |labels: HashSet<u64>, mat: Vec<Vec<(u8, Ex)>>| Emit {
         f,
@@ -4037,7 +4248,12 @@ fn decompile_inner(
     // header & declarations
     let returns_value = outs.iter().any(|o| matches!(o.term, Term::Ret(Some(_))));
     let ptype = if word == 8 { "int64_t" } else { "int32_t" };
-    let params: Vec<String> = (1..=total_params).map(|k| format!("{ptype} a{k}")).collect();
+    let params: Vec<String> = (1..=total_params).map(|k| {
+        let name = format!("a{k}");
+        let variable = argument_variable(k - 1, &arg_regs);
+        let ty = render_types.get(&variable).map(String::as_str).unwrap_or(ptype).trim();
+        if ty.ends_with('*') { format!("{ty}{name}") } else { format!("{ty} {name}") }
+    }).collect();
     let mut lines: Vec<DLine> = vec![];
     if !comp_note.is_empty() {
         lines.push(DLine { text: format!("// {comp_note}"), addr: f.start, indent: 0 });
@@ -4045,7 +4261,18 @@ fn decompile_inner(
     // the function's own prototype (built in or typed by the person) gives it real types and parameter names
     let own = own_proto;
     let mut param_names: Vec<(String, String)> = vec![];
-    let (ret_ty, params) = match &own {
+    let inferred_return_type = if own.is_none() {
+        if returns_value {
+            infer_return_type(&outs, &render_types, structs, scalar_abi)
+        } else {
+            Some("void".to_string())
+        }
+    } else {
+        None
+    };
+    let return_type = own.as_ref().map(|p| p.ret.clone()).or(inferred_return_type);
+    let ret_ty = return_type.clone().unwrap_or_else(|| ptype.to_string());
+    let params = match &own {
         Some(p) => {
             let mut ps: Vec<String> = vec![];
             for (k, (t, n)) in p.params.iter().enumerate() {
@@ -4054,16 +4281,9 @@ fn decompile_inner(
                 ps.push(if t.ends_with('*') { format!("{t}{n}") } else { format!("{t} {n}") });
             }
             if p.variadic { ps.push("...".into()); }
-            (p.ret.clone(), ps)
+            ps
         }
-        None => {
-            let inferred = if returns_value {
-                infer_return_type(&outs, &render_types, structs, scalar_abi).unwrap_or_else(|| ptype.to_string())
-            } else {
-                "void".to_string()
-            };
-            (inferred, params)
-        }
+        None => params,
     };
     lines.push(DLine {
         text: format!("{} {}({})", ret_ty, name, if params.is_empty() { "void".to_string() } else { params.join(", ") }),
@@ -4111,7 +4331,9 @@ fn decompile_inner(
         }
         let is_reg = reg_by_name(k).is_some() || GPR.contains(&k.as_str())
             || (k.starts_with("xmm") && k[3..].chars().all(|c| c.is_ascii_digit()))
-            || (k.starts_with('v') && k[1..].chars().all(|c| c.is_ascii_digit()));
+            || (k.starts_with('v') && k[1..].chars().all(|c| c.is_ascii_digit()))
+            || (matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64)
+                && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()));
         let is_tmp = (k.starts_with('v') || k.starts_with('t')) && k.len() > 1 && k[1..].chars().all(|c| c.is_ascii_digit());
         if is_reg || is_tmp {
             used.insert(k.clone());
@@ -4244,6 +4466,7 @@ fn decompile_inner(
             }
         }
     }
+    sse_types.extend(mips_fp_types);
     decl_regs.retain(|name| {
         if let Some(ty) = sse_types.get(name) {
             typed.push((ty.clone(), name.clone()));
@@ -4281,7 +4504,7 @@ fn decompile_inner(
             }
         }
     }
-    Decompiled { lines }
+    Decompiled { lines, return_type }
 }
 
 pub fn render_text(d: &Decompiled) -> String {
@@ -4375,10 +4598,15 @@ fn infer_return_type(
         let Term::Ret(value) = &out.term else { continue };
         let Some(value) = value else { return None };
         if let Some(candidate) = render_expression_type(value, types, structs, abi) {
-            if inferred.as_ref().is_some_and(|existing| existing != &candidate) {
-                return None;
+            if let Some(existing) = inferred.take() {
+                if existing != candidate {
+                    inferred = Some(compatible_scalar_type(&existing, &candidate, structs)?);
+                } else {
+                    inferred = Some(existing);
+                }
+            } else {
+                inferred = Some(candidate);
             }
-            inferred = Some(candidate);
         } else if constant_value(value) == Some(Ex::Num(0)) {
             saw_null_return = true;
         } else {
@@ -4413,8 +4641,24 @@ fn infer_render_types_with_seeds(
                 assignments.push((name.clone(), rhs.clone()));
             }
         }
+        // Final register definitions are materialized at CFG edges after the
+        // statement pass. Include them so their inferred types can guide
+        // downstream member access, casts, and pseudocode formatting.
+        assignments.extend(out.defs.iter().map(|(register, value)| {
+            (reg_name(*register), value.clone())
+        }));
     }
-    for _ in 0..assignments.len().max(1) {
+    // Each inference round can only advance types along one assignment edge.
+    // Bound the fixed point by the number of destination variables rather
+    // than the raw instruction count, which can be much larger in generated
+    // or flattened functions with many repeated writes.
+    let max_iterations = assignments
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+        .max(1);
+    for _ in 0..max_iterations {
         let mut candidates = HashMap::<String, String>::new();
         let mut conflicts = HashSet::<String>::new();
         let mut zero_assignments = HashSet::<String>::new();

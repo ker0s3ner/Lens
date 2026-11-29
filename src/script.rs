@@ -647,7 +647,7 @@ impl LensApp {
                 }
                 Cmd::AddType(decl) => {
                     if let State::Ready(l) = &mut self.state {
-                        match crate::types::parse_c(&decl, l.bin.bitness() / 8, &l.ann.structs) {
+                        match crate::types::parse_c_for_binary(&decl, &l.bin, &l.ann.structs) {
                             Ok(def) => {
                                 l.ann.structs.retain(|old| old.name != def.name);
                                 l.ann.structs.push(def);

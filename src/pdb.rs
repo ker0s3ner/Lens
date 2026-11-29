@@ -4,7 +4,49 @@ use pdb::{FallibleIterator, SymbolData};
 use std::collections::HashMap;
 use std::path::Path;
 
-fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>) -> Vec<String> {
+/// Read typedef records that pdb-rs currently reports as unsupported type kinds.
+/// TPI records are length-prefixed, so every offset is checked before slicing.
+fn pdb_aliases(db: &mut pdb::PDB<std::fs::File>) -> Vec<(pdb::TypeIndex, pdb::TypeIndex, String)> {
+    let Ok(Some(stream)) = db.raw_stream(pdb::StreamIndex(2)) else { return Vec::new() };
+    let bytes = stream.as_slice();
+    if bytes.len() < 56 { return Vec::new(); }
+    let u16_at = |offset: usize| bytes.get(offset..offset + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let u32_at = |offset: usize| bytes.get(offset..offset + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let Some(header_size) = u32_at(4).map(|n| n as usize) else { return Vec::new() };
+    let Some(first_index) = u32_at(8) else { return Vec::new() };
+    let Some(record_bytes) = u32_at(16).map(|n| n as usize) else { return Vec::new() };
+    if header_size < 56 || header_size > bytes.len() { return Vec::new(); }
+    let Some(record_end) = header_size.checked_add(record_bytes).filter(|end| *end <= bytes.len()) else { return Vec::new() };
+    let mut offset = header_size;
+    let mut index = first_index;
+    let mut aliases = Vec::new();
+    while offset + 4 <= record_end {
+        let Some(length) = u16_at(offset).map(usize::from) else { break };
+        let end = match offset.checked_add(2).and_then(|n| n.checked_add(length)) {
+            Some(end) if length >= 2 && end <= record_end => end,
+            _ => break,
+        };
+        let kind = u16_at(offset + 2).unwrap_or(0);
+        if matches!(kind, 0x150a | 0x1010) && offset + 8 <= end {
+            let target = u32_at(offset + 4).unwrap_or(0);
+            let name_bytes = &bytes[offset + 8..end];
+            let name = if kind == 0x150a {
+                let stop = name_bytes.iter().position(|b| *b == 0).unwrap_or(name_bytes.len());
+                std::str::from_utf8(&name_bytes[..stop]).ok()
+            } else if let Some((&size, rest)) = name_bytes.split_first() {
+                (rest.len() >= size as usize).then(|| std::str::from_utf8(&rest[..size as usize]).ok()).flatten()
+            } else { None };
+            if let Some(name) = name.filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+                aliases.push((pdb::TypeIndex(index), pdb::TypeIndex(target), name.to_owned()));
+            }
+        }
+        offset = end;
+        index = index.saturating_add(1);
+    }
+    aliases
+}
+
+fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex, String>) -> Vec<String> {
     let Ok(info) = db.type_information() else { return Vec::new() };
     let mut iter = info.iter();
     let mut lists: HashMap<pdb::TypeIndex, (Vec<(String, i64)>, Option<pdb::TypeIndex>)> = HashMap::new();
@@ -23,7 +65,7 @@ fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>) -> Vec<String> {
             _ => {}
         }
     }
-    enums.into_iter().filter_map(|(name, fields)| {
+    let mut declarations = enums.into_iter().filter_map(|(name, fields)| {
         let mut values = Vec::new();
         let mut current = Some(fields);
         let mut seen = std::collections::HashSet::new();
@@ -36,7 +78,18 @@ fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>) -> Vec<String> {
         if name.is_empty() || values.is_empty() { return None; }
         let body = values.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ");
         Some(format!("enum {name} {{ {body} }};"))
-    }).collect()
+    }).collect::<Vec<_>>();
+    declarations.extend(pdb_aliases(db).into_iter().filter_map(|(_, target, name)| {
+        let target_name = if target.0 < 0x1000 { type_name(target, types) } else { types.get(&target).cloned().unwrap_or_default() };
+        if target_name.is_empty() { return None; }
+        let declarator = if target_name.contains("(*)(") {
+            target_name.replacen("(*)", &format!("(*{name})"), 1)
+        } else {
+            format!("{target_name} {name}")
+        };
+        Some(format!("typedef {declarator};"))
+    }));
+    declarations
 }
 
 fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex, String>, type_sizes: &HashMap<pdb::TypeIndex, u32>, ptr: u32) -> Vec<crate::types::StructDef> {
@@ -124,7 +177,7 @@ fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex,
             out.push(crate::types::Field { off: offset as u32, name: field_name, ty, size: field_size, bit_offset, bit_width });
         }
         if name.is_empty() || out.is_empty() || size > u32::MAX as u64 { return None; }
-        Some(crate::types::StructDef { name, fields: out, size: size as u32, is_union, is_enum: false, enum_values: vec![], alias_of: None })
+        Some(crate::types::StructDef { name, fields: out, size: size as u32, alignment: 0, long_size: 4, wchar_size: 2, is_union, is_enum: false, enum_values: vec![], alias_of: None })
     }).collect()
 }
 
@@ -192,6 +245,30 @@ fn primitive_name(p: pdb::PrimitiveType) -> String {
     }
 }
 
+fn split_pdb_function_type(ty: &str) -> Option<(&str, &str)> {
+    let args = ty.strip_prefix("fn(")?;
+    let mut nested = 0usize;
+    for (index, ch) in args.char_indices() {
+        match ch {
+            '(' => nested += 1,
+            ')' if nested > 0 => nested -= 1,
+            ')' => return Some((&args[..index], args[index + 1..].strip_prefix(" -> ")?)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn pdb_pointer_type(underlying: &str) -> String {
+    if let Some((args, ret)) = split_pdb_function_type(underlying) {
+        return format!("{ret} (*)({args})");
+    }
+    if let Some(open) = underlying.find('[') {
+        return format!("{} (*){}", underlying[..open].trim_end(), &underlying[open..]);
+    }
+    format!("{underlying} *")
+}
+
 fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
     let mut ty = ty.trim();
     loop {
@@ -211,7 +288,7 @@ fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
         }
         break;
     }
-    if ty.ends_with('*') || ty.starts_with("fn(") { return Some(ptr); }
+    if ty.ends_with('*') || ty.starts_with("fn(") || ty.contains("(*") { return Some(ptr); }
     Some(match ty {
         "char" | "int8_t" | "uint8_t" | "bool" => 1,
         "short" | "int16_t" | "uint16_t" | "wchar_t" | "char16_t" => 2,
@@ -222,6 +299,7 @@ fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
 }
 
 fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIndex, String>, HashMap<pdb::TypeIndex, u32>) {
+    let aliases = pdb_aliases(db);
     let Ok(info) = db.type_information() else { return (HashMap::new(), HashMap::new()) };
     // Array records store their byte extent, while the element type may be a
     // struct, union, enum, or another array that has no scalar spelling size.
@@ -253,7 +331,7 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
         let Ok(data) = item.parse() else { continue };
         let name = match data {
             pdb::TypeData::Primitive(p) => primitive_name(p),
-            pdb::TypeData::Pointer(p) => format!("{} *", type_name(p.underlying_type, &out)),
+            pdb::TypeData::Pointer(p) => pdb_pointer_type(&type_name(p.underlying_type, &out)),
             pdb::TypeData::Modifier(m) => {
                 let mut ty = type_name(m.underlying_type, &out);
                 if m.volatile { ty = format!("volatile {ty}"); }
@@ -281,6 +359,13 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
             _ => continue,
         };
         out.insert(item.index(), name);
+    }
+    for (index, target, name) in aliases {
+        let target_name = if target.0 < 0x1000 { type_name(target, &out) } else { out.get(&target).cloned().unwrap_or_default() };
+        if !target_name.is_empty() { out.insert(index, name); }
+        if let Some(size) = type_sizes.get(&target).copied().or_else(|| pdb_type_size(&target_name, ptr)) {
+            type_sizes.insert(index, size);
+        }
     }
     (out, type_sizes)
 }
@@ -311,7 +396,7 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
                 let signature = types.get(&data.type_index).cloned();
                 let result = (data.offset, data.name);
                 if let Some(sig) = signature {
-                    if let Some((args, ret)) = sig.strip_prefix("fn(").and_then(|s| s.split_once(") -> ")) {
+                    if let Some((args, ret)) = split_pdb_function_type(&sig) {
                         protos.push(format!("{ret} {}({args});", data.name));
                     }
                 }
@@ -331,7 +416,7 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, S
     let mut db = pdb::PDB::open(file).ok()?;
     let map = db.address_map().ok()?;
     let (types, type_sizes) = pdb_types(&mut db, ptr);
-    let enum_decls = pdb_enum_declarations(&mut db);
+    let enum_decls = pdb_enum_declarations(&mut db, &types);
     let structs = pdb_structs(&mut db, &types, &type_sizes, ptr);
     let mut out = Vec::new();
     let mut data_out = Vec::new();

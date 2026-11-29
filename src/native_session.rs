@@ -37,6 +37,7 @@ pub(crate) struct NativeDebugger {
     environment: String,
     working_directory: String,
     input_line: String,
+    memory_address: String,
     start_paused: bool,
 }
 
@@ -56,6 +57,10 @@ struct NativeSession {
     input_error: Arc<Mutex<Option<String>>>,
     stop_reason: Option<String>,
     stop_signal: Option<libc::c_int>,
+    native_registers: Vec<(String, u64)>,
+    memory_snapshot: Option<(u64, Vec<u8>)>,
+    memory_error: Option<String>,
+    memory_pending: bool,
     step_remaining: u32,
     step_target: u32,
     step_completed: u32,
@@ -66,6 +71,25 @@ struct NativeSession {
 #[derive(Debug)]
 enum AttachEvent {
     Stopped(libc::c_int),
+    Registers(Vec<(String, u64)>),
+    RegisterError(String),
+    ProcessCreated(libc::pid_t),
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    Memory(u64, Vec<u8>),
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    MemoryError(u64, String),
     Exited(i32),
     Detached,
     Error(String),
@@ -127,6 +151,62 @@ fn trace_detach(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 
 fn parse_attach_event(line: &str) -> Option<AttachEvent> {
     let line = line.trim_end_matches(['\r', '\n']);
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if let Some(registers) = parse_native_registers(line) {
+        return Some(AttachEvent::Registers(registers));
+    }
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if let Some(error) = line.strip_prefix("REGERR ") {
+        return Some(AttachEvent::RegisterError(error.to_string()));
+    }
+    if let Some(pid) = line
+        .strip_prefix("PROCESS ")
+        .and_then(|value| value.parse().ok())
+    {
+        return Some(AttachEvent::ProcessCreated(pid));
+    }
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if let Some((address, bytes)) = parse_native_memory(line) {
+        return Some(AttachEvent::Memory(address, bytes));
+    }
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if let Some((address, code)) = parse_native_memory_error(line) {
+        return Some(AttachEvent::MemoryError(address, code));
+    }
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if let Some((address, message)) = parse_native_memory_error_text(line) {
+        return Some(AttachEvent::MemoryError(address, message));
+    }
     if let Some(signal) = line.strip_prefix("STOP ") {
         return signal.parse().ok().map(AttachEvent::Stopped);
     }
@@ -140,7 +220,7 @@ fn parse_attach_event(line: &str) -> Option<AttachEvent> {
         .map(|error| AttachEvent::Error(error.to_string()))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
     use std::io::BufWriter;
     let stdout = std::io::stdout();
@@ -185,6 +265,14 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
         if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
             return 1;
         }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        let _ = send_native_registers(pid, &mut output);
     } else {
         let _ = send(&mut output, &format!("EXIT {status}"));
         return 0;
@@ -216,11 +304,47 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                 let command = command.trim();
                 let mut parts = command.split_whitespace();
                 let action = parts.next().unwrap_or("");
-                let signal = parts
-                    .next()
+                let argument = parts.next();
+                let signal = argument
                     .and_then(|value| value.parse::<libc::c_int>().ok())
                     .unwrap_or(0);
                 match action {
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    ))]
+                    "READ" => {
+                        let address = argument.and_then(|value| {
+                            u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+                        });
+                        let Some(address) = address else {
+                            let _ = send(
+                                &mut output,
+                                &format!("MEMERR 0000000000000000 {}", libc::EINVAL),
+                            );
+                            continue;
+                        };
+                        if running {
+                            let _ = send(
+                                &mut output,
+                                &format!("MEMERR {address:016x} {}", libc::EBUSY),
+                            );
+                        } else if let Err(error) = send_native_memory(pid, address, &mut output) {
+                            if let Some(code) = error.raw_os_error() {
+                                let _ = send(&mut output, &format!("MEMERR {address:016x} {code}"));
+                            } else {
+                                let message =
+                                    error.to_string().replace('\r', " ").replace('\n', " ");
+                                let _ = send(
+                                    &mut output,
+                                    &format!("MEMERRTXT {address:016x} {message}"),
+                                );
+                            }
+                        }
+                    }
                     "CONTINUE" => match trace_continue(pid, signal) {
                         Ok(()) => running = true,
                         Err(error) => {
@@ -326,6 +450,14 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                     if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
                         return 1;
                     }
+                    #[cfg(any(
+                        target_os = "macos",
+                        all(
+                            target_os = "linux",
+                            any(target_arch = "x86_64", target_arch = "aarch64")
+                        )
+                    ))]
+                    let _ = send_native_registers(pid, &mut output);
                 } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                     let _ = send(&mut output, &format!("EXIT {status}"));
                     return 0;
@@ -333,6 +465,727 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
             } else if result == -1 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
+                    let _ = send(&mut output, &format!("ERROR {error}"));
+                    return 1;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_thread_group(pid: libc::pid_t) -> io::Result<(libc::pid_t, Vec<libc::pid_t>)> {
+    const MAX_THREADS: usize = 4096;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let tgid = status
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Tgid:")?
+                .trim()
+                .parse::<libc::pid_t>()
+                .ok()
+        })
+        .filter(|tgid| *tgid > 1)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "could not resolve target thread group",
+            )
+        })?;
+    let mut tids = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{tgid}/task"))? {
+        let entry = entry?;
+        if let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        {
+            if tid > 1 {
+                tids.push(tid);
+                if tids.len() > MAX_THREADS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("target has more than {MAX_THREADS} threads; attach was refused"),
+                    ));
+                }
+            }
+        }
+    }
+    tids.sort_unstable();
+    tids.dedup();
+    Ok((tgid, tids))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_wait_stopped(tid: libc::pid_t) -> io::Result<Option<libc::c_int>> {
+    loop {
+        let mut status = 0;
+        // __WALL is required to receive ptrace stops from non-leader threads.
+        let result = unsafe { libc::waitpid(tid, &mut status, libc::WUNTRACED | libc::__WALL) };
+        if result == tid {
+            return Ok(libc::WIFSTOPPED(status).then_some(status));
+        }
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_trace_descendants(tid: libc::pid_t) -> io::Result<()> {
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETOPTIONS,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            (libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_TRACEVFORK)
+                as usize as *mut libc::c_void,
+        )
+    };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ptrace_child(tid: libc::pid_t) -> io::Result<libc::pid_t> {
+    let mut child: libc::c_ulong = 0;
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETEVENTMSG,
+            tid,
+            std::ptr::null_mut::<libc::c_void>(),
+            (&mut child as *mut libc::c_ulong).cast(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    libc::pid_t::try_from(child).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "kernel returned an invalid traced child ID",
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_signal_traced_processes(tids: &[libc::pid_t], signal: libc::c_int) -> io::Result<()> {
+    let mut groups = std::collections::HashSet::new();
+    let mut first_error = None;
+    for &tid in tids {
+        let status = match std::fs::read_to_string(format!("/proc/{tid}/status")) {
+            Ok(status) => status,
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => continue,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        let Some(tgid) = status.lines().find_map(|line| {
+            line.strip_prefix("Tgid:")?
+                .trim()
+                .parse::<libc::pid_t>()
+                .ok()
+        }) else {
+            continue;
+        };
+        if tgid <= 1 || !groups.insert(tgid) {
+            continue;
+        }
+        if unsafe { libc::kill(tgid, signal) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_detach_all(
+    tids: &[libc::pid_t],
+    focus: libc::pid_t,
+    signal: libc::c_int,
+) -> io::Result<()> {
+    let mut first_error = None;
+    for &tid in tids.iter().rev() {
+        match trace_detach(tid, if tid == focus { signal } else { 0 }) {
+            Ok(()) => (),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => (),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_stop_all_for_detach(
+    tids: &mut Vec<libc::pid_t>,
+    stopped: &mut std::collections::HashSet<libc::pid_t>,
+) -> io::Result<()> {
+    linux_signal_traced_processes(tids, libc::SIGSTOP)?;
+    let mut index = 0;
+    while index < tids.len() {
+        let tid = tids[index];
+        if stopped.contains(&tid) {
+            index += 1;
+            continue;
+        }
+        match linux_wait_stopped(tid) {
+            Ok(Some(status)) => {
+                stopped.insert(tid);
+                let event = ((status as u32) >> 16) as libc::c_int;
+                if matches!(
+                    event,
+                    libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                ) {
+                    let child = linux_ptrace_child(tid)?;
+                    if child > 1 && !tids.contains(&child) {
+                        tids.push(child);
+                    }
+                }
+                index += 1;
+            }
+            Ok(None) => {
+                tids.remove(index);
+                stopped.remove(&tid);
+            }
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::ESRCH) | Some(libc::ECHILD)) =>
+            {
+                tids.remove(index);
+                stopped.remove(&tid);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
+    use std::collections::HashSet;
+    use std::io::BufWriter;
+    let stdout = std::io::stdout();
+    let mut output = BufWriter::new(stdout.lock());
+    let send = |output: &mut BufWriter<std::io::StdoutLock<'_>>, message: &str| {
+        use std::io::Write as _;
+        writeln!(output, "{message}").and_then(|()| output.flush())
+    };
+    if pid <= 1 {
+        let _ = send(&mut output, "ERROR invalid process ID or thread ID");
+        return 2;
+    }
+    let (tgid, first_scan) = match linux_thread_group(pid) {
+        Ok(group) => group,
+        Err(error) => {
+            let _ = send(&mut output, &format!("ERROR {error}"));
+            return 1;
+        }
+    };
+    if tgid == unsafe { libc::getpid() } {
+        let _ = send(&mut output, "ERROR cannot attach Lens to its own process");
+        return 2;
+    }
+
+    let ptrace_error = |error: &io::Error| {
+        if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+            format!("{error} (Linux ptrace policy denied access; check the target user's permissions and kernel ptrace_scope)")
+        } else {
+            error.to_string()
+        }
+    };
+    let mut tids = Vec::new();
+    let mut stopped = HashSet::new();
+    let mut focus = pid;
+    let mut stable_scans = 0;
+    let mut scans = 0;
+    let max_scans = 8;
+    let mut candidate_tids = first_scan;
+    while stable_scans < 2 && scans < max_scans {
+        scans += 1;
+        let mut attached_any = false;
+        for tid in candidate_tids {
+            if tids.contains(&tid) {
+                continue;
+            }
+            match trace_attach(tid) {
+                Ok(()) => (),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(error) => {
+                    let _ = linux_detach_all(&tids, focus, 0);
+                    let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                    return 1;
+                }
+            }
+            match linux_wait_stopped(tid) {
+                Ok(Some(status)) => {
+                    tids.push(tid);
+                    stopped.insert(tid);
+                    if tid == pid || !tids.contains(&focus) {
+                        focus = tid;
+                    }
+                    if !libc::WIFSTOPPED(status) {
+                        continue;
+                    }
+                    attached_any = true;
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    tids.push(tid);
+                    let _ = linux_detach_all(&tids, focus, 0);
+                    let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                    return 1;
+                }
+            }
+        }
+        match linux_thread_group(tgid) {
+            Ok((_, next_scan)) => {
+                let unseen = next_scan.iter().any(|tid| !tids.contains(tid));
+                stable_scans = if unseen || attached_any {
+                    0
+                } else {
+                    stable_scans + 1
+                };
+                candidate_tids = next_scan;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => break,
+            Err(error) => {
+                let _ = linux_detach_all(&tids, focus, 0);
+                let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                return 1;
+            }
+        }
+    }
+    match linux_thread_group(tgid) {
+        Ok((_, final_scan)) if final_scan.iter().all(|tid| tids.contains(tid)) => (),
+        Ok(_) => {
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(
+                &mut output,
+                "ERROR target thread set kept changing during attach; retry after it settles",
+            );
+            return 1;
+        }
+        Err(error) => {
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+            return 1;
+        }
+    }
+    if tids.is_empty() {
+        let _ = send(
+            &mut output,
+            "ERROR target exited before any process thread could be attached",
+        );
+        return 1;
+    }
+    if !tids.contains(&focus) {
+        focus = tids[0];
+    }
+    // Every currently existing thread is stopped before enabling descendant
+    // events, so startup clones and forks are not mistaken for later children.
+    for &tid in &tids {
+        if let Err(error) = linux_trace_descendants(tid) {
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+            return 1;
+        }
+    }
+    let initial_signal = libc::SIGSTOP;
+    if send(&mut output, &format!("STOP {initial_signal}")).is_err() {
+        let _ = linux_detach_all(&tids, focus, 0);
+        return 1;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let _ = send_native_registers(focus, &mut output);
+
+    // All threads discovered during stable attach scans remain stopped.
+    // PTRACE_O_TRACECLONE/FORK/VFORK follows subsequently created descendants.
+    let fd = libc::STDIN_FILENO;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        let error = io::Error::last_os_error();
+        let _ = linux_detach_all(&tids, focus, 0);
+        let _ = send(&mut output, &format!("ERROR {error}"));
+        return 1;
+    }
+    let mut command_buffer = String::new();
+    let mut running = false;
+    let mut detach_pending = false;
+    let mut detach_signal = 0;
+    let mut pause_pending = false;
+    let mut step_active = false;
+    loop {
+        let mut bytes = [0_u8; 256];
+        let count = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if count > 0 {
+            command_buffer.push_str(&String::from_utf8_lossy(&bytes[..count as usize]));
+            while let Some(newline) = command_buffer.find('\n') {
+                let command = command_buffer.drain(..=newline).collect::<String>();
+                let mut parts = command.split_whitespace();
+                let action = parts.next().unwrap_or("");
+                let signal = parts
+                    .next()
+                    .and_then(|value| value.parse::<libc::c_int>().ok())
+                    .unwrap_or(0);
+                match action {
+                    "READ" => {
+                        let address = parts.next().and_then(|value| {
+                            u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+                        });
+                        if let Some(address) = address {
+                            if running {
+                                let _ = send(
+                                    &mut output,
+                                    &format!("MEMERR {address:016x} {}", libc::EBUSY),
+                                );
+                            } else {
+                                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                                let memory_pid = match linux_thread_group(focus) {
+                                    Ok((memory_pid, _)) => memory_pid,
+                                    Err(error) => {
+                                        let code = error.raw_os_error().unwrap_or(libc::EIO);
+                                        let _ = send(
+                                            &mut output,
+                                            &format!("MEMERR {address:016x} {code}"),
+                                        );
+                                        continue;
+                                    }
+                                };
+                                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                                if let Err(error) =
+                                    send_native_memory(memory_pid, address, &mut output)
+                                {
+                                    let code = error.raw_os_error().unwrap_or(libc::EIO);
+                                    let _ =
+                                        send(&mut output, &format!("MEMERR {address:016x} {code}"));
+                                }
+                                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                                let _ = send(
+                                    &mut output,
+                                    &format!("MEMERR {address:016x} {}", libc::ENOTSUP),
+                                );
+                            }
+                        } else {
+                            let _ = send(
+                                &mut output,
+                                &format!("MEMERR 0000000000000000 {}", libc::EINVAL),
+                            );
+                        }
+                    }
+                    "CONTINUE" => {
+                        pause_pending = false;
+                        step_active = false;
+                        let mut resumed = Vec::new();
+                        let mut exited = Vec::new();
+                        for &tid in &tids {
+                            if !stopped.contains(&tid) {
+                                continue;
+                            }
+                            match trace_continue(tid, if tid == focus { signal } else { 0 }) {
+                                Ok(()) => resumed.push(tid),
+                                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                                    exited.push(tid)
+                                }
+                                Err(error) => {
+                                    let _ = linux_signal_traced_processes(&tids, libc::SIGSTOP);
+                                    let _ = send(
+                                        &mut output,
+                                        &format!("ERROR {}", ptrace_error(&error)),
+                                    );
+                                    return 1;
+                                }
+                            }
+                        }
+                        for tid in resumed {
+                            stopped.remove(&tid);
+                        }
+                        for tid in exited {
+                            tids.retain(|candidate| *candidate != tid);
+                            stopped.remove(&tid);
+                        }
+                        running = !stopped.contains(&focus);
+                    }
+                    "STEP" => match trace_step(focus, signal) {
+                        Ok(()) => {
+                            pause_pending = false;
+                            step_active = true;
+                            stopped.remove(&focus);
+                            running = true;
+                        }
+                        Err(error) => {
+                            let _ = send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                            return 1;
+                        }
+                    },
+                    "PAUSE" => {
+                        if let Err(error) = linux_signal_traced_processes(&tids, libc::SIGSTOP) {
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                        pause_pending = true;
+                        running = true;
+                    }
+                    "KILL" => {
+                        if let Err(error) = linux_signal_traced_processes(&tids, libc::SIGKILL) {
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                        running = true;
+                    }
+                    "DETACH" => {
+                        if running {
+                            detach_pending = true;
+                            detach_signal = signal;
+                            let _ = linux_signal_traced_processes(&tids, libc::SIGSTOP);
+                        } else {
+                            match linux_detach_all(&tids, focus, signal) {
+                                Ok(()) => {
+                                    let _ = send(&mut output, "DETACHED");
+                                    return 0;
+                                }
+                                Err(error) => {
+                                    let _ = send(&mut output, &format!("ERROR {error}"));
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = send(&mut output, "ERROR unknown attach-helper command");
+                    }
+                }
+            }
+        } else if count == 0 {
+            if running {
+                let _ = linux_stop_all_for_detach(&mut tids, &mut stopped);
+            }
+            let _ = linux_detach_all(&tids, focus, 0);
+            let _ = send(&mut output, "DETACHED");
+            return 0;
+        } else {
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) {
+                let _ = send(&mut output, &format!("ERROR {error}"));
+                return 1;
+            }
+        }
+
+        if running {
+            let mut status = 0;
+            let result = unsafe {
+                libc::waitpid(
+                    -1,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED | libc::__WALL,
+                )
+            };
+            if result > 0 {
+                let tid = result;
+                if libc::WIFSTOPPED(status) {
+                    stopped.insert(tid);
+                    focus = tid;
+                    let event = ((status as u32) >> 16) as libc::c_int;
+                    let mut topology_event = matches!(
+                        event,
+                        libc::PTRACE_EVENT_CLONE
+                            | libc::PTRACE_EVENT_FORK
+                            | libc::PTRACE_EVENT_VFORK
+                    );
+                    if topology_event {
+                        match linux_ptrace_child(tid) {
+                            Ok(child) if child > 1 && !tids.contains(&child) => {
+                                tids.push(child);
+                                if matches!(
+                                    event,
+                                    libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                                ) {
+                                    let _ = send(&mut output, &format!("PROCESS {child}"));
+                                }
+                            }
+                            Ok(_) => (),
+                            Err(error) => {
+                                let _ =
+                                    send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                                return 1;
+                            }
+                        }
+                    }
+                    // Stop peers before reporting a coherent process-wide pause.
+                    if stopped.len() < tids.len() {
+                        let _ = linux_signal_traced_processes(&tids, libc::SIGSTOP);
+                    }
+                    loop {
+                        if tids.iter().all(|candidate| stopped.contains(candidate)) {
+                            break;
+                        }
+                        let mut peer_status = 0;
+                        let peer = unsafe {
+                            libc::waitpid(-1, &mut peer_status, libc::WUNTRACED | libc::__WALL)
+                        };
+                        if peer > 0 {
+                            if libc::WIFSTOPPED(peer_status) {
+                                stopped.insert(peer);
+                                let peer_event = ((peer_status as u32) >> 16) as libc::c_int;
+                                if matches!(
+                                    peer_event,
+                                    libc::PTRACE_EVENT_CLONE
+                                        | libc::PTRACE_EVENT_FORK
+                                        | libc::PTRACE_EVENT_VFORK
+                                ) {
+                                    topology_event = true;
+                                    match linux_ptrace_child(peer) {
+                                        Ok(child) if child > 1 && !tids.contains(&child) => {
+                                            tids.push(child);
+                                            if matches!(
+                                                peer_event,
+                                                libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                                            ) {
+                                                let _ =
+                                                    send(&mut output, &format!("PROCESS {child}"));
+                                            }
+                                        }
+                                        Ok(_) => (),
+                                        Err(error) => {
+                                            let _ = send(
+                                                &mut output,
+                                                &format!("ERROR {}", ptrace_error(&error)),
+                                            );
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            } else if libc::WIFEXITED(peer_status) || libc::WIFSIGNALED(peer_status)
+                            {
+                                tids.retain(|candidate| *candidate != peer);
+                                stopped.remove(&peer);
+                            }
+                        } else if peer == -1
+                            && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                        {
+                            let error = io::Error::last_os_error();
+                            let _ = send(&mut output, &format!("ERROR {error}"));
+                            return 1;
+                        }
+                    }
+                    if tids.is_empty() {
+                        let _ = send(&mut output, &format!("EXIT {status}"));
+                        return 0;
+                    }
+                    running = false;
+                    if topology_event {
+                        if detach_pending {
+                            match linux_detach_all(&tids, focus, detach_signal) {
+                                Ok(()) => {
+                                    let _ = send(&mut output, "DETACHED");
+                                    return 0;
+                                }
+                                Err(error) => {
+                                    let _ = send(&mut output, &format!("ERROR {error}"));
+                                    return 1;
+                                }
+                            }
+                        }
+                        if pause_pending {
+                            pause_pending = false;
+                            step_active = false;
+                            running = false;
+                            if send(&mut output, &format!("STOP {}", libc::SIGSTOP)).is_err() {
+                                return 1;
+                            }
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            let _ = send_native_registers(focus, &mut output);
+                            continue;
+                        }
+                        if step_active {
+                            if let Err(error) = trace_step(focus, 0) {
+                                let _ =
+                                    send(&mut output, &format!("ERROR {}", ptrace_error(&error)));
+                                return 1;
+                            }
+                            stopped.remove(&focus);
+                            running = true;
+                            continue;
+                        }
+                        let mut exited = Vec::new();
+                        for &thread in &tids {
+                            if stopped.contains(&thread) {
+                                if let Err(error) = trace_continue(thread, 0) {
+                                    if error.raw_os_error() == Some(libc::ESRCH) {
+                                        exited.push(thread);
+                                    } else {
+                                        let _ = send(
+                                            &mut output,
+                                            &format!("ERROR {}", ptrace_error(&error)),
+                                        );
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                        for thread in exited {
+                            tids.retain(|candidate| *candidate != thread);
+                        }
+                        stopped.clear();
+                        if tids.is_empty() {
+                            let _ = send(&mut output, "EXIT 0");
+                            return 0;
+                        }
+                        running = true;
+                        continue;
+                    }
+                    if detach_pending {
+                        match linux_detach_all(&tids, focus, detach_signal) {
+                            Ok(()) => {
+                                let _ = send(&mut output, "DETACHED");
+                                return 0;
+                            }
+                            Err(error) => {
+                                let _ = send(&mut output, &format!("ERROR {error}"));
+                                return 1;
+                            }
+                        }
+                    }
+                    pause_pending = false;
+                    step_active = false;
+                    let signal = libc::WSTOPSIG(status);
+                    if send(&mut output, &format!("STOP {signal}")).is_err() {
+                        return 1;
+                    }
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    let _ = send_native_registers(focus, &mut output);
+                } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    tids.retain(|candidate| *candidate != tid);
+                    stopped.remove(&tid);
+                    if tids.is_empty() {
+                        let _ = send(&mut output, &format!("EXIT {status}"));
+                        return 0;
+                    }
+                }
+            } else if result == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted
+                    && error.raw_os_error() != Some(libc::ECHILD)
+                {
                     let _ = send(&mut output, &format!("ERROR {error}"));
                     return 1;
                 }
@@ -476,6 +1329,408 @@ fn trace_step(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
+    // SAFETY: user_regs_struct is a plain kernel ABI record written by PTRACE_GETREGS.
+    let mut registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    // SAFETY: pid is a traced, stopped process and the output buffer is writable.
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGS,
+            pid,
+            std::ptr::null_mut::<libc::c_void>(),
+            (&mut registers as *mut libc::user_regs_struct).cast::<libc::c_void>(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(vec![
+        ("rax".into(), registers.rax),
+        ("rbx".into(), registers.rbx),
+        ("rcx".into(), registers.rcx),
+        ("rdx".into(), registers.rdx),
+        ("rsi".into(), registers.rsi),
+        ("rdi".into(), registers.rdi),
+        ("rbp".into(), registers.rbp),
+        ("rsp".into(), registers.rsp),
+        ("rip".into(), registers.rip),
+        ("r8".into(), registers.r8),
+        ("r9".into(), registers.r9),
+        ("r10".into(), registers.r10),
+        ("r11".into(), registers.r11),
+        ("r12".into(), registers.r12),
+        ("r13".into(), registers.r13),
+        ("r14".into(), registers.r14),
+        ("r15".into(), registers.r15),
+        ("eflags".into(), registers.eflags),
+    ])
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
+    // Linux arm64 NT_PRSTATUS is user_pt_regs: x0-x30, SP, PC, and PSTATE.
+    let mut raw = [0_u64; 34];
+    let mut registers = libc::iovec {
+        iov_base: raw.as_mut_ptr().cast(),
+        iov_len: std::mem::size_of_val(&raw),
+    };
+    // SAFETY: pid is a traced, stopped process; the kernel writes at most the
+    // declared register-set length into the initialized buffer.
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid,
+            1_usize as *mut libc::c_void, // NT_PRSTATUS
+            (&mut registers as *mut libc::iovec).cast::<libc::c_void>(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if registers.iov_len < std::mem::size_of_val(&raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "kernel returned a short arm64 register set",
+        ));
+    }
+    let mut values = (0..31)
+        .map(|index| (format!("x{index}"), raw[index]))
+        .collect::<Vec<_>>();
+    values.extend([
+        ("sp".into(), raw[31]),
+        ("pc".into(), raw[32]),
+        ("pstate".into(), raw[33]),
+    ]);
+    Ok(values)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn send_native_registers(pid: libc::pid_t, output: &mut impl Write) -> io::Result<()> {
+    let registers = match read_native_registers(pid) {
+        Ok(registers) => registers,
+        Err(error) => {
+            let message = error.to_string().replace(['\r', '\n'], " ");
+            writeln!(output, "REGERR {message}")?;
+            return output.flush();
+        }
+    };
+    write!(output, "REGS")?;
+    for (name, value) in registers {
+        write!(output, " {name}={value:016x}")?;
+    }
+    writeln!(output)?;
+    output.flush()
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn parse_native_registers(line: &str) -> Option<Vec<(String, u64)>> {
+    let payload = line.trim().strip_prefix("REGS ")?;
+    let mut registers = Vec::new();
+    for field in payload.split_whitespace() {
+        let (name, value) = field.split_once('=')?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return None;
+        }
+        registers.push((name.to_string(), u64::from_str_radix(value, 16).ok()?));
+    }
+    (!registers.is_empty()).then_some(registers)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_native_memory(pid: libc::pid_t, address: u64, length: usize) -> io::Result<Vec<u8>> {
+    if length == 0 || length > 256 || address == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "memory read must be 1–256 bytes at a nonzero address",
+        ));
+    }
+    let mut bytes = vec![0_u8; length];
+    let local = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: address as usize as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: both iovecs reference valid buffers for this synchronous read; the target
+    // is stopped and ptrace ownership is held by this process or its isolated helper.
+    let count = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bytes.truncate(count as usize);
+    Ok(bytes)
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "System")]
+extern "C" {
+    fn mach_vm_read_overwrite(
+        target_task: libc::task_t,
+        address: u64,
+        size: u64,
+        data: u64,
+        out_size: *mut u64,
+    ) -> libc::kern_return_t;
+    fn mach_port_deallocate(task: libc::task_t, name: libc::mach_port_t) -> libc::kern_return_t;
+    fn task_threads(
+        target_task: libc::task_t,
+        threads: *mut *mut libc::mach_port_t,
+        count: *mut u32,
+    ) -> i32;
+    fn thread_get_state(
+        thread: libc::thread_act_t,
+        flavor: i32,
+        state: *mut u32,
+        count: *mut u32,
+    ) -> i32;
+    fn vm_deallocate(target_task: libc::task_t, address: u64, size: u64) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
+    let host = unsafe { libc::mach_task_self() };
+    let mut task = 0;
+    let status = unsafe { libc::task_for_pid(host, pid, &mut task) };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "task_for_pid could not obtain the target task port (Mach status 0x{status:x})"
+        )));
+    }
+
+    let mut threads = std::ptr::null_mut();
+    let mut thread_count = 0_u32;
+    let status = unsafe { task_threads(task, &mut threads, &mut thread_count) };
+    if status != 0 {
+        unsafe {
+            mach_port_deallocate(host, task);
+        }
+        return Err(io::Error::other(format!(
+            "task_threads failed (Mach status 0x{status:x})"
+        )));
+    }
+    if threads.is_null() || thread_count == 0 {
+        if !threads.is_null() {
+            unsafe {
+                vm_deallocate(host, threads as usize as u64, 0);
+            }
+        }
+        unsafe {
+            mach_port_deallocate(host, task);
+        }
+        return Err(io::Error::other("target task has no readable threads"));
+    }
+
+    let thread = unsafe { *threads };
+    let mut raw = [0_u64; 40];
+    #[cfg(target_arch = "aarch64")]
+    let (flavor, state_words) = (6, 68_u32); // ARM_THREAD_STATE64
+    #[cfg(target_arch = "x86_64")]
+    let (flavor, state_words) = (4, 42_u32); // x86_THREAD_STATE64
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let (flavor, state_words) = {
+        let _ = (&mut raw, thread);
+        unsafe {
+            for index in 0..thread_count {
+                mach_port_deallocate(host, *threads.add(index as usize));
+            }
+            vm_deallocate(
+                host,
+                threads as usize as u64,
+                thread_count as u64 * std::mem::size_of::<libc::mach_port_t>() as u64,
+            );
+            mach_port_deallocate(host, task);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native register snapshots support macOS x86_64 and AArch64",
+        ));
+    };
+    let mut count = state_words;
+    let state_status =
+        unsafe { thread_get_state(thread, flavor, raw.as_mut_ptr().cast::<u32>(), &mut count) };
+
+    unsafe {
+        for index in 0..thread_count {
+            mach_port_deallocate(host, *threads.add(index as usize));
+        }
+        vm_deallocate(
+            host,
+            threads as usize as u64,
+            thread_count as u64 * std::mem::size_of::<libc::mach_port_t>() as u64,
+        );
+        mach_port_deallocate(host, task);
+    }
+    if state_status != 0 {
+        return Err(io::Error::other(format!(
+            "thread_get_state failed (Mach status 0x{state_status:x})"
+        )));
+    }
+    if count < state_words {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Mach returned a short thread-state record",
+        ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let registers = {
+        let names = [
+            "rax", "rbx", "rcx", "rdx", "rdi", "rsi", "rbp", "rsp", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15", "rip", "rflags", "cs", "fs", "gs",
+        ];
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.to_string(), raw[index]))
+            .collect()
+    };
+    #[cfg(target_arch = "aarch64")]
+    let registers = {
+        let mut values = (0..29)
+            .map(|index| (format!("x{index}"), raw[index]))
+            .collect::<Vec<_>>();
+        values.extend([
+            ("fp".into(), raw[29]),
+            ("lr".into(), raw[30]),
+            ("sp".into(), raw[31]),
+            ("pc".into(), raw[32]),
+            ("cpsr".into(), raw[33] as u32 as u64),
+        ]);
+        values
+    };
+    Ok(registers)
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_memory(pid: libc::pid_t, address: u64, length: usize) -> io::Result<Vec<u8>> {
+    if length == 0 || length > 256 || address == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "memory read must be 1–256 bytes at a nonzero address",
+        ));
+    }
+    let mut task = 0;
+    let status = unsafe { libc::task_for_pid(libc::mach_task_self(), pid, &mut task) };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "task_for_pid could not obtain the target task port (Mach status 0x{status:x})"
+        )));
+    }
+    let mut bytes = vec![0_u8; length];
+    let mut copied = 0_u64;
+    let status = unsafe {
+        mach_vm_read_overwrite(
+            task,
+            address,
+            length as u64,
+            bytes.as_mut_ptr() as usize as u64,
+            &mut copied,
+        )
+    };
+    unsafe {
+        mach_port_deallocate(libc::mach_task_self(), task);
+    }
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "mach_vm_read_overwrite failed (Mach status 0x{status:x})"
+        )));
+    }
+    bytes.truncate(copied.min(length as u64) as usize);
+    Ok(bytes)
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn send_native_memory(pid: libc::pid_t, address: u64, output: &mut impl Write) -> io::Result<()> {
+    let bytes = read_native_memory(pid, address, 128)?;
+    write!(output, "MEM {address:016x} ")?;
+    for byte in bytes {
+        write!(output, "{byte:02x}")?;
+    }
+    writeln!(output)?;
+    output.flush()
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn parse_native_memory(line: &str) -> Option<(u64, Vec<u8>)> {
+    let payload = line.strip_prefix("MEM ")?;
+    let (address, encoded) = payload.split_once(' ')?;
+    let address = u64::from_str_radix(address, 16).ok()?;
+    if encoded.len() > 512
+        || encoded.len() % 2 != 0
+        || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    Some((address, bytes))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn parse_native_memory_error(line: &str) -> Option<(u64, String)> {
+    let payload = line.strip_prefix("MEMERR ")?;
+    let (address, code) = payload.split_once(' ')?;
+    Some((
+        u64::from_str_radix(address, 16).ok()?,
+        io::Error::from_raw_os_error(code.parse().ok()?).to_string(),
+    ))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn parse_native_memory_error_text(line: &str) -> Option<(u64, String)> {
+    let payload = line.strip_prefix("MEMERRTXT ")?;
+    let (address, message) = payload.split_once(' ')?;
+    Some((u64::from_str_radix(address, 16).ok()?, message.to_string()))
+}
+
 #[cfg(target_os = "macos")]
 fn trace_step(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: address 1 means step the stopped traced child from its current instruction.
@@ -500,6 +1755,8 @@ impl NativeSession {
         self.step_remaining = 0;
         self.step_target = 0;
         self.step_completed = 0;
+        self.memory_snapshot = None;
+        self.memory_pending = false;
         self.input_tx = None;
         let status = ExitStatus::from_raw(status);
         let event = if let Some(code) = status.code() {
@@ -515,6 +1772,23 @@ impl NativeSession {
     fn record_stop(&mut self, signal: libc::c_int) {
         self.state = State::Paused;
         self.stop_signal = Some(signal);
+        self.native_registers.clear();
+        self.memory_snapshot = None;
+        self.memory_error = None;
+        self.memory_pending = false;
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        if !self.attached {
+            match read_native_registers(self.pid) {
+                Ok(registers) => self.native_registers = registers,
+                Err(error) => self.record_event(format!("Register snapshot unavailable: {error}")),
+            }
+        }
         let name = match signal {
             libc::SIGHUP => "SIGHUP",
             libc::SIGINT => "SIGINT",
@@ -618,6 +1892,10 @@ impl NativeSession {
             input_error,
             stop_reason: None,
             stop_signal: None,
+            native_registers: Vec::new(),
+            memory_snapshot: None,
+            memory_error: None,
+            memory_pending: false,
             step_remaining: 0,
             step_target: 0,
             step_completed: 0,
@@ -639,6 +1917,8 @@ impl NativeSession {
                 "enter a positive process ID other than Lens itself",
             ));
         }
+        #[cfg(target_os = "linux")]
+        let pid = linux_thread_group(pid)?.0;
         let executable = std::env::current_exe()?;
         let mut helper = Command::new(executable)
             .arg("--lens-native-attach-helper")
@@ -687,6 +1967,31 @@ impl NativeSession {
             .unwrap_or_else(|_| PathBuf::from(format!("<attached process {pid}>")));
         let (state, stop_signal) = match initial {
             AttachEvent::Stopped(signal) => (State::Paused, Some(signal)),
+            AttachEvent::Registers(_)
+            | AttachEvent::RegisterError(_)
+            | AttachEvent::ProcessCreated(_) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "attach helper returned registers before its initial stop",
+                ));
+            }
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            AttachEvent::Memory(_, _) | AttachEvent::MemoryError(_, _) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "attach helper returned memory before the session started",
+                ));
+            }
             AttachEvent::Exited(status) => (State::Exited(ExitStatus::from_raw(status)), None),
             AttachEvent::Error(error) => {
                 let _ = helper.kill();
@@ -753,6 +2058,10 @@ impl NativeSession {
             input_error: Arc::new(Mutex::new(None)),
             stop_reason: None,
             stop_signal,
+            native_registers: Vec::new(),
+            memory_snapshot: None,
+            memory_error: None,
+            memory_pending: false,
             step_remaining: 0,
             step_target: 0,
             step_completed: 0,
@@ -782,7 +2091,10 @@ impl NativeSession {
         }
         if self.attach_commands.is_some() {
             self.detach_pending = true;
-            let signal = self.stop_signal.filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP)).unwrap_or(0);
+            let signal = self
+                .stop_signal
+                .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
+                .unwrap_or(0);
             self.send_attach_command(&format!("DETACH {signal}"))?;
             self.record_event(
                 "Detach requested; waiting for the tracer helper to release the target".into(),
@@ -905,10 +2217,50 @@ impl NativeSession {
             let mut exited = None;
             let mut detached = false;
             let mut helper_error = None;
+            let mut registers = None;
+            let mut register_error = None;
+            let mut created_processes = Vec::new();
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            let mut memory = None;
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            let mut memory_error = None;
             if let Some(events) = &self.attach_events {
                 loop {
                     match events.try_recv() {
                         Ok(AttachEvent::Stopped(signal)) => stopped = Some(signal),
+                        Ok(AttachEvent::Registers(snapshot)) => registers = Some(snapshot),
+                        Ok(AttachEvent::RegisterError(error)) => register_error = Some(error),
+                        Ok(AttachEvent::ProcessCreated(pid)) => created_processes.push(pid),
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
+                        ))]
+                        Ok(AttachEvent::Memory(address, bytes)) => memory = Some((address, bytes)),
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(
+                                target_os = "linux",
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
+                        ))]
+                        Ok(AttachEvent::MemoryError(address, code)) => {
+                            memory_error = Some((address, code))
+                        }
                         Ok(AttachEvent::Exited(status)) => exited = Some(status),
                         Ok(AttachEvent::Detached) => detached = true,
                         Ok(AttachEvent::Error(error)) => helper_error = Some(error),
@@ -916,6 +2268,9 @@ impl NativeSession {
                         Err(mpsc::TryRecvError::Disconnected) => break,
                     }
                 }
+            }
+            for pid in created_processes {
+                self.record_event(format!("Following forked child process PID {pid}"));
             }
             if let Some(status) = exited {
                 self.state = State::Exited(ExitStatus::from_raw(status));
@@ -926,11 +2281,15 @@ impl NativeSession {
                 self.state = State::Detached;
                 self.traced = false;
                 self.detach_pending = false;
+                self.memory_snapshot = None;
+                self.memory_pending = false;
                 self.record_event("Detached; target process continues without Lens".into());
                 return Ok(());
             }
             if let Some(error) = helper_error {
                 self.state = State::OwnershipLost;
+                self.memory_snapshot = None;
+                self.memory_pending = false;
                 self.record_event(format!("Native attach helper stopped: {error}"));
                 return Err(io::Error::other(error));
             }
@@ -959,8 +2318,46 @@ impl NativeSession {
                     self.step_completed = 0;
                 }
                 self.record_stop(signal);
+                if let Some(snapshot) = registers {
+                    self.native_registers = snapshot;
+                }
+                if let Some(error) = register_error {
+                    self.record_event(format!("Register snapshot unavailable: {error}"));
+                }
                 if self.detach_pending {
                     self.send_attach_command("DETACH")?;
+                }
+            } else if let Some(snapshot) = registers {
+                self.native_registers = snapshot;
+            } else if let Some(error) = register_error {
+                self.record_event(format!("Register snapshot unavailable: {error}"));
+            }
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            if let Some((address, bytes)) = memory {
+                if stopped.is_none() && self.state == State::Paused {
+                    self.memory_snapshot = Some((address, bytes));
+                    self.memory_error = None;
+                    self.memory_pending = false;
+                }
+            }
+            #[cfg(any(
+                target_os = "macos",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            if let Some((address, code)) = memory_error {
+                if stopped.is_none() && self.state == State::Paused {
+                    self.memory_snapshot = None;
+                    self.memory_error = Some(format!("Read at 0x{address:016x} failed: {code}"));
+                    self.memory_pending = false;
                 }
             }
             return Ok(());
@@ -1045,6 +2442,9 @@ impl NativeSession {
                 .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
                 .unwrap_or(0);
             self.send_attach_command(&format!("CONTINUE {signal}"))?;
+            self.native_registers.clear();
+            self.memory_snapshot = None;
+            self.memory_pending = false;
             self.stop_signal = None;
             self.state = State::Running;
             return Ok(());
@@ -1055,6 +2455,9 @@ impl NativeSession {
                 .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
                 .unwrap_or(0);
             trace_continue(self.pid, signal)?;
+            self.native_registers.clear();
+            self.memory_snapshot = None;
+            self.memory_pending = false;
             self.stop_signal = None;
             self.state = State::Running;
             Ok(())
@@ -1128,6 +2531,33 @@ impl NativeSession {
                     io::Error::new(io::ErrorKind::BrokenPipe, "attach helper has exited")
                 }
             })
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn read_memory(&mut self, address: u64) -> io::Result<()> {
+        self.poll()?;
+        if self.state != State::Paused {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "memory inspection requires a paused native process",
+            ));
+        }
+        self.memory_snapshot = None;
+        self.memory_error = None;
+        if self.attached {
+            self.send_attach_command(&format!("READ {address:016x}"))?;
+            self.memory_pending = true;
+            Ok(())
+        } else {
+            self.memory_snapshot = Some((address, read_native_memory(self.pid, address, 128)?));
+            Ok(())
+        }
     }
 
     fn send_line(&self, line: &str) -> io::Result<()> {
@@ -1262,7 +2692,7 @@ impl LensApp {
             let attach = ui.collapsing("Attach native debugger", |ui| {
                 ui.label("Attach requires OS permission and may be restricted by process tracing policy.");
                 #[cfg(target_os = "linux")]
-                ui.label("Linux currently traces only the selected PID/TID; other process threads are not attached.");
+                ui.label("Linux attaches all existing process threads from a PID or TID and follows new threads plus fork/vfork child processes.");
                 ui.horizontal(|ui| {
                     #[cfg(target_os = "macos")]
                     ui.label("Process ID");
@@ -1378,6 +2808,134 @@ impl LensApp {
                 ui.ctx().copy_text(session.pid.to_string());
             }
         });
+        if !session.native_registers.is_empty() {
+            ui.horizontal(|ui| {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                ui.label("General registers · Linux x86_64");
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                ui.label("General registers · Linux AArch64");
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                ui.label("General registers · macOS x86_64");
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                ui.label("General registers · macOS AArch64");
+                if ui.small_button("Copy registers").clicked() {
+                    ui.ctx().copy_text(
+                        session
+                            .native_registers
+                            .iter()
+                            .map(|(name, value)| format!("{name} = 0x{value:016x}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+            });
+            egui::Grid::new("native-register-snapshot")
+                .num_columns(6)
+                .striped(true)
+                .show(ui, |ui| {
+                    for row in session.native_registers.chunks(3) {
+                        for (name, value) in row {
+                            ui.monospace(name);
+                            ui.monospace(format!("0x{value:016x}"));
+                        }
+                        for _ in row.len()..3 {
+                            ui.label("");
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        {
+            if self.native_debugger.memory_address.is_empty() {
+                let instruction_pointer = if cfg!(target_arch = "aarch64") {
+                    "pc"
+                } else {
+                    "rip"
+                };
+                if let Some((_, pc)) = session
+                    .native_registers
+                    .iter()
+                    .find(|(name, _)| name == instruction_pointer)
+                {
+                    self.native_debugger.memory_address = format!("0x{pc:016x}");
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Memory address");
+                ui.text_edit_singleline(&mut self.native_debugger.memory_address)
+                    .on_hover_text("Read up to 128 bytes from a paused native target. Enter a hexadecimal address.");
+                let address = self.native_debugger.memory_address.trim()
+                    .strip_prefix("0x").or_else(|| self.native_debugger.memory_address.trim().strip_prefix("0X"))
+                    .and_then(|value| u64::from_str_radix(value, 16).ok());
+                if ui.add_enabled(session.state == State::Paused, egui::Button::new("Read 128 bytes")).clicked() {
+                    match address {
+                        Some(address) => {
+                            if let Err(error) = session.read_memory(address) {
+                                session.memory_error = Some(error.to_string());
+                            }
+                        }
+                        None => session.memory_error = Some("Enter a valid hexadecimal address.".into()),
+                    }
+                }
+            });
+            if let Some(error) = &session.memory_error {
+                ui.label(error);
+            }
+            if session.memory_pending {
+                ui.label("Reading target memory…");
+            }
+            if let Some((address, bytes)) = &session.memory_snapshot {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Memory at 0x{address:016x} · {} byte(s) read",
+                        bytes.len()
+                    ));
+                    if ui.small_button("Copy bytes").clicked() {
+                        ui.ctx().copy_text(
+                            bytes
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        );
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("native-memory-preview")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for (line, chunk) in bytes.chunks(16).enumerate() {
+                            let hex = chunk
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            let ascii = chunk
+                                .iter()
+                                .map(|byte| {
+                                    if byte.is_ascii_graphic() || *byte == b' ' {
+                                        *byte as char
+                                    } else {
+                                        '.'
+                                    }
+                                })
+                                .collect::<String>();
+                            ui.monospace(format!(
+                                "{:016x}  {hex:<47}  {ascii}",
+                                address.saturating_add((line * 16) as u64)
+                            ));
+                        }
+                    });
+            }
+        }
         if session.live() && !session.attached {
             ui.horizontal(|ui| {
                 ui.label("Child input");

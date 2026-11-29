@@ -1,3 +1,147 @@
+# Lens 0.6.529 — Fourier
+
+- Import fieldless DWARF variant-part enums with explicit discriminant values; skip payload-bearing or incomplete variant layouts.
+- Import named DWARF typedefs, including fixed and multidimensional array aliases, into the Types database with their recovered storage sizes.
+- Resolve array typedef sizes and element alignment through alias chains when laying out user-defined records.
+- Add paused native macOS general-register snapshots for x86_64 and AArch64 local-child and attached sessions, using the matching Mach thread-state flavor.
+- Surface native register-capture failures in debugger events instead of silently showing an empty register pane.
+- Preserve each watched-call event's captured registers, stack words, and string previews in an expandable event detail and both JSON export paths.
+- Follow fork and vfork child processes in Linux native attach sessions; process-wide pause, termination, paused-memory reads, and detach include followed child process groups.
+- Highlight ordered image-unmap, memory-replacement, thread-context, and thread-resume calls as heuristic process-hollowing evidence; add typed NT unmap APIs and process-injection triage labels for the sequence stages.
+- Normalize runtime API names before dynamic sequence matching, so module-qualified, import-decorated, and case-varied APIs still correlate; include process-hollowing stages in targeted-process-control highlighting.
+- Add bounded paused-target memory reads to native macOS local-child and attach sessions using Mach task ports and `mach_vm_read_overwrite`; report task-port permission failures to the analyst.
+- Model MIPS64's N64 eight-register argument convention and register aliases, while retaining MIPS32's four-register o32 convention for decompiler parameters and calls.
+- Correct MIPS and PowerPC decompiler stack-parameter numbering: stack home/linkage areas no longer get counted twice, so overflow parameters retain their ABI argument indices.
+- Lay out function flow graphs in a linear topological pass after classifying cycle edges across every CFG component, avoiding up to 200 full-edge relaxation scans; cull offscreen edges before painting and avoid a duplicate per-edge point allocation.
+- Resolve signatures through typed dereferenced function-pointer slots, pointer-offset targets, conditional targets, and pointer-returning calls; render their return and argument types, and accept pointer-to-function-pointer declarators.
+- Seed prototype and user-assigned parameter types onto ABI argument registers or stack slots before inference, preserving typed dereferences, enum identity, and readable parameter declarations across architectures with overlapping register and parameter names.
+- Propagate side-effect-free conditional expressions through convergent CFG merges while continuing to reject expressions that duplicate loads, calls, or opaque values.
+- Bound iterative pseudocode type recovery by distinct destination variables rather than raw assignment count, limiting redundant rounds in functions with repeated writes.
+- Structure natural loops in larger functions with immediate-dominator analysis using linear CFG storage and a bounded loop-region scan; irreducible, unsafe, and over-budget regions remain explicit gotos.
+- Correlate observed process enumeration with later targeted process-control APIs within bounded trace windows, highlight both call sites, and export the sequence as heuristic evidence.
+- Symbolize common Linux <code>ptrace</code> requests and avoid treating every nonzero return as failure; PTRACE_PEEK results are data and a -1 result needs errno context.
+- On debugger-helper shutdown, wait for running Linux tracees and fork/clone children to stop before detaching, avoiding a stop/detach race that could leave the target paused.
+- Cancel queued LLDB target commands, pending step-over results, and active trace stepping after the target exits or launch/resume fails, preventing stale stop-context reads against a dead process.
+- Preserve unnamed nonzero-width C bitfields as occupied storage in user-defined layouts while keeping them out of decompiler member-name recovery and symbol labels.
+- Display anonymous bitfield rows as `<unnamed>` in the type inspector without exposing them as selectable field labels or xref destinations; omit empty names when flattening nested record layouts.
+- Show bitfield values with an explicit LSB-first or MSB-first label based on the target byte order, so offsets on big-endian binaries are not mistaken for little-endian positions.
+- Scope GCC `__attribute__((packed))` and `__attribute__((__packed__))` on individual fields to that member's alignment instead of incorrectly packing the entire record; record-level packed attributes remain record-wide.
+- Cap call-graph expansion work at 128 recovered switch tables per function, and report when additional tables are omitted by the responsiveness limit.
+- Highlight bounded service creation/reconfiguration → startup call sequences, optionally prefixed by `OpenSCManager`, as heuristic Windows persistence evidence; traces do not prove API success or shared service-handle identity.
+- Highlight bounded registry key open/create → value write call sequences for review; traces omit key/value arguments, so they do not identify persistence locations or prove the write succeeded.
+- Parse `long`/`long int` as 32-bit for PE targets and 64-bit for LP64 targets; size pointer-width typedefs from the target, and persist record alignment/long width through aliases, nested layouts, debug types, and saved annotations.
+- Parse Windows `wchar_t` as 16-bit and ELF/Mach-O `wchar_t` as 32-bit, retaining the target width through nested and aliased layouts.
+- Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.
+- Follow ARM-state inline `add pc, pc, index, lsl #2` branch-table stubs to validated case destinations instead of exposing each branch instruction as a separate switch case.
+- Reuse explicit or inferred return types across short call chains during pseudocode generation, with limits on depth, function count, and function size; unknown architecture-width fallbacks are not propagated.
+- Resolve ARM32 indexed `ldr pc` table bases materialized by ADR, PC-relative ADD/SUB, PC-relative literal loads, or paired `movw`/`movt` constants.
+- Resolve Thumb `TBB`/`TBH` table bases built by `movw`/`movt`; retain the existing ADR, PC-relative arithmetic, and literal-pool paths.
+- Recover Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables with PC-relative ADR/ADD/SUB, literal-pool, or `movw`/`movt` bases; validate absolute and signed-relative entries and normalize the Thumb mode bit before code checks.
+- The native Linux debugger now captures AArch64 general registers and reads up to 128 bytes from paused targets for both local-child tracing and isolated process attach; x86_64 retains the same register and memory views.
+- Preserve RISC-V `fmin`/`fmax` and Zfa `fminm`/`fmaxm` as explicit pseudocode calls, retaining their distinct NaN behavior and the architectural `-0.0 < +0.0` rule instead of approximating them with comparison ternaries.
+- Preserve MIPS Release 6 `min`/`max` as explicit `fmin()`/`fmax()` operations, including NaN suppression and signed-zero selection instead of using comparison ternaries.
+- Preserve all 16 standard MIPS floating-point compare predicates in named FCC values and make `bc1t`/`bc1f` branches consume the selected condition code, retaining ordered and unordered predicates as explicit architecture operations.
+- Connect MIPS `movt`/`movf` conditional register updates to the selected FCC value, including optional condition-code operands.
+- Track MIPS `$f0`–`$f31` as independent floating-point registers, seed their single/double types from instruction use, and propagate arithmetic, compare operands, and destination writes through decompiler value flow instead of leaving raw operand text.
+- Import bounded fixed and multidimensional C array typedefs with checked element and total sizes, including arrays of pointers; retain every dimension in record fields and expand applied array aliases into navigable element offsets.
+- Preserve MIPS `mfc1`/`mtc1`, `dmfc1`/`dmtc1`, and `mfhc1`/`mthc1` as explicit bit transfers between GPR and FPR state; word reads sign-extend on MIPS64, and `mthc1` retains the previous low word.
+- Preserve single- and double-precision PowerPC and RISC-V `fmadd`, `fmsub`, `fnmadd`, and `fnmsub` instructions as fused `fmaf()`/`fma()` expressions in pseudocode, including addend and result negation, instead of implying a separately rounded multiply and add/subtract.
+- Resolve PowerPC <code>bctr</code> tail transfers through bounded <code>lis</code>/<code>addis</code>/<code>addi</code>, <code>ori</code>, and <code>mtctr</code> setup when they yield a known function/import address.
+- Classify RISC-V <code>JALR x0</code> as a jump and resolve bounded <code>AUIPC</code>/<code>LUI</code> plus <code>ADDI</code> register chains for known indirect tail-call targets, applying signed offsets and JALR's low-bit clearing rule.
+- Resolve ARM64 indirect tail jumps when a bounded ADR/ADRP plus immediate ADD/SUB chain materializes a known function or import target; record the tail-call xref.
+- Resolve x86/x64 indirect tail jumps whose register target is built by a short MOV/LEA chain in the same basic block; include verified function/import targets in call relationships and xrefs.
+- Infer function-level no-return status from reachable CFG exits and known terminal calls, so a conditional abort does not erase a separate normal return path.
+- Render RISC-V signed/unsigned division and remainder as architecture-specific operations, preserving defined divide-by-zero and signed-overflow results instead of inheriting C undefined behavior; RV64 word forms explicitly sign-extend their 32-bit result.
+- Structure jump-table switches whose cases fall through to the next adjacent case block, preserving the original fallthrough behavior.
+- Symbolize `QueryFullProcessImageName` flags as Win32 or native device-path requests in dynamic call arguments.
+- Add typed `QueryFullProcessImageNameA/W` and `GetProcessImageFileNameA/W` inspection calls, process-event categories, and API-specific BOOL/character-count result summaries.
+- Add typed `Nt/ZwQueryInformationThread` events and symbolize common thread-information classes, including `ThreadHideFromDebugger` and `ThreadBreakOnTermination`.
+- Import PDB function-pointer typedef aliases into the Types database with the alias name in the correct C declarator position.
+- Type remote-debugger checks, thread-information controls, and debug-output calls; summarize `IsDebuggerPresent` detections and distinguish `CheckRemoteDebuggerPresent` API success from its output result.
+- Recover x86/x64 indirect jump tables with a scaled index and base register initialized by RIP-relative `LEA` or an immediate `MOV`.
+- Recover Thumb TBB/TBH tables when the table base is held in a register established by an `ADR` or PC-relative `ADD`/`SUB`.
+- Resolve Thumb TBB/TBH table bases loaded from bounded PC-relative literal-pool entries, honoring target byte order.
+- Import CodeView `LF_ALIAS` and legacy `LF_ALIAS_ST` typedefs into the Types database, preserve alias names in PDB lookups, and inherit known target storage widths.
+- Render PDB pointers to procedures as C function-pointer declarators, preserving pointer-valued return types and recognizing those declarations as pointer-sized fields.
+- Render PDB pointers to fixed arrays as C pointer-to-array declarators instead of invalid `T[N] *` spellings; retain pointer-sized field layout.
+- Parse PDB procedure signatures by balanced outer parentheses so nested callback parameter signatures remain intact.
+- Bound Mach-O chained-fixup blob, symbol, table, segment, page, and pointer offsets with checked arithmetic; decode bounded multi-start overflow arrays; skip malformed pages and prevent pointer chains from crossing page bounds.
+- Skip compressed chained-fixup symbol pools until decompression is supported instead of interpreting compressed bytes as symbol names.
+- Decode 32-bit chained-pointer imports with 4-byte reads, the format-specific bind bit, ordinal, next-field, and stride.
+- Add typed Mach VM read/overwrite, write, allocation, mapping, protection, region, task, and thread APIs for macOS call review.
+- Categorize Mach VM region inspection as memory activity, thread-state updates with process-injection primitives, and task/thread lifecycle calls as process activity.
+- Interpret Mach VM, task, and thread control return values as reported `KERN_SUCCESS` or Mach status errors while retaining the raw result.
+- Carry enum identity through final CFG-edge register definitions when all inferred assignments agree.
+- Infer a common C scalar return type when return paths produce compatible but differently signed or sized scalars; preserve conservative fallback for enum, pointer, and incompatible results.
+- Carry identical constants through convergent control-flow merges into target-block register definitions, stopping at target-block reassignment barriers.
+- Include final CFG-edge register definitions in expression type inference, so those values contribute to downstream member and cast recovery.
+- Classify Linux `process_vm_writev`, macOS `mach_vm_*`/`task_*_for_pid`, and remote-thread control call sites as process-injection activity; keep cross-process reads in memory inspection.
+- Interpret `WriteFile` BOOL results separately from its written-byte output parameter.
+- Mark `WriteFileEx` as asynchronous submission and defer the final outcome to its completion callback.
+- Interpret `NtWriteFile`/`ZwWriteFile` NTSTATUS results and direct reviewers to `IO_STATUS_BLOCK` for completion and bytes written.
+- Interpret `NtWriteVirtualMemory`/`ZwWriteVirtualMemory` status separately from the output byte count, including possible partial writes on failure.
+- Interpret `WriteProcessMemory` BOOL results separately from its bytes-written output parameter.
+- Summarize `fwrite`/`fwrite_unlocked` as element counts, while POSIX write and positional/vector writes retain byte-count semantics.
+- Add built-in prototypes for `WriteFileEx`, `NtWriteFile`/`ZwWriteFile`, `fwrite_unlocked`, `pwritev`, and `pwritev2` so runtime calls expose typed output and buffer arguments.
+- Read up to 128 bytes from a user-entered address in paused Linux x86_64 native sessions.
+- Prefill the memory address field from RIP when a native x86_64 register snapshot is available.
+- Read local child memory through `process_vm_readv` and keep attached-target reads inside the isolated ptrace helper.
+- Display bounded hex and ASCII rows, report partial reads and OS errors, and copy the returned bytes.
+- Show when an attached-target memory request is pending and accept results only while the target remains paused, discarding stale replies after resume or a later stop.
+- Correlate observed `WriteFile`, `NtWriteFile`, `fwrite`, `write`, and positional/vector write APIs with a later process launch.
+- Correlate the same bounded write-API window with later `LoadLibrary`, `LdrLoadDll`, or `dlopen` calls.
+- Export ordered write/launch and write/code-loading sequences with trace steps, PCs, API names, and heuristic labels.
+- Bound write-to-execution matching to 32 observed calls and 256 trace steps; matches do not prove a file path, successful write, or causal relationship.
+- Lift RISC-V atomic swap, add, XOR, AND, and OR operations as explicit memory updates.
+- Lift RISC-V signed and unsigned atomic minimum/maximum operations with distinct semantic helpers.
+- Preserve the previous memory value as the destination register result for RISC-V atomic read/modify/write instructions.
+- Apply word and doubleword memory widths to RISC-V atomic operations, including sign-extended word results on RV64.
+- Normalize RISC-V acquire/release mnemonic suffixes before semantic dispatch so ordering variants retain their operation semantics.
+- Extend shared decompiler mnemonic normalization to recognize `.aq`, `.rl`, and `.aqrl` suffixes.
+- Recover stripped ELF function starts from DWARF `.debug_frame` FDE records in addition to `.eh_frame`.
+- Parse 32-bit and extended 64-bit DWARF frame records using the ELF byte order and target address width.
+- Resolve `.debug_frame` section-relative CIE references and accept only complete, nonempty FDE ranges whose starts map to executable bytes.
+- Bound malformed frame records and reject unsupported address/segment-selector layouts without adding guessed function roots.
+- Capture watched API argument registers for ARM32 and Thumb (`r0`–`r3`).
+- Capture watched API argument registers for RISC-V 32/64 (`a0`–`a7`).
+- Capture watched API argument registers for MIPS32 (`a0`–`a3`) and MIPS64 (`a0`–`a7`).
+- Capture watched API argument registers for PowerPC 32/64 (`r3`–`r10`).
+- Show stopped Linux x86_64 general-purpose registers in the native debugger for local traced children and attached targets.
+- Attach Linux native debugging to every existing thread in the selected process, whether the user enters its PID or one TID; refuse attachment if the thread list keeps changing during bounded stabilization.
+- Enable Linux clone-event tracing so newly created threads join the isolated attach helper; internal clone stops resume automatically instead of appearing as false breakpoints.
+- Copy the native register snapshot as stable name/value text for analysis handoffs.
+- Keep attached-target register reads inside the isolated helper and label the register view's Linux x86_64 scope.
+- Keep argument labels tied to the imported API prototype and preserve raw register values in event exports.
+- Group curl, CFNetwork, NSURLSession, and NSURLConnection calls under the network behavior category.
+- Add prototypes for libcurl easy APIs, OpenSSL `SSL_read`/`SSL_write` families, and `WaitFor*Ex` APIs so watched calls expose typed arguments.
+- Correct `URLDownloadToCacheFileA/W` to return HRESULT and add the missing ANSI URL download prototypes.
+- Give dynamic library and symbol resolution calls a dedicated runtime-code-loading event category and filter.
+- Classify `LoadLibrary`, `LdrLoadDll`, `dlopen`, `dlsym`, and `GetProcAddress` call sites for runtime code-loading review.
+- Correlate observed URL, HTTP, socket receive, curl, and CFNetwork activity followed by a process-launch API.
+- Correlate the same network activity with a later `LoadLibrary`, `LdrLoadDll`, or `dlopen` call.
+- Bound behavior-sequence matching to 32 observed calls and 256 traced instructions, with at most 256 displayed/exported sequences.
+- Export each matched API in order with first/last trace steps and call-site addresses, and include a cap/may-be-truncated indicator; label matches as heuristics, not proof of downloaded execution or API success.
+- Interpret `exec`-family returns as failure or an unexpected return, since a successful exec replaces the process.
+- Interpret `posix_spawn` and `posix_spawnp` zero/nonzero return codes separately from `errno`-style APIs.
+- Apply the documented `WinExec` success threshold (`> 31`) to reported return values.
+- Apply the documented `ShellExecute` success threshold (`> 32`) without confusing `ShellExecuteEx` BOOL results.
+- Keep `system()` results labeled as wait status instead of treating them as a child exit code.
+- Interpret `URLDownloadToFile` and `URLDownloadToCacheFile` returns as HRESULT values.
+- Interpret `InternetReadFile`, `WinHttpReadData`, and `ShellExecuteEx` returns as reported BOOL outcomes.
+- Interpret `curl_easy_perform` zero/nonzero values as `CURLE_OK` or a reported CURLcode error.
+- Interpret `getaddrinfo` and `WSAStartup` results as resolver/Winsock status codes.
+- Interpret `connect` zero/nonzero returns using its reported status convention.
+- Interpret `WaitForSingleObject` and `WaitForMultipleObjects` outcomes as signaled, abandoned, timed out, failed, or alertable-completion statuses.
+- Add a low-severity process/thread status-query clue so `GetExitCodeProcess` and `GetExitCodeThread` calls can appear in runtime review.
+- Treat `CreateProcessA`/`W` and `GetExitCodeProcess`/`GetExitCodeThread` results as reported BOOL values.
+- Report `getrandom` as a byte count or an error result.
+- Treat OpenSSL read/write results as plaintext byte counts or nonpositive results requiring `SSL_get_error` context; `_ex` calls retain their BOOL result and note that byte counts use an output parameter.
+- Report `LoadLibrary`/`dlopen` module handles separately from `dlsym`/`GetProcAddress` symbol addresses.
+- Interpret `LdrLoadDll` and `LdrGetProcedureAddress` returns using NTSTATUS conventions.
+- Reduce call-graph curve tessellation based on both zoom and edge density, limiting per-frame painter work at the graph edge cap.
+- Preserve raw return values; labels describe documented return conventions and do not prove the resulting system effect.
+- The last full weighted parity audit remains 41.8% at 0.6.514; 0.6.515–0.6.529 remain unscored and the 50% target is unverified.
+
 # Lens 0.6.528 — Fourier
 
 - Resolve `long` according to the loaded binary's known ABI: LLP64 for PE, and ILP32/LP64 for ELF and Mach-O.

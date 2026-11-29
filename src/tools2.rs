@@ -251,7 +251,7 @@ impl LensApp {
         let p = self.p;
         let mut open = true;
         let cursor = self.nav.cursor;
-        let data = self.loaded().map(|l| (l.ann.structs.clone(), l.ann.applied.clone(), l.bin.arch.bits() / 8, l.bin.debug_structs.clone(), l.an.xrefs_to.clone()));
+        let data = self.loaded().map(|l| (l.ann.structs.clone(), l.ann.applied.clone(), l.bin.clone(), l.bin.debug_structs.clone(), l.an.xrefs_to.clone()));
         let mut add_def: Option<types::StructDef> = None;
         let mut import_debug = false;
         let mut remove: Option<usize> = None;
@@ -262,7 +262,7 @@ impl LensApp {
         let mut field_xrefs: Option<u64> = None;
         let mut msg = std::mem::take(&mut self.tools2.types.msg);
         egui::Window::new("Types").open(&mut open).default_size([560.0, 560.0]).show(ctx, |ui| {
-            let Some((structs, applied, ptr, debug_structs, xrefs_to)) = &data else {
+            let Some((structs, applied, bin, debug_structs, xrefs_to)) = &data else {
                 ui.label(RichText::new("Open a program to define structs, unions and enums.").color(p.muted));
                 return;
             };
@@ -273,7 +273,7 @@ impl LensApp {
             ui.add(TextEdit::multiline(&mut self.tools2.types.def).code_editor().desired_rows(5).desired_width(f32::INFINITY).hint_text("struct Header {\n  uint32_t magic;\n  char name[16];\n  void *next;\n};\n\nunion Value { uint32_t integer; float real; };\n\nenum State { IDLE, BUSY = 4, DONE };\n\ntypedef uint32_t HeaderSize;"));
             ui.horizontal(|ui| {
                 if ui.button("Add type").clicked() {
-                    match types::parse_c(&self.tools2.types.def, *ptr, structs) {
+                    match types::parse_c_for_binary(&self.tools2.types.def, bin, structs) {
                         Ok(s) => { add_def = Some(s); self.tools2.types.def.clear(); msg.clear(); }
                         Err(e) => msg = e,
                     }
@@ -304,7 +304,7 @@ impl LensApp {
                         ui.label(RichText::new(format!("+{:X}", f.off)).monospace().color(p.func_name));
                         let field_type = f.bit_width.map(|w| format!("{} :{}", f.ty, w)).unwrap_or_else(|| f.ty.clone());
                         ui.label(RichText::new(field_type).monospace().color(p.keyword));
-                        ui.label(RichText::new(&f.name).monospace());
+                        ui.label(RichText::new(if f.name.is_empty() { "<unnamed>" } else { &f.name }).monospace());
                         ui.end_row();
                     }
                 });
@@ -332,15 +332,20 @@ impl LensApp {
                         egui::Grid::new(("vals", i)).num_columns(3).spacing([14.0, 2.0]).show(ui, |ui| {
                             for f in types::flatten_fields(structs, s) {
                                 let field_addr = a.saturating_add(f.off as u64);
-                                if ui.small_button(RichText::new(&f.name).monospace()).on_hover_text(format!("Select field at {field_addr:X}")).clicked() {
-                                    field_goto = Some(field_addr);
-                                }
-                                if let Some(refs) = xrefs_to.get(&field_addr).filter(|refs| !refs.is_empty()) {
-                                    if ui.small_button(RichText::new(format!("×{}", refs.len())).color(p.xref)).on_hover_text("Show incoming xrefs").clicked() {
-                                        field_xrefs = Some(field_addr);
-                                    }
-                                } else {
+                                if f.name.is_empty() {
+                                    ui.label("<unnamed>");
                                     ui.label("");
+                                } else {
+                                    if ui.small_button(RichText::new(&f.name).monospace()).on_hover_text(format!("Select field at {field_addr:X}")).clicked() {
+                                        field_goto = Some(field_addr);
+                                    }
+                                    if let Some(refs) = xrefs_to.get(&field_addr).filter(|refs| !refs.is_empty()) {
+                                        if ui.small_button(RichText::new(format!("×{}", refs.len())).color(p.xref)).on_hover_text("Show incoming xrefs").clicked() {
+                                            field_xrefs = Some(field_addr);
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
                                 }
                                 let field_type = f.bit_width.map(|w| format!("{} :{}", f.ty, w)).unwrap_or_else(|| f.ty.clone());
                                 ui.label(RichText::new(field_type).monospace().color(p.keyword));

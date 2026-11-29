@@ -6,7 +6,7 @@ use crate::code::{CodeFormatter, Tok, Token};
 use crate::loader::Binary;
 use crate::theme::Palette;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub struct GRow {
     pub addr: u64,
@@ -76,51 +76,64 @@ pub fn build(bin: &Binary, an: &Analysis, f: &Function, fmt: &mut CodeFormatter)
         return Layout { nodes, edges: vec![], bounds: Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)) };
     }
 
-    // DFS order and back edges.
-    let mut order = vec![];
+    // Mark DFS back edges in every component. Some recovered functions contain
+    // blocks unreachable from the entry point, and those components can cycle too.
     let mut state = vec![0u8; n]; // 0 new, 1 on stack, 2 done
     let mut back = std::collections::HashSet::new();
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    state[0] = 1;
-    order.push(0);
-    while let Some((v, i)) = stack.pop() {
-        if i < succ[v].len() {
-            stack.push((v, i + 1));
-            let w = succ[v][i].0;
-            if state[w] == 0 {
-                state[w] = 1;
-                order.push(w);
-                stack.push((w, 0));
-            } else if state[w] == 1 {
-                back.insert((v, w));
+    for root in 0..n {
+        if state[root] != 0 { continue; }
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        state[root] = 1;
+        while let Some((v, i)) = stack.pop() {
+            if i < succ[v].len() {
+                stack.push((v, i + 1));
+                let w = succ[v][i].0;
+                if state[w] == 0 {
+                    state[w] = 1;
+                    stack.push((w, 0));
+                } else if state[w] == 1 {
+                    back.insert((v, w));
+                }
+            } else {
+                state[v] = 2;
             }
-        } else {
-            state[v] = 2;
         }
     }
+
+    // Removing DFS back edges leaves a DAG. Kahn's pass computes longest-path
+    // layers in O(V + E), replacing repeated whole-graph relaxation scans.
+    let mut indegree = vec![0usize; n];
     for v in 0..n {
-        if state[v] == 0 {
-            order.push(v);
-        }
-    }
-    // Longest-path layers over forward edges (in DFS order which is a topological order of the DAG
-    // after removing back edges, approximately; iterate to a fixed point).
-    let mut layer = vec![0usize; n];
-    for _ in 0..n.min(200) {
-        let mut changed = false;
-        for &v in &order {
-            for &(w, _) in &succ[v] {
-                if back.contains(&(v, w)) || w == v {
-                    continue;
-                }
-                if layer[w] < layer[v] + 1 {
-                    layer[w] = layer[v] + 1;
-                    changed = true;
-                }
+        for &(w, _) in &succ[v] {
+            if !back.contains(&(v, w)) && w != v {
+                indegree[w] = indegree[w].saturating_add(1);
             }
         }
-        if !changed {
-            break;
+    }
+    let mut ready = VecDeque::with_capacity(n);
+    for (v, degree) in indegree.iter().enumerate() {
+        if *degree == 0 { ready.push_back(v); }
+    }
+    let mut layer = vec![0usize; n];
+    let mut order = Vec::with_capacity(n);
+    while let Some(v) = ready.pop_front() {
+        order.push(v);
+        for &(w, _) in &succ[v] {
+            if back.contains(&(v, w)) || w == v { continue; }
+            layer[w] = layer[w].max(layer[v].saturating_add(1));
+            indegree[w] -= 1;
+            if indegree[w] == 0 { ready.push_back(w); }
+        }
+    }
+    // Keep any residual malformed-cycle blocks visible rather than looping
+    // during layout or silently dropping them.
+    if order.len() < n {
+        let fallback_layer = layer.iter().copied().max().unwrap_or(0).saturating_add(1);
+        for v in 0..n {
+            if indegree[v] != 0 {
+                layer[v] = fallback_layer;
+                order.push(v);
+            }
         }
     }
     let nl = layer.iter().max().copied().unwrap_or(0) + 1;
@@ -313,19 +326,26 @@ pub fn show(
 
     // edges
     for e in &lay.edges {
+        let Some(first) = e.points.first() else { continue };
+        let mut bounds = Rect::from_min_max(to_screen(*first), to_screen(*first));
+        for point in e.points.iter().skip(1) {
+            bounds.extend_with(to_screen(*point));
+        }
+        if !bounds.intersects(clip) { continue; }
         let col = match e.kind {
             EdgeKind::Taken => p.edge_taken,
             EdgeKind::NotTaken => p.edge_not,
             EdgeKind::Always => p.edge_always,
         };
         let pts: Vec<Pos2> = e.points.iter().map(|q| to_screen(*q)).collect();
-        painter.add(Shape::line(pts.clone(), Stroke::new(1.4 * z.max(0.6), col)));
-        if let (Some(end), Some(prev)) = (pts.last(), pts.get(pts.len().wrapping_sub(2))) {
-            let dir = (*end - *prev).normalized();
+        let arrow = pts.last().copied().zip(pts.iter().rev().nth(1).copied());
+        painter.add(Shape::line(pts, Stroke::new(1.4 * z.max(0.6), col)));
+        if let Some((end, prev)) = arrow {
+            let dir = (end - prev).normalized();
             let s = 7.0 * z.max(0.5);
             let n = vec2(-dir.y, dir.x);
             painter.add(Shape::convex_polygon(
-                vec![*end, *end - dir * s + n * s * 0.5, *end - dir * s - n * s * 0.5],
+                vec![end, end - dir * s + n * s * 0.5, end - dir * s - n * s * 0.5],
                 col,
                 Stroke::NONE,
             ));

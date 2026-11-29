@@ -16,8 +16,78 @@ const CALL_GRAPH_MAX_NODES: usize = 120;
 const CALL_GRAPH_MAX_NEIGHBORS: usize = 24;
 const CALL_GRAPH_MAX_EDGES: usize = 2048;
 const CALL_GRAPH_MAX_CALLEE_TARGETS: usize = CALL_GRAPH_MAX_NEIGHBORS * 8;
+const CALL_GRAPH_MAX_SWITCH_TABLES_PER_FUNCTION: usize = 128;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Collect a small post-order slice of the callee graph so return types can
+/// flow through short call chains without requiring the analyst to open each
+/// callee first. Bounds keep first-render work predictable on large programs.
+fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
+    const MAX_FUNCTIONS: usize = 12;
+    const MAX_DEPTH: usize = 4;
+    const MAX_CALLEES_PER_FUNCTION: usize = 8;
+    const MAX_INSTRUCTIONS: usize = 256;
+    const MAX_CACHED_DIRECT_CALLEES: usize = 64;
+
+    fn add_summary(l: &Loaded, address: u64, return_type: &str, summaries: &mut HashMap<String, String>) {
+        if return_type == "void" { return; }
+        let name = l.name(address).map(display_symbol).unwrap_or_else(|| format!("sub_{address:X}"));
+        let name = name.trim_start_matches("__imp_").trim_start_matches('_').to_string();
+        if !name.is_empty() { summaries.insert(name, return_type.to_string()); }
+    }
+
+    fn visit(
+        l: &Loaded,
+        address: u64,
+        depth: usize,
+        seen: &mut HashSet<u64>,
+        order: &mut Vec<u64>,
+    ) {
+        if depth > MAX_DEPTH || seen.len() >= MAX_FUNCTIONS || seen.contains(&address) { return; }
+        let Some(function) = l.an.functions.get(&address) else { return };
+        seen.insert(address);
+        if function.insn_count > MAX_INSTRUCTIONS {
+            if l.pseudo.get(&address).and_then(|d| d.return_type.as_ref()).is_some() { order.push(address); }
+            return;
+        }
+        for target in function.calls.iter().take(MAX_CALLEES_PER_FUNCTION) {
+            visit(l, *target, depth + 1, seen, order);
+            if seen.len() >= MAX_FUNCTIONS { break; }
+        }
+        order.push(address);
+    }
+
+    let mut seen = HashSet::new();
+    let mut order = Vec::new();
+    if let Some(function) = l.an.functions.get(&root) {
+        for target in function.calls.iter().take(MAX_CALLEES_PER_FUNCTION) {
+            visit(l, *target, 1, &mut seen, &mut order);
+            if seen.len() >= MAX_FUNCTIONS { break; }
+        }
+    }
+
+    let mut summaries = HashMap::new();
+    if let Some(function) = l.an.functions.get(&root) {
+        for target in function.calls.iter().take(MAX_CACHED_DIRECT_CALLEES) {
+            if let Some(return_type) = l.pseudo.get(target).and_then(|d| d.return_type.as_deref()) {
+                add_summary(l, *target, return_type, &mut summaries);
+            }
+        }
+    }
+    for address in order {
+        let Some(function) = l.an.functions.get(&address) else { continue };
+        let Some(return_type) = l.pseudo.get(&address).and_then(|d| d.return_type.clone()).or_else(|| {
+            let note = format!("{}  ·  {}", l.det.compiler(), l.det.conv.label());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_return_summaries(
+                &l.bin, &l.an, &l.names, function, l.det.conv, &note, &l.ann.structs,
+                &l.ann.var_types, &summaries,
+            ))).ok().and_then(|decompiled| decompiled.return_type)
+        }) else { continue };
+        add_summary(l, address, &return_type, &mut summaries);
+    }
+    summaries
+}
 
 #[derive(Default)]
 pub struct VisState {
@@ -500,15 +570,28 @@ impl LensApp {
         }
         let f = l.an.functions.get(&fs)?.clone();
         let note = format!("{}  ·  {}", l.det.compiler(), l.det.conv.label());
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_variable_types(&l.bin, &l.an, &l.names, &f, l.det.conv, &note, &l.ann.structs, &l.ann.var_types)));
+        let return_summaries = nearby_return_summaries(l, fs);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_return_summaries(
+            &l.bin, &l.an, &l.names, &f, l.det.conv, &note, &l.ann.structs, &l.ann.var_types, &return_summaries,
+        )));
         let mut dec = r.unwrap_or_else(|_| Decompiled {
             lines: vec![DLine { text: "// The decompiler failed on this function. The listing and graph still work.".into(), addr: f.start, indent: 0 }],
+            return_type: None,
         });
         let prefix = format!("{fs:X}:");
         for (k, v) in &l.ann.vars {
             if let Some(old) = k.strip_prefix(&prefix) {
                 for line in dec.lines.iter_mut() {
                     line.text = crate::protos::replace_word(&line.text, old, v);
+                }
+            }
+        }
+        // A newly available return summary can improve direct callers that
+        // were decompiled earlier. Their next view recomputes from the cache.
+        if dec.return_type.is_some() {
+            if let Some(callers) = l.an.callers.get(&fs) {
+                for caller in callers {
+                    if *caller != fs { l.pseudo.remove(caller); }
                 }
             }
         }
@@ -760,8 +843,11 @@ impl LensApp {
         if !vis.cg_pan.x.is_finite() || !vis.cg_pan.y.is_finite() { vis.cg_pan = Vec2::ZERO; }
         let z = vis.cg_zoom;
         // Dense call graphs are commonly zoomed out to inspect their shape;
-        // use fewer curve segments at that scale to keep panning responsive.
-        let curve_steps = if z < 0.55 { 2 } else if z < 0.9 { 4 } else { 6 };
+        // reduce curve tessellation both with zoom and edge count so a graph
+        // at the edge cap does not multiply thousands of edges into many line
+        // segments on every frame.
+        let curve_steps = if edges.len() > 1024 { 2 } else if edges.len() > 512 { 3 }
+            else if z < 0.55 { 2 } else if z < 0.9 { 4 } else { 6 };
         let origin = area.center() + vis.cg_pan;
         let (nw, nh) = (214.0f32, 40.0f32);
         let rect_of = |n: &CNode| Rect::from_min_size(origin + vec2(n.layer as f32 * 280.0 - nw / 2.0, n.y - nh / 2.0) * z, vec2(nw, nh) * z);
@@ -1120,8 +1206,10 @@ fn callees_of(l: &Loaded, f: u64) -> (Vec<u64>, bool) {
         .filter(|target| l.an.functions.contains_key(target))
         .collect();
     let switch_addresses = l.an.switches_by_function.get(&f).map(Vec::as_slice).unwrap_or(&[]);
+    let switch_table_count = switch_addresses.len().min(CALL_GRAPH_MAX_SWITCH_TABLES_PER_FUNCTION);
+    truncated |= switch_addresses.len() > switch_table_count;
     let mut switch_target_budget = CALL_GRAPH_MAX_CALLEE_TARGETS.saturating_sub(direct_count);
-    for &address in switch_addresses {
+    for &address in switch_addresses.iter().take(switch_table_count) {
         if switch_target_budget == 0 {
             truncated = true;
             break;

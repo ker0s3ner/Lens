@@ -256,18 +256,377 @@ pub fn is_noreturn_name(name: &str) -> bool {
         || short.starts_with("unreachable")
 }
 
-fn propagate_noreturn(functions: &mut BTreeMap<u64, Function>) {
-    loop {
-        let mut changed = false;
-        let known: HashSet<u64> = functions.values().filter(|f| f.noreturn).map(|f| f.start).collect();
-        for f in functions.values_mut() {
-            if !f.noreturn && f.calls.iter().any(|target| known.contains(target)) {
-                f.noreturn = true;
-                changed = true;
+fn function_may_return(
+    function: &Function,
+    insns: &BTreeMap<u64, Insn>,
+    known_noreturn: &HashSet<u64>,
+) -> bool {
+    let block_index: HashMap<u64, usize> = function.blocks.iter().enumerate().map(|(i, block)| (block.start, i)).collect();
+    let Some(&entry) = block_index.get(&function.start) else { return true };
+    let mut pending = vec![entry];
+    let mut visited = HashSet::new();
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) { continue; }
+        let block = &function.blocks[index];
+        let has_terminal_call = block.insns.iter().filter_map(|address| insns.get(address)).any(|insn| {
+            match insn.flow {
+                Flow::Call => known_noreturn.contains(&insn.target),
+                Flow::IndirectCall => known_noreturn.contains(&insn.mem),
+                _ => false,
+            }
+        });
+        if has_terminal_call { continue; }
+        let last = block.insns.last().and_then(|address| insns.get(address));
+        match last.map(|insn| insn.flow) {
+            Some(Flow::Ret) => return true,
+            Some(Flow::Stop) => continue,
+            Some(Flow::Call) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.target).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            Some(Flow::IndirectCall) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.mem).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            Some(Flow::Jump) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.target).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            Some(Flow::IndirectJump) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.mem).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            _ if block.succs.is_empty() => return true,
+            _ => {
+                for (target, _) in &block.succs {
+                    if let Some(&successor) = block_index.get(target) { pending.push(successor); }
+                    else { return true; }
+                }
             }
         }
-        if !changed { break; }
     }
+    false
+}
+
+fn propagate_noreturn(functions: &mut BTreeMap<u64, Function>, insns: &BTreeMap<u64, Insn>, external_noreturn: &HashSet<u64>) {
+    let mut callers: HashMap<u64, Vec<u64>> = HashMap::new();
+    for function in functions.values() {
+        for &target in &function.calls {
+            callers.entry(target).or_default().push(function.start);
+        }
+    }
+    let mut known = external_noreturn.clone();
+    known.extend(functions.values().filter(|function| function.noreturn).map(|function| function.start));
+    let mut pending: VecDeque<u64> = functions.keys().copied().collect();
+    let mut queued: HashSet<u64> = pending.iter().copied().collect();
+    while let Some(address) = pending.pop_front() {
+        queued.remove(&address);
+        let Some(function) = functions.get(&address) else { continue };
+        if function.noreturn || function_may_return(function, insns, &known) { continue; }
+        if let Some(function) = functions.get_mut(&address) { function.noreturn = true; }
+        known.insert(address);
+        if let Some(parents) = callers.get(&address) {
+            for &parent in parents {
+                if queued.insert(parent) { pending.push_back(parent); }
+            }
+        }
+    }
+}
+
+fn resolve_x86_indirect_tail_target(
+    bin: &Binary,
+    block: &Block,
+    import_slot: &HashMap<u64, usize>,
+) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    let (jump, info) = decode_at(bin, jump_addr)?;
+    if info.flow != Flow::IndirectJump || jump.op0_kind() != OpKind::Register { return None; }
+    let mut wanted = jump.op0_register().full_register();
+    for &address in preceding.iter().rev().take(16) {
+        let (setup, setup_info) = decode_at(bin, address)?;
+        if matches!(setup_info.flow, Flow::Call | Flow::Jump | Flow::IndirectJump | Flow::CondJump | Flow::Ret | Flow::Stop) {
+            return None;
+        }
+        if setup.op0_kind() != OpKind::Register || setup.op0_register().full_register() != wanted {
+            continue;
+        }
+        if setup.mnemonic() == Mnemonic::Lea && setup.op1_kind() == OpKind::Memory && setup.is_ip_rel_memory_operand() {
+            return Some(setup.ip_rel_memory_address());
+        }
+        if setup.mnemonic() != Mnemonic::Mov { return None; }
+        match setup.op1_kind() {
+            OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 => return Some(setup.immediate(1)),
+            OpKind::Immediate8to16 => return Some((setup.immediate(1) as u8 as i8 as i16) as u16 as u64),
+            OpKind::Immediate8to32 => return Some((setup.immediate(1) as u8 as i8 as i32) as u32 as u64),
+            OpKind::Immediate8to64 => return Some((setup.immediate(1) as u8 as i8 as i64) as u64),
+            OpKind::Immediate32to64 => return Some(setup.immediate32to64() as u64),
+            OpKind::Immediate64 => return Some(setup.immediate64()),
+            OpKind::Memory if import_slot.contains_key(&setup_info.mem) => return Some(setup_info.mem),
+            OpKind::Register => wanted = setup.op1_register().full_register(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolve ARM/Thumb register branches through short address-setup sequences
+/// commonly used by position-independent tail-call veneers.
+fn resolve_arm_indirect_tail_target(
+    bin: &Binary,
+    block: &Block,
+    import_slot: &HashMap<u64, usize>,
+) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    if crate::multiarch::decode_info(bin, jump_addr)?.flow != Flow::IndirectJump { return None; }
+    let ops = jump.ops.to_ascii_lowercase();
+    let parts: Vec<&str> = ops.split(',').map(str::trim).collect();
+    let mut wanted = match jump.mnemonic.as_str() {
+        "bx" | "bxj" => parts.first()?.to_string(),
+        mnemonic if mnemonic.starts_with("mov") && parts.first() == Some(&"pc") => parts.get(1)?.to_string(),
+        mnemonic if mnemonic.starts_with("ldr") && parts.first() == Some(&"pc") => {
+            let pointer = arm_literal_pointer(bin, jump_addr, &ops, import_slot)?;
+            return Some(pointer & !1);
+        }
+        _ => return None,
+    };
+    if matches!(wanted.as_str(), "pc" | "lr" | "sp") { return None; }
+    let mut offset = 0i64;
+    let mut movt_high = None;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let operands = instruction.ops.to_ascii_lowercase();
+        let fields: Vec<&str> = operands.split(',').map(str::trim).collect();
+        let Some(destination) = fields.first() else { continue };
+        if *destination != wanted { continue; }
+        let immediate = |text: &str| parse_riscv_signed(text);
+        match instruction.mnemonic.as_str() {
+            "movw" | "movw.w" if fields.len() >= 2 => {
+                let low = immediate(fields[1])? as u16 as u64;
+                return Some((((movt_high.unwrap_or(0) | low) as u32) as u64) & !1);
+            }
+            "movt" | "movt.w" if fields.len() >= 2 => {
+                movt_high = Some(((immediate(fields[1])? as u16 as u64) << 16) as u32 as u64);
+            }
+            "adr" | "adr.w" if fields.len() >= 2 => {
+                let base = immediate(fields[1])? as u32 as u64;
+                return Some((base.wrapping_add(offset as i32 as u32 as u64)) & !1);
+            }
+            "add" | "add.w" | "sub" | "sub.w" if fields.len() >= 3 => {
+                let delta = immediate(fields[2])?;
+                let delta = if instruction.mnemonic.starts_with("sub") { delta.checked_neg()? } else { delta };
+                offset = offset.checked_add(delta)?;
+                if fields[1] == "pc" {
+                    let pc = if bin.arch == Arch::Thumb { address.saturating_add(4) & !3 } else { address.saturating_add(8) };
+                    return Some((pc as u32).wrapping_add(offset as i32 as u32) as u64 & !1);
+                }
+                wanted = fields[1].to_string();
+            }
+            mnemonic if mnemonic.starts_with("ldr") => {
+                let pointer = arm_literal_pointer(bin, address, &operands, import_slot)?;
+                return Some(pointer & !1);
+            }
+            mnemonic if mnemonic.starts_with("mov") && fields.len() >= 2 => {
+                if let Some(value) = immediate(fields[1]) {
+                    return Some((value as u32 as u64).wrapping_add(offset as i32 as u32 as u64) & !1);
+                }
+                wanted = fields[1].to_string();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn arm_literal_pointer(
+    bin: &Binary,
+    address: u64,
+    operands: &str,
+    import_slot: &HashMap<u64, usize>,
+) -> Option<u64> {
+    let memory = operands.split_once('[')?.1.split(']').next()?;
+    let mut fields = memory.split(',').map(str::trim);
+    if fields.next()? != "pc" { return None; }
+    let offset = match fields.next() {
+        Some(value) => parse_riscv_signed(value)?,
+        None => 0,
+    };
+    let pc = if bin.arch == Arch::Thumb { address.checked_add(4)? & !3 } else { address.checked_add(8)? };
+    let pointer_address = pc.checked_add_signed(offset)?;
+    if import_slot.contains_key(&pointer_address) {
+        Some(pointer_address)
+    } else {
+        bin.read_ptr(pointer_address)
+    }
+}
+
+/// Resolve a BR register when a bounded ADR/ADRP + immediate ADD/SUB chain
+/// materializes its address inside the same basic block.
+fn resolve_arm64_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    if !matches!(jump.mnemonic.as_str(), "br" | "braa" | "braaz" | "brab" | "brabz") { return None; }
+    let normalize_reg = |register: &str| {
+        register.trim().to_ascii_lowercase().trim_start_matches('w').trim_start_matches('x').to_string()
+    };
+    let mut wanted = normalize_reg(jump.ops.split(',').next()?);
+    if wanted.is_empty() || wanted == "zr" || wanted == "sp" { return None; }
+    let mut offset = 0i64;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let parts: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        let Some(destination) = parts.first() else { continue };
+        if normalize_reg(destination) != wanted { continue; }
+        match instruction.mnemonic.as_str() {
+            "adr" | "adrp" => {
+                let literal = parts.last()?.trim_start_matches('#');
+                let base = if let Some(hex) = literal.strip_prefix("0x") {
+                    u64::from_str_radix(hex, 16).ok()?
+                } else {
+                    literal.parse::<u64>().ok()?
+                };
+                return base.checked_add_signed(offset);
+            }
+            "add" | "sub" if parts.len() >= 3 => {
+                let source = normalize_reg(parts[1]);
+                let mut immediate = parse_riscv_signed(parts[2])?;
+                if parts.len() >= 4 {
+                    let shift = parts[3].strip_prefix("lsl")?.trim();
+                    let shift = u32::try_from(parse_riscv_signed(shift)?).ok()?;
+                    immediate = immediate.checked_shl(shift)?;
+                }
+                if instruction.mnemonic == "sub" { immediate = immediate.checked_neg()?; }
+                offset = offset.checked_add(immediate)?;
+                wanted = source;
+            }
+            "mov" if parts.len() >= 2 => wanted = normalize_reg(parts[1]),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolve a RISC-V `jr`/`jalr x0` target formed by a bounded AUIPC/ADDI or
+/// LUI/ADDI sequence in the same basic block.
+fn resolve_riscv_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    if crate::multiarch::decode_info(bin, jump_addr)?.flow != Flow::IndirectJump { return None; }
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    let parts: Vec<&str> = jump.ops.split(',').map(str::trim).collect();
+    let (mut wanted, jump_offset) = match jump.mnemonic.as_str() {
+        "jr" | "c.jr" => (parts.first()?.to_string(), 0),
+        "jalr" if parts.len() >= 3 && matches!(parts[0], "zero" | "x0") => (parts[1].to_string(), parse_riscv_signed(parts[2])?),
+        "jalr" if parts.len() == 2 && matches!(parts[0], "zero" | "x0") => {
+            let (immediate, base) = parts[1].split_once('(')?;
+            (base.trim_end_matches(')').to_string(), parse_riscv_signed(immediate)?)
+        }
+        _ => return None,
+    };
+    if matches!(wanted.as_str(), "zero" | "x0" | "ra" | "x1") { return None; }
+    let mut offset = jump_offset;
+    let add_address = |base: u64, delta: i64| {
+        if bin.arch == Arch::RiscV32 {
+            Some((base as u32).wrapping_add(delta as i32 as u32) as u64)
+        } else {
+            base.checked_add_signed(delta)
+        }
+    };
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let ops: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        let Some(destination) = ops.first() else { continue };
+        if *destination != wanted.as_str() { continue; }
+        match instruction.mnemonic.as_str() {
+            "auipc" | "lui" => {
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let upper = (word & 0xffff_f000) as i32 as i64;
+                let base = if instruction.mnemonic == "auipc" { add_address(address, upper)? } else if bin.arch == Arch::RiscV32 { upper as u32 as u64 } else { upper as u64 };
+                return add_address(base, offset).map(|target| target & !1);
+            }
+            "addi" if ops.len() >= 3 => {
+                offset = offset.checked_add(parse_riscv_signed(ops[2])?)?;
+                wanted = ops[1].to_string();
+            }
+            "mv" if ops.len() >= 2 => wanted = ops[1].to_string(),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolve a PowerPC `bctr` whose CTR value comes from a bounded lis/addi
+/// (or lis/ori) sequence in the same basic block.
+fn resolve_ppc_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&branch_addr, preceding) = block.insns.split_last()?;
+    if crate::multiarch::decode_info(bin, branch_addr)?.flow != Flow::IndirectJump
+        || crate::multiarch::one(bin, branch_addr)?.mnemonic != "bctr"
+    {
+        return None;
+    }
+    let mut wanted: Option<String> = None;
+    let mut offset = 0i64;
+    let mut used_ori = false;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let ops: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        if wanted.is_none() {
+            if instruction.mnemonic == "mtctr" { wanted = Some(ops.first()?.to_string()); }
+            continue;
+        }
+        let target_reg = wanted.as_deref()?.to_string();
+        let Some(destination) = ops.first() else { continue };
+        if *destination != target_reg.as_str() { continue; }
+        match instruction.mnemonic.as_str() {
+            "lis" | "addis" if ops.len() >= 2 => {
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let high = ((word & 0xffff) as u16 as i16 as i64) << 16;
+                if instruction.mnemonic != "lis" && ops[1] != "r0" {
+                    offset = offset.checked_add(high)?;
+                    wanted = Some(ops[1].to_string());
+                    continue;
+                }
+                let base = high as u64;
+                let base = if bin.arch == Arch::Ppc32 { base as u32 as u64 } else { base };
+                return if bin.arch == Arch::Ppc32 {
+                    Some((base as u32).wrapping_add(offset as i32 as u32) as u64)
+                } else {
+                    base.checked_add_signed(offset)
+                };
+            }
+            "addi" if ops.len() >= 3 => {
+                if used_ori { return None; }
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let immediate = (word as u16 as i16) as i64;
+                offset = offset.checked_add(immediate)?;
+                if ops[1] == "r0" {
+                    return if bin.arch == Arch::Ppc32 {
+                        Some((offset as i32 as u32) as u64)
+                    } else {
+                        Some(offset as u64)
+                    };
+                }
+                wanted = Some(ops[1].to_string());
+            }
+            "ori" if ops.len() >= 3 && ops[1] == target_reg.as_str() => {
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let immediate = (word as u16) as i64;
+                if offset & 0xffff != 0 { return None; }
+                offset |= immediate;
+                used_ori = true;
+            }
+            "mr" if ops.len() >= 2 => wanted = Some(ops[1].to_string()),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn itanium_type_name(symbol: &str) -> Option<String> {
@@ -468,6 +827,77 @@ fn arm64_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
 fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u64) -> Vec<u64> {
     let Some(raw) = crate::multiarch::one(bin, at) else { return vec![] };
     let raw_ops = raw.ops.to_ascii_lowercase();
+    // Thumb-2 also dispatches through a register-indexed `ldr pc` table whose
+    // base was materialized by ADR/ADD/SUB or loaded through a literal pool.
+    if raw.mnemonic.starts_with("ldr") && raw_ops.starts_with("pc,") && raw_ops.contains("lsl #2") && !raw_ops.contains("[pc,") {
+        let parse = |s: &str| -> Option<u64> {
+            let s = s.trim().trim_start_matches('#');
+            s.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| s.parse().ok())
+        };
+        let mut bound = None;
+        for (&addr, _) in insns.range(..at).rev().take(24) {
+            let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
+            if prev.mnemonic == "cmp" {
+                bound = prev.ops.rsplit(',').next().and_then(parse).map(|value| value.saturating_add(1));
+                break;
+            }
+        }
+        let base_register = raw_ops.split('[').nth(1).and_then(|s| s.split(',').next()).unwrap_or("").trim();
+        let mut table = None;
+        let mut movt_high = None;
+        for (&addr, _) in insns.range(..at).rev().take(24) {
+            let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
+            let operands = prev.ops.to_ascii_lowercase().split(", ").map(str::to_owned).collect::<Vec<_>>();
+            if operands.first().is_none_or(|dst| dst.trim() != base_register) { continue; }
+            if matches!(prev.mnemonic.as_str(), "adr" | "adr.w") && operands.len() >= 2 {
+                table = operands[1].trim().trim_start_matches('#').strip_prefix("0x").and_then(|v| u64::from_str_radix(v, 16).ok()).or_else(|| operands[1].trim().trim_start_matches('#').parse().ok());
+            } else if prev.mnemonic == "movt" && operands.len() >= 2 {
+                movt_high = parse(&operands[1]).map(|value| (value & 0xffff) << 16);
+                continue;
+            } else if prev.mnemonic == "movw" && operands.len() >= 2 {
+                table = parse(&operands[1]).map(|value| movt_high.unwrap_or(0) | (value & 0xffff));
+            } else if matches!(prev.mnemonic.as_str(), "add" | "sub") && operands.len() >= 3 && operands[1].trim() == "pc" {
+                if let Some(immediate) = parse(&operands[2]) {
+                    let pc = addr.saturating_add(4) & !3;
+                    table = Some(if prev.mnemonic == "sub" { pc.saturating_sub(immediate) } else { pc.saturating_add(immediate) });
+                }
+            } else if prev.mnemonic.starts_with("ldr") && operands.len() >= 2 && prev.ops.to_ascii_lowercase().contains("[pc") {
+                if let Some(offset) = prev.ops.split('#').nth(1).map(|s| s.trim_end_matches(']')).and_then(parse) {
+                    let literal = (addr.saturating_add(4) & !3).saturating_add(offset);
+                    let bytes = bin.read(literal, 4);
+                    if bytes.len() == 4 {
+                        table = Some(if bin.big_endian { u32::from_be_bytes(bytes.try_into().unwrap()) as u64 } else { u32::from_le_bytes(bytes.try_into().unwrap()) as u64 });
+                    }
+                }
+            }
+            break;
+        }
+        let Some(table) = table else { return vec![] };
+        let bound = bound.unwrap_or(256).clamp(2, 1024) as usize;
+        let valid = |target: u64| {
+            let target = target & !1;
+            bin.is_exec(target) && target.abs_diff(fstart) < 0x40_0000 && decode_info(bin, target).is_some()
+        };
+        let mut entries = Vec::new();
+        for index in 0..bound {
+            let Some(entry) = switch_entry_addr(table, index, 4) else { break };
+            let bytes = bin.read(entry, 4);
+            if bytes.len() != 4 { break; }
+            entries.push(if bin.big_endian { u32::from_be_bytes(bytes.try_into().unwrap()) } else { u32::from_le_bytes(bytes.try_into().unwrap()) });
+        }
+        let absolute = entries.iter().copied().map(|target| target as u64 & !1).take_while(|target| valid(*target)).collect::<Vec<_>>();
+        let targets = if absolute.len() >= 2 { absolute } else {
+            entries.into_iter().map(|entry| {
+                let offset = entry as i32 as i64;
+                let from_table = table.wrapping_add_signed(offset) & !1;
+                if valid(from_table) { Some(from_table) } else {
+                    let from_function = fstart.wrapping_add_signed(offset) & !1;
+                    valid(from_function).then_some(from_function)
+                }
+            }).collect::<Option<Vec<_>>>().unwrap_or_default()
+        };
+        return if targets.iter().collect::<HashSet<_>>().len() >= 2 { targets } else { vec![] };
+    }
     if raw.mnemonic.starts_with("ldr") && raw_ops.starts_with("pc,") && raw_ops.contains("lsl #2") {
         let mut bound = None;
         for (&addr, _) in insns.range(..at).rev().take(20) {
@@ -546,10 +976,54 @@ fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, 
         return if out.iter().collect::<HashSet<_>>().len() >= 2 { out } else { vec![] };
     }
     let width = match raw.mnemonic.as_str() { "tbb" => 1usize, "tbh" => 2, _ => return vec![] };
-    let table_base = if raw.ops.to_ascii_lowercase().contains("pc") { at.saturating_add(4) & !3 } else { return vec![] };
     let parse = |s: &str| -> Option<u64> {
         let s = s.trim().trim_start_matches('#');
         s.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| s.parse().ok())
+    };
+    let operands = raw.ops.to_ascii_lowercase();
+    let memory = operands.split('[').nth(1).and_then(|s| s.split(']').next()).unwrap_or("");
+    let base_register = memory.split(',').next().unwrap_or("").trim();
+    let table_base = if base_register == "pc" {
+        at.saturating_add(4) & !3
+    } else {
+        let mut resolved = None;
+        let mut movt_high = None;
+        for (&addr, _) in insns.range(..at).rev().take(24) {
+            let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
+            let ops = prev.ops.to_ascii_lowercase().split(", ").map(str::to_owned).collect::<Vec<_>>();
+            if ops.first().is_none_or(|dst| dst.trim() != base_register) { continue; }
+            if matches!(prev.mnemonic.as_str(), "adr" | "adr.w") && ops.len() >= 2 {
+                resolved = parse(&ops[1]);
+            } else if prev.mnemonic == "movt" && ops.len() >= 2 {
+                movt_high = parse(&ops[1]).map(|value| (value & 0xffff) << 16);
+                continue;
+            } else if prev.mnemonic == "movw" && ops.len() >= 2 {
+                resolved = parse(&ops[1]).map(|value| movt_high.unwrap_or(0) | (value & 0xffff));
+            } else if prev.mnemonic.starts_with("ldr") && ops.len() >= 2 && prev.ops.to_ascii_lowercase().contains("[pc") {
+                let offset_text = prev.ops.split('#').nth(1).unwrap_or("").trim_end_matches(']').trim();
+                if let Some(literal_offset) = parse(offset_text) {
+                    let literal = (addr.saturating_add(4) & !3).saturating_add(literal_offset);
+                    let bytes = bin.read(literal, 4);
+                    if bytes.len() == 4 {
+                        resolved = Some(if bin.big_endian {
+                            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64
+                        } else {
+                            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64
+                        });
+                    }
+                }
+            } else if matches!(prev.mnemonic.as_str(), "add" | "sub")
+                && ops.len() >= 3 && ops[1].trim() == "pc"
+            {
+                let pc = addr.saturating_add(4) & !3;
+                if let Some(immediate) = parse(&ops[2]) {
+                    resolved = Some(if prev.mnemonic == "sub" { pc.saturating_sub(immediate) } else { pc.saturating_add(immediate) });
+                }
+            }
+            break;
+        }
+        let Some(table) = resolved else { return vec![] };
+        table
     };
     let mut bound = None;
     for (&addr, _) in insns.range(..at).rev().take(20) {
@@ -592,8 +1066,16 @@ fn arm32_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
         let count = bound.unwrap_or(256).clamp(2, 1024) as usize;
         let mut out = Vec::new();
         for k in 0..count {
-            let target = at.saturating_add(8).saturating_add((k * 4) as u64);
-            if !bin.is_exec(target) || target.abs_diff(fstart) >= 0x40_0000 || decode_info(bin, target).is_none() { break; }
+            let slot = at.saturating_add(8).saturating_add((k * 4) as u64);
+            if !bin.is_exec(slot) || slot.abs_diff(fstart) >= 0x40_0000 || decode_info(bin, slot).is_none() { break; }
+            // `add pc, pc, index, lsl #2` indexes inline ARM instructions.
+            // Compilers commonly place one unconditional `b case` in each
+            // slot; expose the real case block instead of the trampoline.
+            let target = insns.get(&slot)
+                .filter(|insn| insn.flow == Flow::Jump && insn.target != 0)
+                .map(|insn| insn.target)
+                .filter(|target| bin.is_exec(*target) && target.abs_diff(fstart) < 0x40_0000 && decode_info(bin, *target).is_some())
+                .unwrap_or(slot);
             out.push(target);
         }
         return if out.iter().collect::<HashSet<_>>().len() >= 2 { out } else { vec![] };
@@ -619,20 +1101,42 @@ fn arm32_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
     } else {
         let mem = ops.split('[').nth(1).and_then(|s| s.split(',').next()).unwrap_or("").trim();
         let mut found = None;
+        let mut movt_high = None;
         for (&addr, _) in insns.range(..at).rev().take(24) {
             let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
             let lower = prev.ops.to_ascii_lowercase();
-            let p = lower.split(", ").map(str::trim).collect::<Vec<_>>();
-            if matches!(prev.mnemonic.as_str(), "add" | "sub") && p.len() >= 3 && p[0] == mem && p[1] == "pc" {
-                let imm = p[2].trim_start_matches('#');
+            let p = lower.split(", ").map(str::to_owned).collect::<Vec<_>>();
+            if p.first().is_none_or(|dst| dst.trim() != mem) { continue; }
+            let parse = |s: &str| -> Option<u64> {
+                let s = s.trim().trim_start_matches('#');
+                s.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| s.parse().ok())
+            };
+            if matches!(prev.mnemonic.as_str(), "adr" | "adr.w") && p.len() >= 2 {
+                found = parse(&p[1]);
+            } else if prev.mnemonic == "movt" && p.len() >= 2 {
+                movt_high = parse(&p[1]).map(|value| (value & 0xffff) << 16);
+                continue;
+            } else if prev.mnemonic == "movw" && p.len() >= 2 {
+                found = parse(&p[1]).map(|value| movt_high.unwrap_or(0) | (value & 0xffff));
+            } else if matches!(prev.mnemonic.as_str(), "add" | "sub") && p.len() >= 3 && p[1].trim() == "pc" {
+                let imm = p[2].trim().trim_start_matches('#');
                 let (negative, digits) = imm.strip_prefix('-').map_or((false, imm), |digits| (true, digits));
-                let value = digits.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| digits.parse().ok());
-                if let Some(v) = value {
+                if let Some(v) = parse(digits) {
                     let base = addr.saturating_add(8);
                     found = Some(if negative || prev.mnemonic == "sub" { base.saturating_sub(v) } else { base.saturating_add(v) });
-                    break;
+                }
+            } else if prev.mnemonic.starts_with("ldr") && p.len() >= 2 && lower.contains("[pc") {
+                let immediate = lower.split('#').nth(1).unwrap_or("").trim_end_matches(']').trim();
+                let (negative, digits) = immediate.strip_prefix('-').map_or((false, immediate), |digits| (true, digits));
+                if let Some(offset) = parse(digits) {
+                    let literal = if negative { addr.saturating_add(8).saturating_sub(offset) } else { addr.saturating_add(8).saturating_add(offset) };
+                    let bytes = bin.read(literal, 4);
+                    if bytes.len() == 4 {
+                        found = Some(if bin.big_endian { u32::from_be_bytes(bytes.try_into().unwrap()) as u64 } else { u32::from_le_bytes(bytes.try_into().unwrap()) as u64 });
+                    }
                 }
             }
+            break;
         }
         let Some(table) = found else { return vec![] };
         table
@@ -910,12 +1414,41 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
     let ptr = (bin.bitness() / 8) as usize;
     let mut table = 0u64;
     let mut rel = false;
+    let mut entry_width = ptr;
     let mut bound: Option<u64> = None;
     if jmp.op0_kind() == OpKind::Memory {
-        if jmp.memory_index() == Register::None || jmp.memory_base() != Register::None {
+        if jmp.memory_index() == Register::None {
             return vec![];
         }
-        table = jmp.memory_displacement64();
+        entry_width = jmp.memory_index_scale() as usize;
+        if !matches!(entry_width, 4 | 8) { return vec![]; }
+        let displacement = jmp.memory_displacement64() as i64;
+        table = if jmp.memory_base() == Register::None {
+            jmp.memory_displacement64()
+        } else if jmp.is_ip_rel_memory_operand() {
+            jmp.ip_rel_memory_address()
+        } else {
+            let base = jmp.memory_base().full_register();
+            let mut resolved = None;
+            for (&previous, _) in insns.range(..at).rev().take(16) {
+                let Some((setup, _)) = decode_at(bin, previous) else { continue };
+                if setup.op0_kind() != OpKind::Register || setup.op0_register().full_register() != base { continue; }
+                if setup.mnemonic() == Mnemonic::Lea && setup.op1_kind() == OpKind::Memory && setup.is_ip_rel_memory_operand() {
+                    resolved = Some(setup.ip_rel_memory_address());
+                } else if setup.mnemonic() == Mnemonic::Mov {
+                    resolved = match setup.op1_kind() {
+                        OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 => Some(setup.immediate(1)),
+                        OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 => Some(setup.immediate(1)),
+                        OpKind::Immediate64 => Some(setup.immediate64()),
+                        _ => None,
+                    };
+                }
+                break;
+            }
+            let Some(base) = resolved else { return vec![] };
+            let Some(base) = base.checked_add_signed(displacement) else { return vec![] };
+            base
+        };
     } else {
         let mut seen_idx_load = false;
         let mut prev: Vec<u64> = insns.range(..at).rev().take(16).map(|(a, _)| *a).collect();
@@ -961,7 +1494,7 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
     let count = switch_count(bound);
     let mut out: Vec<u64> = vec![];
     for k in 0..count {
-        let Some(entry_addr) = switch_entry_addr(table, k, if rel { 4 } else { ptr as usize }) else { break };
+        let Some(entry_addr) = switch_entry_addr(table, k, if rel { 4 } else { entry_width }) else { break };
         let t = if rel {
             let b = bin.read(entry_addr, 4);
             if b.len() < 4 {
@@ -972,11 +1505,11 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
             let Some(target) = target else { break };
             target
         } else {
-            let b = bin.read(entry_addr, ptr);
-            if b.len() < ptr {
+            let b = bin.read(entry_addr, entry_width);
+            if b.len() < entry_width {
                 break;
             }
-            if ptr == 8 { u64::from_le_bytes(b.try_into().unwrap()) } else { u32::from_le_bytes(b.try_into().unwrap()) as u64 }
+            if entry_width == 8 { u64::from_le_bytes(b.try_into().unwrap()) } else { u32::from_le_bytes(b.try_into().unwrap()) as u64 }
         };
         let near = t.abs_diff(fstart) < 0x40_0000;
         if !bin.is_exec(t) || !near || decode_info(bin, t).is_none() {
@@ -1341,7 +1874,6 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let mut local: BTreeSet<u64> = BTreeSet::new();
             let mut work = vec![fstart];
             let mut calls = vec![];
-            let mut local_noreturn = false;
             let mut leaders: BTreeSet<u64> = BTreeSet::new();
             leaders.insert(fstart);
             while let Some(mut a) = work.pop() {
@@ -1447,7 +1979,6 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                                 callee_name(t, &dec_only).map(|n| is_noreturn_name(&n) || bin.debug_noreturn.iter().any(|p| p == &n)).unwrap_or(false)
                             });
                             if nr {
-                                local_noreturn = true;
                                 break;
                             }
                             a = next;
@@ -1457,7 +1988,6 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                                 if let Some(ix) = import_slot.get(&info.mem) {
                                     calls.push(bin.imports[*ix].slot);
                                     if is_noreturn_name(&bin.imports[*ix].name) {
-                                        local_noreturn = true;
                                         break;
                                     }
                                 }
@@ -1543,12 +2073,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 FuncKind::Normal
             };
             let end = addrs.iter().map(|a| a.saturating_add(insns[a].len as u64)).max().unwrap_or(fstart);
-            // A function whose final decoded instruction is an architectural
-            // stop/trap cannot return to its caller, even when it is stripped
-            // and has no recognizable symbol or prototype.
-            let terminates = addrs.iter().filter_map(|a| insns.get(a).map(|i| (a, i))).max_by_key(|(a, _)| *a)
-                .map(|(_, i)| i.flow == Flow::Stop).unwrap_or(false);
-            let noreturn = terminates || local_noreturn || callee_name(fstart, &dec_only).map(|n| is_noreturn_name(&n) || bin.debug_noreturn.iter().any(|p| p == &n)).unwrap_or(false);
+            let noreturn = callee_name(fstart, &dec_only).map(|n| is_noreturn_name(&n) || bin.debug_noreturn.iter().any(|p| p == &n)).unwrap_or(false);
             calls.sort();
             calls.dedup();
             functions.insert(
@@ -1625,7 +2150,12 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
 
     // ---- cross references ----
     let mut xrefs_to: HashMap<u64, Vec<Xref>> = HashMap::new();
-    propagate_noreturn(&mut functions);
+    let mut external_noreturn: HashSet<u64> = sym_at.iter()
+        .filter_map(|(&address, name)| (is_noreturn_name(name) || bin.debug_noreturn.iter().any(|known| known.as_str() == *name)).then_some(address))
+        .collect();
+    external_noreturn.extend(bin.imports.iter().filter_map(|import|
+        (is_noreturn_name(&import.name) || bin.debug_noreturn.iter().any(|known| known == &import.name)).then_some(import.slot)));
+    propagate_noreturn(&mut functions, &insns, &external_noreturn);
     let mut data_size: HashMap<u64, u8> = HashMap::new();
     let pointer_width = (bin.bitness() / 8) as u8;
     for (address, ty) in &bin.debug_data_types {
@@ -1847,6 +2377,32 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 tail_calls.push((addr, insn.target));
             }
         }
+        for block in &f.blocks {
+            let Some(&addr) = block.insns.last() else { continue };
+            let target = if bin.arch.is_x86() {
+                resolve_x86_indirect_tail_target(bin, block, &import_slot)
+            } else if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) {
+                resolve_arm_indirect_tail_target(bin, block, &import_slot)
+            } else if bin.arch == Arch::Arm64 {
+                resolve_arm64_indirect_tail_target(bin, block)
+            } else if matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) {
+                resolve_riscv_indirect_tail_target(bin, block)
+            } else if matches!(bin.arch, Arch::Ppc32 | Arch::Ppc64) {
+                resolve_ppc_indirect_tail_target(bin, block)
+            } else {
+                None
+            };
+            let Some(target) = target else { continue };
+            let known_code = function_starts.contains(&target) || (sym_at.contains_key(&target) && bin.is_exec(target));
+            if target == f.start || !(known_code || import_slot.contains_key(&target)) {
+                continue;
+            }
+            if !f.calls.contains(&target) {
+                f.calls.push(target);
+                f.calls.sort_unstable();
+            }
+            tail_calls.push((addr, target));
+        }
         let padding = |addr: u64| {
             let Some((decoded, _)) = decode_at(bin, addr) else { return false };
             matches!(decoded.mnemonic(), Mnemonic::Nop | Mnemonic::Endbr32 | Mnemonic::Endbr64)
@@ -1932,7 +2488,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         v.sort_by_key(|x| x.from);
         v.dedup_by(|a, b| a.from == b.from && a.kind == b.kind);
     }
-    propagate_noreturn(&mut functions);
+    propagate_noreturn(&mut functions, &insns, &external_noreturn);
 
     // ---- names ----
     let mut names: HashMap<u64, (String, NameKind)> = HashMap::new();
@@ -2378,10 +2934,14 @@ mod tests {
     fn propagates_noreturn_through_wrapper_calls() {
         let mut functions = BTreeMap::from([
             (0x1000, Function { start: 0x1000, end: 0x1001, blocks: vec![], insn_count: 1, kind: FuncKind::Normal, noreturn: true, calls: vec![], has_symbol: true, thunk_target: None }),
-            (0x2000, Function { start: 0x2000, end: 0x2001, blocks: vec![], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x1000], has_symbol: true, thunk_target: None }),
-            (0x3000, Function { start: 0x3000, end: 0x3001, blocks: vec![], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x2000], has_symbol: true, thunk_target: None }),
+            (0x2000, Function { start: 0x2000, end: 0x2001, blocks: vec![Block { start: 0x2000, end: 0x2001, insns: vec![0x2000], succs: vec![] }], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x1000], has_symbol: true, thunk_target: None }),
+            (0x3000, Function { start: 0x3000, end: 0x3001, blocks: vec![Block { start: 0x3000, end: 0x3001, insns: vec![0x3000], succs: vec![] }], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x2000], has_symbol: true, thunk_target: None }),
         ]);
-        propagate_noreturn(&mut functions);
+        let insns = BTreeMap::from([
+            (0x2000, Insn { len: 1, flow: Flow::Call, target: 0x1000, mem: 0, mem_size: 0, imm: 0, is_lea: false, is_write: false }),
+            (0x3000, Insn { len: 1, flow: Flow::Call, target: 0x2000, mem: 0, mem_size: 0, imm: 0, is_lea: false, is_write: false }),
+        ]);
+        propagate_noreturn(&mut functions, &insns, &HashSet::new());
         assert!(functions[&0x2000].noreturn);
         assert!(functions[&0x3000].noreturn);
     }

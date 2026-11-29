@@ -143,6 +143,9 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     if let Some(c) = has("Process control") {
         out.push(ThreatSignal { severity: 2, name: "Process signaling or termination".into(), evidence: format!("imports: {}; runtime call correlation can show whether these APIs were observed", c.apis.join(", ")) });
     }
+    if let Some(c) = has("Process status queries") {
+        out.push(ThreatSignal { severity: 1, name: "Process or thread status inspection".into(), evidence: format!("imports: {}; runtime call correlation can show whether these status queries were observed", c.apis.join(", ")) });
+    }
     if let Some(c) = has("File downloads") {
         out.push(ThreatSignal { severity: 2, name: "File download capability".into(), evidence: format!("imports: {}; review correlated network and file activity", c.apis.join(", ")) });
     }
@@ -626,8 +629,9 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "CFNetwork", "NSURLSession", "NSURLConnection", "send", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
     ("Files", &["CreateFile", "ReadFile", "WriteFile", "DeleteFile", "FindFirstFile", "CopyFile", "MoveFile", "fopen", "fread", "fwrite", "unlink", "unlinkat", "opendir", "readdir", "stat", "NSFileManager", "open", "openat", "rename", "renameat", "renameat2", "copy_file_range", "splice", "mkdir", "shm_open", "shm_unlink", "fallocate", "ftruncate"]),
     ("Data removal", &["DeleteFile", "RemoveDirectory", "SHFileOperation", "unlink", "unlinkat", "remove", "rmdir", "truncate", "ftruncate", "SetEndOfFile"]),
-    ("Processes", &["CreateProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "posix_spawn", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess"]),
+    ("Processes", &["CreateProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "posix_spawn", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess", "QueryFullProcessImageName", "GetProcessImageFileName"]),
     ("Process and thread enumeration", &["CreateToolhelp32Snapshot", "Process32First", "Process32Next", "Thread32First", "Thread32Next", "Module32First", "Module32Next", "EnumProcesses", "EnumProcessModules", "GetModuleBaseName", "GetModuleFileNameEx"]),
+    ("Process status queries", &["GetExitCodeProcess", "GetExitCodeThread"]),
     ("System information queries", &["NtQuerySystemInformation", "ZwQuerySystemInformation"]),
     ("Process control", &["TerminateProcess", "task_terminate", "NtSuspendProcess", "ZwSuspendProcess", "NtResumeProcess", "ZwResumeProcess", "OpenThread", "SuspendThread", "ResumeThread", "kill", "killpg", "tgkill", "pidfd_send_signal"]),
     ("File downloads", &["URLDownloadToFile", "URLDownloadToCacheFile", "InternetReadFile", "WinHttpReadData", "URLSessionDownloadTask"]),
@@ -639,8 +643,8 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Memory tricks", &["VirtualAlloc", "VirtualProtect", "WriteProcessMemory", "ReadProcessMemory", "NtReadVirtualMemory", "ZwReadVirtualMemory", "NtQueryVirtualMemory", "ZwQueryVirtualMemory", "CreateRemoteThread", "NtUnmapViewOfSection", "mprotect", "mmap", "mremap", "madvise", "mlock", "munlock", "ptrace", "task_for_pid", "mach_vm_"]),
     ("Shared and anonymous memory APIs", &["memfd_create", "memfd_secret", "shm_open", "shmget", "shmat"]),
     ("Sandbox and syscall policy", &["seccomp", "prctl", "landlock_", "pledge", "unveil"]),
-    ("Process injection primitives", &["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "NtProtectVirtualMemory", "ZwProtectVirtualMemory", "NtMapViewOfSection", "ZwMapViewOfSection", "process_vm_writev", "mach_vm_write", "mach_vm_allocate", "mach_vm_map", "mach_vm_protect", "task_write_for_pid", "VirtualAllocEx", "CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "SetThreadContext", "NtSetContextThread", "ZwSetContextThread", "thread_create_running", "thread_set_state", "ptrace"]),
-    ("Anti-debugging", &["IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "OutputDebugString", "ptrace", "sysctl", "PT_DENY_ATTACH"]),
+    ("Process injection primitives", &["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "NtProtectVirtualMemory", "ZwProtectVirtualMemory", "NtMapViewOfSection", "ZwMapViewOfSection", "NtUnmapViewOfSection", "ZwUnmapViewOfSection", "process_vm_writev", "mach_vm_write", "mach_vm_allocate", "mach_vm_map", "mach_vm_protect", "task_write_for_pid", "VirtualAllocEx", "CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "SetThreadContext", "NtSetContextThread", "ZwSetContextThread", "ResumeThread", "NtResumeThread", "ZwResumeThread", "NtAlertResumeThread", "thread_create_running", "thread_set_state", "ptrace"]),
+    ("Anti-debugging", &["IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "NtQueryInformationThread", "OutputDebugString", "ptrace", "sysctl", "PT_DENY_ATTACH"]),
     ("Loads code at run time", &["LoadLibrary", "GetProcAddress", "LdrLoadDll", "dlopen", "dlsym", "NSBundle", "CFBundle", "fexecve"]),
     ("Windows & UI", &["CreateWindow", "MessageBox", "DialogBox", "RegisterClass", "GetMessage", "DispatchMessage", "NSWindow", "NSApplication", "NSView", "UIApplication", "gtk_", "SDL_", "glfw", "QApplication"]),
     ("Keyboard & screen capture", &["SetWindowsHookEx", "GetAsyncKeyState", "GetKeyState", "GetDC", "BitBlt", "CGEventTap", "CGWindowListCreateImage", "CGDisplayCreateImage"]),
@@ -667,9 +671,9 @@ fn capabilities(names: &[&str]) -> Vec<Capability> {
             }
         }
         if *cat == "Process injection primitives" {
-            let writes_memory = hit.iter().any(|api| ["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "NtProtectVirtualMemory", "ZwProtectVirtualMemory", "NtMapViewOfSection", "ZwMapViewOfSection", "process_vm_writev", "mach_vm_write", "mach_vm_allocate", "mach_vm_map", "mach_vm_protect", "task_write_for_pid", "VirtualAllocEx"].iter().any(|prefix| api.contains(prefix)));
-            let controls_remote_thread = hit.iter().any(|api| ["CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "SetThreadContext", "NtSetContextThread", "ZwSetContextThread", "thread_create_running", "thread_set_state", "ptrace"].iter().any(|prefix| api.contains(prefix)));
-            if !writes_memory || !controls_remote_thread { continue; }
+            let manipulates_remote_memory = hit.iter().any(|api| ["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "NtProtectVirtualMemory", "ZwProtectVirtualMemory", "NtMapViewOfSection", "ZwMapViewOfSection", "NtUnmapViewOfSection", "ZwUnmapViewOfSection", "process_vm_writev", "mach_vm_write", "mach_vm_allocate", "mach_vm_map", "mach_vm_protect", "task_write_for_pid", "VirtualAllocEx"].iter().any(|prefix| api.contains(prefix)));
+            let controls_remote_thread = hit.iter().any(|api| ["CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "SetThreadContext", "NtSetContextThread", "ZwSetContextThread", "ResumeThread", "NtResumeThread", "ZwResumeThread", "NtAlertResumeThread", "thread_create_running", "thread_set_state", "ptrace"].iter().any(|prefix| api.contains(prefix)));
+            if !manipulates_remote_memory || !controls_remote_thread { continue; }
         }
         if !hit.is_empty() {
             hit.truncate(12);
