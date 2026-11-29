@@ -1,6 +1,10 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.540 — Fourier** adds C integer promotions for unary expressions, 128-bit arithmetic type recovery, enum-range classification, and fixed-width Windows/POSIX scalar support across decompiler inference, prototypes, layouts, and bitfields. GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `a17ded76e306d54e02e8440dfcfb88ac978ee45c6f87f4665b9bfb431ec8e78a`. No local app build or installation was performed. The latest complete source audit remains the 0.6.539 estimate of 45.6% weighted IDA Pro capability (uncertainty range 42–49%); 0.6.540 has not yet been rescored and the 50% goal remains unmet.
+Published update: **Lens 0.6.541 — Fourier** recovers typed array subscripts from scaled pointer arithmetic and aligned constant byte displacements. GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `7fe1dae7cc852623f76218e38f29e507408c162931aaef176e51a11927a41a1c`. No local app build or installation was performed. The latest complete source audit remains the 0.6.539 estimate of 45.6% weighted IDA Pro capability (uncertainty range 42–49%); 0.6.540 and 0.6.541 have not yet been rescored, and the 50% goal remains unmet.
+
+## Published release: 0.6.541 — Fourier
+
+Pseudocode recovers array subscripts from flattened pointer arithmetic, including scaled and shifted indexes, byte-array indexes, positive or negative aligned constant displacements, descending indexes, and element strides larger than 255 bytes. It requires a known pointee size and falls back to explicit dereferences for ambiguous or unaligned expressions. GitHub Actions passed all release gates. Artifact SHA-256: `7fe1dae7cc852623f76218e38f29e507408c162931aaef176e51a11927a41a1c`. No local app build or installation was performed. The latest complete parity estimate remains 45.6% through 0.6.539; 0.6.540–0.6.541 await re-scoring.
 
 ## Published release: 0.6.540 — Fourier
 
@@ -37,7 +41,7 @@ The 50% parity target remains unmet. A source review of 0.6.539 estimates 45.6% 
 
 Published 0.6.540 includes C integer promotions for unary operations; signed and unsigned 128-bit expression recovery; enum arithmetic classes selected from declared value ranges; and fixed-width Windows/POSIX aliases carried through decompiler arithmetic, prototypes, record layouts, and integer bitfields. The 50% parity goal remains open.
 
-Work in progress for 0.6.541: recover array indexes from nested pointer arithmetic, scaled variables, and aligned byte displacements. The latest published release remains 0.6.540 while GitHub CI validates this candidate.
+Published 0.6.541 recovers array indexes from nested pointer arithmetic, scaled variables, and aligned byte displacements, while keeping ambiguous and unaligned cases as explicit dereferences.
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
@@ -934,7 +938,7 @@ The score rises from the 0.6.529 review because 0.6.530–0.6.539 add concrete p
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current published work: 0.6.540 extends integer and enum type recovery plus platform scalar coverage. Candidate 0.6.541 works on typed array-index recovery from pointer arithmetic. The latest complete source audit remains 45.6% weighted parity through 0.6.539; re-score later versions during the next full audit. The 50% target is still open.
+Current published work: 0.6.540 extends integer and enum type recovery plus platform scalar coverage. 0.6.541 adds typed array-index recovery from pointer arithmetic. The latest complete source audit remains 45.6% weighted parity through 0.6.539; re-score later versions during the next full audit. The 50% target is still open.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 
