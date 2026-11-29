@@ -751,6 +751,16 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         ["urldownloadtofile", "urldownloadtocachefile", "internetreadfile", "winhttpreaddata", "urlsessiondownloadtask", "recv", "recvfrom", "recvmsg", "curl_easy_perform", "cfreadstreamread", "ssl_read", "ssl_read_ex", "ssl_write", "ssl_write_ex"]
             .iter().any(|api| has_api_variant(&name, api))
     };
+    let is_process_discovery = |name: &str| {
+        let name = api_basename(name);
+        ["createtoolhelp32snapshot", "process32first", "process32next", "enumprocesses", "enumprocessmodules", "ntquerysysteminformation", "queryfullprocessimagename", "getprocessimagefilename"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_targeted_process_control = |name: &str| {
+        let name = api_basename(name);
+        ["openprocess", "ntopenprocess", "terminateprocess", "ntterminateprocess", "writeprocessmemory", "ntwritevirtualmemory", "process_vm_writev", "createremotethread", "ntcreatethreadex", "queueuserapc", "ntqueueapcthread", "task_for_pid"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
     let is_file_write = |name: &str| {
         let name = api_basename(name);
         ["writefile", "writefileex", "ntwritefile", "zwwritefile", "fwrite", "fwrite_unlocked", "write", "pwrite", "pwrite64", "writev", "pwritev", "pwritev2"]
@@ -886,6 +896,31 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![network.4.clone(), execution.4.clone()],
+        });
+    }
+    // Process enumeration followed by an operation against another process is
+    // useful behavior context. The ordering is a heuristic and does not prove
+    // that the same PID was selected or that the control API succeeded.
+    for (control_index, control) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_targeted_process_control(&control.4) { continue; }
+        let start = control_index.saturating_sub(32);
+        let Some(discovery_index) = calls[start..control_index]
+            .iter()
+            .rposition(|call| is_process_discovery(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let discovery = &calls[discovery_index];
+        if control.0.saturating_sub(discovery.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_process_discovery_then_targeted_control",
+            first_step: discovery.0,
+            last_step: control.0,
+            first_pc: discovery.2,
+            last_pc: control.2,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![discovery.4.clone(), control.4.clone()],
         });
     }
     sequences
