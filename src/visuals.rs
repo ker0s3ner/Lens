@@ -8,16 +8,20 @@ use crate::detect::Detection;
 use crate::loader::Binary;
 use crate::theme::Palette;
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 
 const CALL_GRAPH_MAX_NODES: usize = 120;
 const CALL_GRAPH_MAX_NEIGHBORS: usize = 24;
-const CALL_GRAPH_MAX_EDGES: usize = 2048;
+const CALL_GRAPH_MAX_EDGES: usize = 768;
 const CALL_GRAPH_MAX_CALLEE_TARGETS: usize = CALL_GRAPH_MAX_NEIGHBORS * 8;
 const CALL_GRAPH_MAX_SWITCH_TABLES_PER_FUNCTION: usize = 128;
 const CALL_GRAPH_MAX_SYMBOL_BYTES: usize = 4096;
+const CALL_GRAPH_NODE_WIDTH: f32 = 214.0;
+const CALL_GRAPH_NODE_HEIGHT: f32 = 40.0;
+const CALL_GRAPH_LAYER_SPACING: f32 = 280.0;
+const CALL_GRAPH_SIMPLE_EDGE_ZOOM: f32 = 0.55;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -96,7 +100,7 @@ pub struct VisState {
     pub cg_zoom: f32,
     pub cg_depth: usize,
     pub cg_for: u64,
-    pub cg_cache: Option<(u64, usize, u64, Vec<CNode>, Vec<(usize, usize)>, bool, bool)>,
+    pub cg_cache: Option<(u64, usize, u64, Vec<CNode>, Vec<CGraphEdge>, bool, bool)>,
     pub map_mode: u8,
     pub map_pan: Vec2,
     pub map_zoom: f32,
@@ -844,8 +848,8 @@ impl LensApp {
         if !vis.cg_pan.x.is_finite() || !vis.cg_pan.y.is_finite() { vis.cg_pan = Vec2::ZERO; }
         let z = vis.cg_zoom;
         let origin = area.center() + vis.cg_pan;
-        let (nw, nh) = (214.0f32, 40.0f32);
-        let rect_of = |n: &CNode| Rect::from_min_size(origin + vec2(n.layer as f32 * 280.0 - nw / 2.0, n.y - nh / 2.0) * z, vec2(nw, nh) * z);
+        let (nw, nh) = (CALL_GRAPH_NODE_WIDTH, CALL_GRAPH_NODE_HEIGHT);
+        let rect_of = |n: &CNode| Rect::from_min_size(origin + vec2(n.layer as f32 * CALL_GRAPH_LAYER_SPACING - nw / 2.0, n.y - nh / 2.0) * z, vec2(nw, nh) * z);
         let hover = resp.hover_pos();
         // Node transforms are shared by hit testing, edge clipping, and painting.
         // Compute them once per frame instead of repeating the same geometry for
@@ -857,18 +861,19 @@ impl LensApp {
         // outside the viewport; this keeps panning/zooming responsive.
         let edge_view = area.expand(8.0 * z.max(1.0));
         // edges
-        for (a, b) in edges {
-            if *a >= nodes.len() || *b >= nodes.len() { continue; }
-            let (ra, rb) = (node_rects[*a], node_rects[*b]);
-            let (s, e) = (pos2(ra.right(), ra.center().y), pos2(rb.left(), rb.center().y));
-            let hot = hovered == Some(*a) || hovered == Some(*b);
+        for edge in edges {
+            if edge.from >= nodes.len() || edge.to >= nodes.len() { continue; }
+            let hot = hovered == Some(edge.from) || hovered == Some(edge.to);
             let col = if hot { p.accent } else { p.faint.gamma_multiply(0.7) };
-            let dx = ((e.x - s.x).abs() * 0.5).max(40.0 * z);
-            let (c1, c2) = (s + vec2(dx, 0.0), e - vec2(dx, 0.0));
-            // A curve can cross the viewport even when both nodes are outside it.
-            let bounds = Rect::from_two_pos(s, e).union(Rect::from_two_pos(c1, c2));
+            let transform = |point: Pos2| origin + point.to_vec2() * z;
+            let bounds = Rect::from_min_max(transform(edge.bounds.min), transform(edge.bounds.max));
             if !bounds.intersects(edge_view) { continue; }
             let edge_stroke = Stroke::new(if hot { 2.0 } else { 1.2 }, col);
+            let [s, c1, c2, e] = edge.points.map(transform);
+            if z < CALL_GRAPH_SIMPLE_EDGE_ZOOM {
+                painter.line_segment([s, e], edge_stroke);
+                continue;
+            }
             painter.add(egui::Shape::CubicBezier(egui::epaint::CubicBezierShape::from_points_stroke(
                 [s, c1, c2, e], false, Color32::TRANSPARENT, edge_stroke,
             )));
@@ -1183,6 +1188,16 @@ pub struct CNode {
     pub noreturn: bool,
 }
 
+/// Cached call-graph curve geometry in graph coordinates. Repaints only apply
+/// pan and zoom, avoiding per-frame curve routing and bounds calculations.
+#[derive(Clone, Copy)]
+pub struct CGraphEdge {
+    pub from: usize,
+    pub to: usize,
+    points: [Pos2; 4],
+    bounds: Rect,
+}
+
 fn callgraph_symbol(l: &Loaded, address: u64) -> String {
     l.name(address).map(|name| {
         // Demanglers and UI text layout should not process unbounded symbol
@@ -1240,7 +1255,7 @@ fn callers_of(l: &Loaded, f: u64) -> (Vec<u64>, bool) {
     (v, truncated)
 }
 
-pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Vec<(usize, usize)>, bool, bool) {
+pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Vec<CGraphEdge>, bool, bool) {
     if !l.an.functions.contains_key(&center) {
         return (Vec::new(), Vec::new(), false, false);
     }
@@ -1307,6 +1322,18 @@ pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Ve
     let mut seen_edges: HashSet<(usize, usize)> = HashSet::with_capacity(CALL_GRAPH_MAX_EDGES);
     let mut addrs: Vec<u64> = Vec::with_capacity(nodes.len());
     addrs.extend(nodes.iter().map(|n| n.addr));
+    // Keep the selected function's immediate callers and callees visible if
+    // a dense neighborhood reaches the edge cap.
+    let center_callees = callees_cache.entry(center).or_insert_with(|| callees_of(l, center)).0.clone();
+    for target in center_callees {
+        if let Some(&to) = idx.get(&target) {
+            if to != 0 && seen_edges.insert((0, to)) { edges.push((0, to)); }
+        }
+    }
+    for (from, node) in nodes.iter().enumerate().filter(|(_, node)| node.layer < 0) {
+        let callees = callees_cache.entry(node.addr).or_insert_with(|| callees_of(l, node.addr)).0.clone();
+        if callees.contains(&center) && seen_edges.insert((from, 0)) { edges.push((from, 0)); }
+    }
     'collect_edges: for (i, a) in addrs.iter().enumerate() {
         for c in callees_cache.entry(*a).or_insert_with(|| callees_of(l, *a)).0.iter() {
             if let Some(&j) = idx.get(c) {
@@ -1357,6 +1384,18 @@ pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Ve
             }
         }
     }
+    let edges = edges.into_iter().map(|(from, to)| {
+        let a = &nodes[from];
+        let b = &nodes[to];
+        let s = pos2(a.layer as f32 * CALL_GRAPH_LAYER_SPACING + CALL_GRAPH_NODE_WIDTH / 2.0, a.y);
+        let e = pos2(b.layer as f32 * CALL_GRAPH_LAYER_SPACING - CALL_GRAPH_NODE_WIDTH / 2.0, b.y);
+        let dx = ((e.x - s.x).abs() * 0.5).max(40.0);
+        let c1 = s + vec2(dx, 0.0);
+        let c2 = e - vec2(dx, 0.0);
+        let bounds = Rect::from_two_pos(s, e)
+            .union(Rect::from_two_pos(c1, c2));
+        CGraphEdge { from, to, points: [s, c1, c2, e], bounds }
+    }).collect();
     (nodes, edges, nodes_truncated, edges_truncated)
 }
 

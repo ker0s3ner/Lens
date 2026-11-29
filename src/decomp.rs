@@ -4038,7 +4038,7 @@ impl Emit<'_> {
         }
 
         self.line(ind, addr, format!("switch ({}) {{", self.fmt.at(expression, 3)));
-        for (position, (block, values)) in cases.iter().enumerate() {
+        for (position, (_, values)) in cases.iter().enumerate() {
             for case_value in values {
                 let label = enum_ty.as_ref()
                     .and_then(|ty| self.enum_constants.get(ty).and_then(|known| known.get(case_value).map(|member| format!("{ty}::{member}"))))
