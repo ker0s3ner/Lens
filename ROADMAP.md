@@ -8,11 +8,19 @@ RISC-V FPR tracking and aliases now flow through scalar arithmetic, fused operat
 
 ## Published release: 0.6.534 — Fourier
 
-This release reads ELF float-ABI flags and uses typed scalar signatures to map parameter, direct-call argument, and return registers. Homogeneous aggregates, stack-passed typed arguments, indirect-call prototype recovery, and a compiler-generated RISC-V validation corpus remain incomplete. GitHub Actions passed all release gates. Artifact SHA-256: `3797ffc01ace9d754437cdaab2d7c80291a0292b816e56a1febbdf0dc629ec1a`. No local app build or installation was performed.
+This release reads ELF float-ABI flags and uses typed scalar signatures to map parameter, direct-call argument, and return registers. Homogeneous aggregates, stack-passed typed arguments, indirect-call prototype recovery, and a compiler-generated RISC-V validation corpus remained incomplete at this release. GitHub Actions passed all release gates. Artifact SHA-256: `3797ffc01ace9d754437cdaab2d7c80291a0292b816e56a1febbdf0dc629ec1a`. No local app build or installation was performed.
 
-## Active work: typed RISC-V stack arguments
+## Published release: 0.6.535 — Fourier
 
-The 0.6.535 candidate tracks SP-relative stack writes in a block and applies typed scalar stack locations to direct calls and incoming stack parameters. Split multi-register scalars, aggregate flattening, stack setup across basic-block boundaries, and indirect prototypes remain unsupported. The candidate is not yet published.
+This release tracks SP-relative stack writes within a basic block, maps supported typed scalar overflow arguments and incoming parameters to aligned stack locations, and preserves prototype argument order across integer, floating-point, and stack locations for direct calls. Split multi-register values, aggregate flattening, stack setup across basic-block boundaries, and indirect-call prototypes remain unsupported. CI passed the release gates; artifact SHA-256: `87060b46b59fbd7cc6b140f7762226e3308115a6b884704e328587b9f0c8ed58`. No local app build or installation was performed.
+
+## Candidate release: 0.6.536 — Fourier
+
+The candidate adds call-site endpoints and ordered, clickable stages to dynamic behavior sequences, exposes captured call completion and return outcomes in JSON and debugger tooltips, and adds a tab-separated evidence handoff. It also keeps unrelated CFG blocks visible when structuring flat jump-table switches and refuses unsupported RISC-V scalar arguments wider than XLEN. The 44.2% score is still based on the 0.6.529 audit; this candidate has not been scored or published. GitHub CI and release publication are pending.
+
+## Active roadmap focus
+
+The 50% parity target remains unmet. The last weighted estimate, 44.2%, was based on the 0.6.529 source review and has not been re-audited for 0.6.530–0.6.535. Next work should prioritize measurable gains in decompiler/type recovery, reliable debugger behavior, processor semantics, and validation on real large binaries rather than treating the recent release count as parity progress.
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
@@ -908,6 +916,8 @@ The release gains reflect bounded tail-call/switch recovery, CFG and type-propag
 5. **Debugger:** deepen LLDB synchronization and reconnect behavior, add broader platform coverage, and investigate hardware trace integration. The 0.6.498 build adds opt-in, static-evidence-ranked behavior API call-site watchpoints for local launches.
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
+
+Current work: 0.6.536 contains the decompiler, debugger-evidence, and RISC-V ABI changes described above. The next implementation queue remains open after candidate verification and release.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 

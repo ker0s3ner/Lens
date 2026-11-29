@@ -46,6 +46,24 @@ fn float_abi_type_width(ty: &str) -> Option<u16> {
     }
 }
 
+fn integer_abi_type_width(ty: &str, word_bytes: u8) -> Option<u16> {
+    let ty = ty.split_whitespace()
+        .filter(|part| !matches!(*part, "const" | "volatile" | "restrict"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if ty.contains('*') { return Some(u16::from(word_bytes) * 8); }
+    match ty.as_str() {
+        "bool" | "_bool" | "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "byte" => Some(8),
+        "short" | "short int" | "signed short" | "signed short int" | "unsigned short" | "unsigned short int" | "int16_t" | "uint16_t" | "wchar_t" | "char16_t" => Some(16),
+        "int" | "signed" | "signed int" | "unsigned" | "unsigned int" | "int32_t" | "uint32_t" | "float" => Some(32),
+        "long" | "long int" | "signed long" | "signed long int" | "unsigned long" | "unsigned long int" | "size_t" | "ssize_t" | "uintptr_t" | "intptr_t" => Some(u16::from(word_bytes) * 8),
+        "long long" | "long long int" | "signed long long" | "signed long long int" | "unsigned long long" | "unsigned long long int" | "int64_t" | "uint64_t" | "double" => Some(64),
+        "long double" | "__int128" | "unsigned __int128" | "int128_t" | "uint128_t" => Some(128),
+        _ => None,
+    }
+}
+
 pub(super) fn float_abi_supports_type(float_abi: u8, ty: &str) -> bool {
     let Some(width) = float_abi_type_width(ty) else { return false; };
     width <= match float_abi & 0x6 { 0x2 => 32, 0x4 => 64, 0x6 => 128, _ => 0 }
@@ -75,6 +93,11 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
         // RV32 (or a register pair on RV64 for quad). This mapper deliberately
         // declines it rather than assigning the whole value to one register.
         if float_width.is_some_and(|width| width > u16::from(abi.word_bytes) * 8) {
+            return None;
+        }
+        if integer_abi_type_width(ty, abi.word_bytes)
+            .is_some_and(|width| width > u16::from(abi.word_bytes) * 8)
+        {
             return None;
         }
         if integer < abi.args.len() {

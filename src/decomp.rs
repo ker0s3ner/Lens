@@ -3603,7 +3603,6 @@ impl Emit<'_> {
             return None;
         };
         if exit_block <= dispatch || cases.iter().any(|(block, _)| *block == exit_block) { return None; }
-        if (dispatch + 1..exit_block).any(|block| !case_blocks.contains(&block)) { return None; }
 
         // External incoming edges change the dispatch semantics. Forward
         // fallthrough from one adjacent case block to the next is preserved.
@@ -3642,7 +3641,11 @@ impl Emit<'_> {
             self.done.insert(*block);
         }
         self.line(ind, addr, "}".into());
-        Some(exit_block)
+        // Do not skip non-case blocks that happen to be laid out between the
+        // dispatch and its continuation. They may be reachable from elsewhere
+        // in the function, so let the enclosing linear walk emit them after
+        // the case blocks (which are now marked done).
+        Some(dispatch + 1)
     }
 
     fn emit_one(&mut self, i: usize, hi: usize, ind: usize, lp: Option<(usize, usize)>) -> usize {

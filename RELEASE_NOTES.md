@@ -1,3 +1,20 @@
+# Lens 0.6.536 — Fourier
+
+- Preserve the existing `first_pc` and `last_pc` sequence fields as callee-entry addresses for consumers of the v1 trace JSON schema.
+- Add separate `first_call_site_pc` and `last_call_site_pc` fields for the actual observed call instructions.
+- Navigate from a behavior-sequence summary to its final call instruction instead of the callee entry.
+- Export every matched sequence stage with its trace step, call-site address, and API name.
+- Keep sequence stage ordering aligned with the observed API call order.
+- Make individual sequence stages clickable in the debugger so analysts can navigate to intermediate evidence.
+- Mark whether each watched sequence API was stepped over, stopped before completion, or has no captured completion event.
+- Show captured API return outcomes in stage tooltips without treating a pre-call stop as a completed action.
+- Include the matching runtime event ID, completion state, return value, and return outcome in per-stage JSON evidence when available.
+- Add a TSV copy action for sequence stages, including stages beyond the eight displayed inline.
+- Structure flat jump-table switches when unrelated reachable blocks appear between the dispatch and the shared continuation, while retaining those blocks in the outer CFG walk.
+- Decline typed RISC-V integer argument layouts wider than XLEN until split-register placement is modeled, avoiding guessed single-register and undersized stack assignments.
+
+Dynamic API correlations remain heuristic; a stopped-before-call event does not establish that the API ran, and a stepped-over result does not establish target identity or malicious intent. This release is built and verified by GitHub Actions; no local app build or installation is performed.
+
 # Lens 0.6.535 — Fourier
 
 - Track SP-relative outgoing stack stores within a basic block for typed RISC-V calls.
