@@ -51,7 +51,7 @@ fn function_pointer_proto(ty: &str) -> Option<crate::protos::Proto> {
     } else {
         let (ret, tail) = t.split_once("(*")?;
         let (name, params) = tail.split_once(')')?;
-        if !name.trim().is_empty() || !params.trim_start().starts_with('(') { return None; }
+        if !name.trim().chars().all(|ch| ch == '*') || !params.trim_start().starts_with('(') { return None; }
         (ret.trim(), params.trim().trim_start_matches('(').trim_end_matches(')'))
     };
     let (mut parsed, _) = crate::protos::parse(&format!("{ret} __indirect({params});"));
@@ -461,6 +461,7 @@ fn call_return_type_with_types(callee: &Ex, types: &HashMap<String, String>, str
             .or_else(|| types.get(&function_return_summary_key(name)).cloned()),
         Ex::Cast(ty, _) => function_pointer_proto_with_aliases(ty, structs).map(|proto| proto.ret),
         Ex::CastOwned(ty, _) => function_pointer_proto_with_aliases(ty, structs).map(|proto| proto.ret),
+        Ex::Deref(inner, _) => call_return_type_with_types(inner, types, structs),
         Ex::Bin("+" | "-", base, _) => call_return_type_with_types(base, types, structs),
         _ => None,
     }).filter(|ret| ret != "void")
@@ -2396,6 +2397,11 @@ impl<'a> Dc<'a> {
             Ex::Var(n) => crate::protos::find(n),
             Ex::Cast(ty, _) => function_pointer_proto(ty),
             Ex::CastOwned(ty, _) => function_pointer_proto(ty),
+            Ex::Deref(inner, _) => match inner.as_ref() {
+                Ex::Cast(ty, _) => function_pointer_proto(ty),
+                Ex::CastOwned(ty, _) => function_pointer_proto(ty),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(p) = &proto {
