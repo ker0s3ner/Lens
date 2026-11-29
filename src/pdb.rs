@@ -14,14 +14,16 @@ fn pdb_aliases(db: &mut pdb::PDB<std::fs::File>) -> Vec<(pdb::TypeIndex, pdb::Ty
     let u32_at = |offset: usize| bytes.get(offset..offset + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     let Some(header_size) = u32_at(4).map(|n| n as usize) else { return Vec::new() };
     let Some(first_index) = u32_at(8) else { return Vec::new() };
+    let Some(record_bytes) = u32_at(16).map(|n| n as usize) else { return Vec::new() };
     if header_size < 56 || header_size > bytes.len() { return Vec::new(); }
+    let Some(record_end) = header_size.checked_add(record_bytes).filter(|end| *end <= bytes.len()) else { return Vec::new() };
     let mut offset = header_size;
     let mut index = first_index;
     let mut aliases = Vec::new();
-    while offset + 4 <= bytes.len() {
+    while offset + 4 <= record_end {
         let Some(length) = u16_at(offset).map(usize::from) else { break };
         let end = match offset.checked_add(2).and_then(|n| n.checked_add(length)) {
-            Some(end) if length >= 2 && end <= bytes.len() => end,
+            Some(end) if length >= 2 && end <= record_end => end,
             _ => break,
         };
         let kind = u16_at(offset + 2).unwrap_or(0);
