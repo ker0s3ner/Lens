@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Lay out function flow graphs in a linear topological pass after classifying cycle edges across every CFG component, avoiding up to 200 full-edge relaxation scans; cull offscreen edges before painting and avoid a duplicate per-edge point allocation.
 - Reuse explicit or inferred return types from already-decompiled direct callees when typing calls in the current function; unknown architecture-width fallbacks are not propagated, and cached callers refresh when a new summary appears.
 - Resolve ARM32 indexed `ldr pc` table bases materialized by ADR, PC-relative ADD/SUB, PC-relative literal loads, or paired `movw`/`movt` constants.
 - Resolve Thumb `TBB`/`TBH` table bases built by `movw`/`movt`; retain the existing ADR, PC-relative arithmetic, and literal-pool paths.
