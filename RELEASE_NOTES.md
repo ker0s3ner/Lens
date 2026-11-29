@@ -4,6 +4,8 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 
 String discovery now decodes valid UTF-8 and target-endian UTF-16 (including surrogate pairs) in file-backed data segments. It rejects malformed encodings, preserves decoded Unicode text and exact byte lengths, and caps each stored string at 1 MiB to bound per-string memory use on unusually large inputs.
 
+Struct-member pseudocode now recovers all dimensions of fixed multidimensional arrays from checked byte offsets, including nested struct array elements. Unknown dimensions, overflowing extents, and layouts that disagree with the recorded field size remain unresolved.
+
 Hard-float ARM32 ELF files now use prototype-backed scalar VFP argument locations: doubles consume aligned register pairs, exhausted VFP slots spill to the shared stack argument area, and known floating-point returns use `s0`/`d0`. Soft-float files retain base AAPCS core-register placement. Homogeneous aggregates, variadic VFP placement, and full single/double register alias tracking are not claimed.
 
 - Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
@@ -65,6 +67,7 @@ Hard-float ARM32 ELF files now use prototype-backed scalar VFP argument location
 - Build the callsite index during background analysis, cap per-import and per-signal results, and explain when no static import callsite resolves.
 - Use the AArch64 AAPCS64 v0–v7 register bank for prototype-backed floating-point parameters and returns, with overflow floating-point arguments on the stack. Keep x0–x7 for integer and pointer values.
 - Use v0 for prototype-backed AArch64 floating-point returns and invalidate SIMD registers conservatively across calls because the lifter tracks whole vectors, not preserved low lanes.
+- Recover every fixed multidimensional struct-array index from validated member byte offsets, including member paths inside nested struct arrays.
 - Read the ARM ELF hard-float flag and route prototype-backed scalar AAPCS32 floats/doubles through the VFP argument bank.
 - Align AAPCS32 double arguments to even single-register slots, spill exhausted scalar candidates to stack, and use the VFP result register for known floating returns.
 - Keep AAPCS32 homogeneous aggregates, variadic VFP argument placement, and complete S/D register alias tracking unsupported.

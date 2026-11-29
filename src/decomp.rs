@@ -791,6 +791,39 @@ struct Fmt<'a> {
     structs: &'a [crate::types::StructDef],
 }
 
+fn fixed_array_shape(ty: &str) -> Option<(String, Vec<i64>)> {
+    let open = ty.find('[')?;
+    let element = ty[..open].trim();
+    if element.is_empty() || element.contains('(') { return None; }
+    let mut suffix = ty[open..].trim();
+    let mut dimensions = Vec::new();
+    while let Some(rest) = suffix.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let count = rest[..close].trim().parse::<i64>().ok()?;
+        if count <= 0 { return None; }
+        dimensions.push(count);
+        suffix = rest[close + 1..].trim();
+    }
+    (!dimensions.is_empty() && suffix.is_empty()).then(|| (element.to_string(), dimensions))
+}
+
+fn fixed_array_indices(relative: i64, element_size: i64, dimensions: &[i64]) -> Option<(String, i64)> {
+    if relative < 0 || element_size <= 0 || dimensions.is_empty() { return None; }
+    let total = dimensions.iter().try_fold(1_i64, |total, count| total.checked_mul(*count))?;
+    if relative >= element_size.checked_mul(total)? { return None; }
+    let mut remaining = relative;
+    let mut path = String::new();
+    for (axis, &count) in dimensions.iter().enumerate() {
+        let stride = dimensions[axis + 1..].iter()
+            .try_fold(element_size, |stride, count| stride.checked_mul(*count))?;
+        let index = remaining / stride;
+        if index >= count { return None; }
+        remaining %= stride;
+        path.push_str(&format!("[{index}]"));
+    }
+    Some((path, remaining))
+}
+
 impl Fmt<'_> {
     fn function_proto(&self, ty: &str) -> Option<crate::protos::Proto> {
         function_pointer_proto_with_aliases(ty, self.structs)
@@ -921,25 +954,19 @@ impl Fmt<'_> {
                 }
             }
         }
-        let open = field.ty.rfind('[')?;
-        let close = field.ty[open..].find(']')?;
-        let count = field.ty[open + 1..open + close].parse::<i64>().ok()?;
-        if count <= 0 || field.size as i64 % count != 0 { return None; }
+        let (element_ty, dimensions) = fixed_array_shape(&field.ty)?;
+        let count = dimensions.iter().try_fold(1_i64, |count, dimension| count.checked_mul(*dimension))?;
+        if field.size as i64 % count != 0 { return None; }
         let element_size = field.size as i64 / count;
-        if element_size <= 0 { return None; }
-        let index = relative / element_size;
-        let element_ty = unqualified_type(&field.ty[..open]);
-        let element_name = element_ty.strip_prefix("struct ").or_else(|| element_ty.strip_prefix("union ")).unwrap_or(element_ty);
-        if element_size > 0 && relative % element_size >= 0 {
-            if let Some(element_def) = self.struct_def(element_name) {
-                let within = relative % element_size;
-                if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
-                    if index >= 0 && index < count { return Some(format!("{}[{}].{}", field.name, index, path)); }
-                }
+        let (indices, within) = fixed_array_indices(relative, element_size, &dimensions)?;
+        let element_type = unqualified_type(&element_ty);
+        let element_name = element_type.strip_prefix("struct ").or_else(|| element_type.strip_prefix("union ")).unwrap_or(element_type);
+        if let Some(element_def) = self.struct_def(element_name) {
+            if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
+                return Some(format!("{}{indices}.{path}", field.name));
             }
         }
-        (element_size > 0 && relative % element_size == 0 && index >= 0 && index < count)
-            .then(|| format!("{}[{index}]", field.name))
+        (within == 0).then(|| format!("{}{indices}", field.name))
     }
 
     fn resolve_struct_array_path(
