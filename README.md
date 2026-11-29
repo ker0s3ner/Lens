@@ -2,11 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.547 — Fourier**. Mach-O analysis now recognizes Objective-C runtime and dyld APIs with typed prototypes, and debugger behavior review separates runtime reflection from code loading. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.547), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: 394bdeadd6ca4b642c7f9a05ce233597a80a2e1e9a3cd0b3c669eb721014ef74. No local app build or installation was performed.
+Latest published GitHub build: **0.6.548 — Fourier**. DWARF-backed x86 pseudocode now shows supported stack-local names and types from frame-based debug info. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.548), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: db0af719348aa1a5eed0c4b184d648dbbbd74f62e1a761d3d8b591636b8de3db. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
-0.6.547 adds Objective-C runtime and dyld signatures plus a filterable runtime-reflection behavior category.
+0.6.548 applies supported DWARF stack-local names and types to x86 pseudocode.
 
 0.6.545 structures multi-block jump-table cases with shared exits and safe fallthrough.
 
@@ -53,7 +53,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest manual source re-audit through **0.6.546 estimated 46.8% weighted IDA Pro capability coverage**, with a **43.2–50.2% uncertainty range**. Version 0.6.547 broadens Objective-C runtime API and behavior coverage, but has not yet received a full parity re-audit. It does not establish 50% parity, because broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The latest full manual source re-audit through **0.6.546 estimated 46.8% weighted IDA Pro capability coverage**, with a **43.2–50.2% uncertainty range**. Versions 0.6.547 and 0.6.548 add Objective-C behavior and DWARF local-variable coverage, respectively, but have not yet received a full parity re-audit. It does not establish 50% parity, because broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
