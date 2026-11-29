@@ -28,6 +28,9 @@ pub struct StructDef {
     /// ABI width of C `long`, retained so typedefs and nested layouts stay target-correct.
     #[serde(default = "default_long_size")]
     pub long_size: u32,
+    /// Target width of `wchar_t`; legacy and raw-binary types default to 2 bytes.
+    #[serde(default = "default_wchar_size")]
+    pub wchar_size: u32,
     /// Union members overlap at offset zero. Missing on older saved annotations.
     #[serde(default)]
     pub is_union: bool,
@@ -48,6 +51,7 @@ pub struct EnumValue {
 }
 
 fn default_long_size() -> u32 { 8 }
+fn default_wchar_size() -> u32 { 2 }
 
 pub fn is_pointer_type(ty: &str, structs: &[StructDef]) -> bool {
     let mut current = ty.trim();
@@ -61,7 +65,7 @@ pub fn is_pointer_type(ty: &str, structs: &[StructDef]) -> bool {
     false
 }
 
-fn scalar(ty: &str, ptr: u32, long_size: u32) -> Option<(u32, u32)> {
+fn scalar(ty: &str, ptr: u32, long_size: u32, wchar_size: u32) -> Option<(u32, u32)> {
     let t = ty.trim();
     if t.ends_with('*') || matches!(t, "nullptr_t" | "std::nullptr_t") {
         return Some((ptr, ptr));
@@ -70,7 +74,8 @@ fn scalar(ty: &str, ptr: u32, long_size: u32) -> Option<(u32, u32)> {
     let t = t.trim_start_matches("unsigned ").trim_start_matches("signed ").trim();
     Some(match t {
         "char" | "char8_t" | "bool" | "_Bool" | "int8_t" | "uint8_t" | "u8" | "i8" | "BYTE" | "byte" | "" => (1, 1),
-        "short" | "short int" | "char16_t" | "int16_t" | "uint16_t" | "u16" | "i16" | "WORD" | "wchar_t" => (2, 2),
+        "short" | "short int" | "char16_t" | "int16_t" | "uint16_t" | "u16" | "i16" | "WORD" => (2, 2),
+        "wchar_t" => (wchar_size, wchar_size),
         "int" | "char32_t" | "int32_t" | "uint32_t" | "u32" | "i32" | "float" | "DWORD" | "long32" | "pid_t" | "socklen_t" | "HRESULT" | "ULONG" => (4, 4),
         "long" | "long int" => (long_size, long_size),
         "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" | "ptrdiff_t" | "ULONG_PTR" | "DWORD_PTR" | "WPARAM" | "LPARAM" | "LRESULT" => (ptr, ptr),
@@ -80,21 +85,22 @@ fn scalar(ty: &str, ptr: u32, long_size: u32) -> Option<(u32, u32)> {
     })
 }
 
-fn size_align(ty: &str, ptr: u32, long_size: u32, known: &[StructDef]) -> Option<(u32, u32)> {
-    size_align_inner(ty, ptr, long_size, known, 0)
+fn size_align(ty: &str, ptr: u32, long_size: u32, wchar_size: u32, known: &[StructDef]) -> Option<(u32, u32)> {
+    size_align_inner(ty, ptr, long_size, wchar_size, known, 0)
 }
 
-fn size_align_inner(ty: &str, ptr: u32, long_size: u32, known: &[StructDef], depth: usize) -> Option<(u32, u32)> {
+fn size_align_inner(ty: &str, ptr: u32, long_size: u32, wchar_size: u32, known: &[StructDef], depth: usize) -> Option<(u32, u32)> {
     if depth > known.len() { return None; }
-    if let Some(s) = scalar(ty, ptr, long_size) {
+    if let Some(s) = scalar(ty, ptr, long_size, wchar_size) {
         return Some(s);
     }
     let n = ty.trim().trim_start_matches("struct ").trim_start_matches("union ").trim_start_matches("enum ").trim();
     let s = known.iter().find(|s| s.name == n)?;
     if s.alignment > 0 { return Some((s.size, s.alignment.clamp(1, 8))); }
     let alias_long_size = if matches!(s.long_size, 4 | 8) { s.long_size } else { long_size };
+    let alias_wchar_size = if matches!(s.wchar_size, 2 | 4) { s.wchar_size } else { wchar_size };
     let alignment = if let Some(alias) = &s.alias_of {
-        size_align_inner(alias, ptr, alias_long_size, known, depth + 1)
+        size_align_inner(alias, ptr, alias_long_size, alias_wchar_size, known, depth + 1)
             .map(|(_, alignment)| alignment.min(s.size.max(1)))
             .unwrap_or(1)
     }
@@ -177,19 +183,21 @@ fn apply_pack_pragmas(source: &str) -> Result<(String, Option<u32>), String> {
 
 /// Parse simple C-like struct, union, enum and typedef declarations.
 pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, String> {
-    parse_c_with_abi(text, ptr, if ptr == 8 { 8 } else { 4 }, known)
+    parse_c_with_abi(text, ptr, if ptr == 8 { 8 } else { 4 }, 2, known)
 }
 
-/// Parse a declaration using the target's pointer and C `long` widths.
+/// Parse a declaration using the target's pointer, C `long`, and `wchar_t` widths.
 pub fn parse_c_for_binary(text: &str, bin: &Binary, known: &[StructDef]) -> Result<StructDef, String> {
     let ptr = bin.bitness() / 8;
-    let long_size = if bin.format.starts_with("PE") || ptr != 8 { 4 } else { 8 };
-    parse_c_with_abi(text, ptr, long_size, known)
+    let is_windows = bin.format.starts_with("PE");
+    let long_size = if is_windows || ptr != 8 { 4 } else { 8 };
+    let wchar_size = if is_windows || bin.format == "Raw binary" { 2 } else { 4 };
+    parse_c_with_abi(text, ptr, long_size, wchar_size, known)
 }
 
-pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef]) -> Result<StructDef, String> {
-    if !matches!(ptr, 2 | 4 | 8) || !matches!(long_size, 4 | 8) {
-        return Err("Unsupported pointer or C long width for this target ABI".into());
+pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, known: &[StructDef]) -> Result<StructDef, String> {
+    if !matches!(ptr, 2 | 4 | 8) || !matches!(long_size, 4 | 8) || !matches!(wchar_size, 2 | 4) {
+        return Err("Unsupported pointer, C long, or wchar_t width for this target ABI".into());
     }
     let mut clean = String::new();
     let mut chars = text.chars().peekable();
@@ -216,7 +224,7 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef
                 if signature.trim_start().starts_with('(') && valid_ident(alias) {
                     let params = signature.trim().trim_start_matches('(').trim_end_matches(')').trim();
                     let target = format!("fn({params}) -> {} {}", ret.trim(), "*".repeat(stars));
-                    return Ok(StructDef { name: alias.to_string(), fields: vec![], size: ptr, alignment: ptr, long_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(target) });
+                    return Ok(StructDef { name: alias.to_string(), fields: vec![], size: ptr, alignment: ptr, long_size, wchar_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(target) });
                 }
             }
         }
@@ -231,16 +239,16 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef
             target = target.trim_start_matches("const ").trim_start_matches("unsigned ").trim_start_matches("signed ").trim().to_string();
         }
         if let Some(callable) = known.iter().find(|def| def.name == target).and_then(|def| def.alias_of.as_deref()).filter(|alias| alias.starts_with("fn(")) {
-            return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size: ptr, alignment: ptr, long_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(callable.to_string()) });
+            return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size: ptr, alignment: ptr, long_size, wchar_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(callable.to_string()) });
         }
-        let (size, alignment) = size_align(&target, ptr, long_size, known).ok_or(format!("Unknown typedef target `{target}`"))?;
+        let (size, alignment) = size_align(&target, ptr, long_size, wchar_size, known).ok_or(format!("Unknown typedef target `{target}`"))?;
         let alias_size = if pointer_depth > 0 { ptr } else { size };
         let aliased = if pointer_depth > 0 {
             format!("{} {}", target, "*".repeat(pointer_depth))
         } else {
             target
         };
-        return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size: alias_size, alignment: if pointer_depth > 0 { ptr } else { alignment }, long_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(aliased) });
+        return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size: alias_size, alignment: if pointer_depth > 0 { ptr } else { alignment }, long_size, wchar_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(aliased) });
     };
     let close = clean.rfind('}').ok_or("Missing closing brace")?;
     let packed_attributes = [
@@ -281,7 +289,7 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef
             next = value.saturating_add(1);
         }
         if values.is_empty() { return Err("The enum has no values".into()); }
-        return Ok(StructDef { name, fields: vec![], size: 4, alignment: 4, long_size, is_union: false, is_enum: true, enum_values: values, alias_of: None });
+        return Ok(StructDef { name, fields: vec![], size: 4, alignment: 4, long_size, wchar_size, is_union: false, is_enum: true, enum_values: values, alias_of: None });
     }
     let mut fields = vec![];
     let mut off = 0u32;
@@ -310,7 +318,7 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef
             if type_words > 2 {
                 return Err(format!("Zero-width bitfield must be unnamed in `{decl}`"));
             }
-            let (sz, al) = match size_align(&ty, ptr, long_size, known) {
+            let (sz, al) = match size_align(&ty, ptr, long_size, wchar_size, known) {
                 Some(layout) => layout,
                 None if type_words > 1 => return Err(format!("Zero-width bitfield must be unnamed in `{decl}`")),
                 None => return Err(format!("Unknown type `{ty}` in `{}`", decl.trim())),
@@ -328,7 +336,7 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef
             (Some(a), Some(b)) if b > a => (format!("{}{}", &d[..a], &d[b + 1..]), d[a + 1..b].trim().parse::<u32>().ok().or_else(|| u32::from_str_radix(d[a + 1..b].trim().trim_start_matches("0x"), 16).ok()).ok_or(format!("Unsupported array size in `{decl}`"))?),
             _ => (d.to_string(), 1),
         };
-        let (fname, ty, stars) = if bit_width.is_some() && integer_bitfield_type(d, known) && size_align(d, ptr, long_size, known).is_some() {
+        let (fname, ty, stars) = if bit_width.is_some() && integer_bitfield_type(d, known) && size_align(d, ptr, long_size, wchar_size, known).is_some() {
             // C permits unnamed nonzero-width bitfields as explicit padding.
             (String::new(), d.trim().to_string(), 0)
         } else if let Some((ret, tail)) = d.split_once("(*") {
@@ -352,7 +360,7 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef
             for _ in 0..stars { ty.push('*'); }
             (fname, ty, stars)
         };
-        let (sz, al) = size_align(&ty, ptr, long_size, known).ok_or(format!("Unknown type `{ty}` in `{}`", decl.trim()))?;
+        let (sz, al) = size_align(&ty, ptr, long_size, wchar_size, known).ok_or(format!("Unknown type `{ty}` in `{}`", decl.trim()))?;
         let field_align = if packed || field_packed { 1 } else { pack_align.unwrap_or(al).min(al) };
         if let Some(width) = bit_width {
             if stars != 0 || !integer_bitfield_type(&ty, known) || !matches!(sz, 1 | 2 | 4 | 8) || width as u32 > sz * 8 {
@@ -401,7 +409,7 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, known: &[StructDef
         return Err("The struct has no fields".into());
     }
     let size = off.checked_add(max_align - 1).ok_or("Struct size overflows")? / max_align * max_align;
-    Ok(StructDef { name, fields, size, alignment: max_align, long_size, is_union, is_enum: false, enum_values: vec![], alias_of: None })
+    Ok(StructDef { name, fields, size, alignment: max_align, long_size, wchar_size, is_union, is_enum: false, enum_values: vec![], alias_of: None })
 }
 
 fn valid_ident(name: &str) -> bool {
@@ -567,12 +575,14 @@ fn append_fields(
             (ty.trim(), n.trim_end_matches(']').parse::<usize>().unwrap_or(0).min(256), true)
         } else { (field.ty.trim(), 1, false) };
         let enum_type = type_name.trim_start_matches("enum ").trim();
-        let primitive = scalar(type_name, 8, def.long_size).is_some() || is_pointer_type(type_name, structs)
+        let long_size = if matches!(def.long_size, 4 | 8) { def.long_size } else { 8 };
+        let wchar_size = if matches!(def.wchar_size, 2 | 4) { def.wchar_size } else { 2 };
+        let primitive = scalar(type_name, 8, long_size, wchar_size).is_some() || is_pointer_type(type_name, structs)
             || structs.iter().any(|d| d.is_enum && d.name == enum_type);
         let primitive_array = is_array && count > 1 && type_name != "char" && primitive;
         if primitive_array {
             out.pop(); // replace the opaque aggregate row with navigable elements
-            let Some((element_size, _)) = size_align(type_name, 8, def.long_size, structs) else { continue };
+            let Some((element_size, _)) = size_align(type_name, 8, long_size, wchar_size, structs) else { continue };
             for index in 0..count {
                 let Some(delta) = element_size.checked_mul(index as u32) else { continue };
                 let Some(element) = offset.checked_add(delta) else { continue };

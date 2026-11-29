@@ -177,7 +177,7 @@ fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex,
             out.push(crate::types::Field { off: offset as u32, name: field_name, ty, size: field_size, bit_offset, bit_width });
         }
         if name.is_empty() || out.is_empty() || size > u32::MAX as u64 { return None; }
-        Some(crate::types::StructDef { name, fields: out, size: size as u32, alignment: 0, long_size: 4, is_union, is_enum: false, enum_values: vec![], alias_of: None })
+        Some(crate::types::StructDef { name, fields: out, size: size as u32, alignment: 0, long_size: 4, wchar_size: 2, is_union, is_enum: false, enum_values: vec![], alias_of: None })
     }).collect()
 }
 
