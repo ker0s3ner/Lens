@@ -106,7 +106,9 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
             "bl" => pick(Flow::Call, Flow::IndirectCall),
             "blr" | "blraa" | "blraaz" | "blrab" | "blrabz" => (Flow::IndirectCall, 0),
             "b" => pick(Flow::Jump, Flow::IndirectJump),
-            "br" | "braa" | "braaz" | "brab" | "brabz" => (Flow::IndirectJump, 0),
+            "br" | "braa" | "braaz" | "brab" | "brabz" => {
+                if matches!(first_reg(ops), "x30" | "lr") { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) }
+            }
             "cbz" | "cbnz" | "tbz" | "tbnz" => pick(Flow::CondJump, Flow::Normal),
             "brk" | "udf" | "hlt" => (Flow::Stop, 0),
             _ if mn.starts_with("b.") => pick(Flow::CondJump, Flow::Normal),
@@ -114,7 +116,7 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
         },
         Arch::Arm32 | Arch::Thumb => {
             if mn == "tbb" || mn == "tbh" { return (Flow::IndirectJump, 0); }
-            if mn == "bx" && ops.trim() == "lr" {
+            if matches!(mn, "bx" | "bxj") && matches!(ops.trim(), "lr" | "r14") {
                 return (Flow::Ret, 0);
             }
             if (mn.starts_with("pop") || mn.starts_with("ldm")) && ops.split(|c: char| !c.is_alphanumeric()).any(|t| t == "pc") {
@@ -150,10 +152,22 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
             "ret" | "mret" | "sret" | "uret" | "c.ret" => (Flow::Ret, 0),
             "j" | "c.j" | "jal" if mn != "jal" || !(ops.contains("ra") || ops.split(',').count() == 1) => pick(Flow::Jump, Flow::IndirectJump),
             "jal" | "c.jal" => pick(Flow::Call, Flow::IndirectCall),
-            "jr" | "c.jr" => if ops.trim() == "ra" { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) },
+            "jr" | "c.jr" => if matches!(ops.trim(), "ra" | "x1") { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) },
             "jalr" => {
-                let destination = ops.split(',').next().unwrap_or("").trim();
-                if matches!(destination, "zero" | "x0") { (Flow::IndirectJump, 0) } else { (Flow::IndirectCall, 0) }
+                let operands: Vec<&str> = ops.split(',').map(str::trim).collect();
+                let destination = operands.first().copied().unwrap_or("");
+                if matches!(destination, "zero" | "x0") {
+                    let (base, offset) = match operands.as_slice() {
+                        [_, base, offset] => (*base, parse_num(offset).unwrap_or(u64::MAX)),
+                        [_, address] => address.split_once('(')
+                            .and_then(|(offset, base)| base.strip_suffix(')').map(|base| (base, parse_num(offset).unwrap_or(u64::MAX))))
+                            .unwrap_or((*address, 0)),
+                        _ => ("", u64::MAX),
+                    };
+                    if matches!(base, "ra" | "x1") && offset == 0 { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) }
+                } else {
+                    (Flow::IndirectCall, 0)
+                }
             }
             "c.jalr" => (Flow::IndirectCall, 0),
             "ebreak" | "c.ebreak" | "unimp" | "c.unimp" => (Flow::Stop, 0),
@@ -162,9 +176,23 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
         },
         Arch::Mips32 | Arch::Mips64 => match mn {
             "jal" | "bal" => pick(Flow::Call, Flow::IndirectCall),
-            "jalr" | "jalr.hb" => (Flow::IndirectCall, 0),
+            "jalr" | "jalr.hb" => {
+                let operands: Vec<&str> = ops.split(',').map(str::trim).collect();
+                if matches!(operands.first().copied(), Some("$zero" | "$0")) {
+                    if matches!(operands.get(1).copied(), Some("$ra" | "$31")) {
+                        (Flow::Ret, 0)
+                    } else {
+                        (Flow::IndirectJump, 0)
+                    }
+                } else {
+                    (Flow::IndirectCall, 0)
+                }
+            }
             "j" | "b" => pick(Flow::Jump, Flow::IndirectJump),
-            "jr" | "jr.hb" => if ops.contains("ra") { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) },
+            "jr" | "jr.hb" => {
+                let register = ops.split(',').next().unwrap_or("").trim();
+                if matches!(register, "$ra" | "$31" | "ra" | "31") { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) }
+            }
             "eret" | "deret" => (Flow::Ret, 0),
             "break" | "teq" | "tne" => (Flow::Stop, 0),
             _ if matches!(mn, "beq" | "bne" | "beqz" | "bnez" | "bgez" | "bgtz" | "blez" | "bltz" | "bgezal" | "bltzal" | "beql" | "bnel" | "bc1t" | "bc1f") => pick(Flow::CondJump, Flow::Normal),

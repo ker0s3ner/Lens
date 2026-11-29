@@ -1,3 +1,35 @@
+# Lens 0.6.555 — Fourier
+
+Static control-flow analysis now resolves additional optimized forwarding paths. MIPS32 and MIPS64 `jr`/no-link `jalr` tails can follow bounded `lui`/`addiu`, `lui`/`ori`, and register-copy sequences to validated function or import targets. Address arithmetic respects 32-bit wrapping, MIPS64 sign extension, and signed immediate widths; unsupported mixtures and unresolved targets remain unknown. Tail edges feed caller/xref and no-return analysis.
+
+Return classification now handles numeric return-register aliases (`$31` and `x1`), MIPS no-link `jalr` returns, AArch64 `br x30`, and ARM32 `bx r14`. No-link RISC-V jumps through `x1` are returns; other `jalr x0` instructions remain jumps. This keeps returns, indirect tail calls, and ordinary calls distinct in CFG traversal.
+
+Validated single-block forwarding stubs can now be labeled as thunks when their setup instructions are limited to supported address materialization and register copies. Recognition covers x86/x64, ARM/Thumb, AArch64, RISC-V, MIPS, and PowerPC; MIPS accepts only a recognized no-op delay-slot block. Functions containing other instructions or unsupported address chains retain ordinary function labels.
+
+- Resolve MIPS32 indirect tail targets from bounded `lui`/`addiu` sequences.
+- Resolve MIPS64 indirect tail targets from bounded `lui`/`daddiu` sequences.
+- Resolve MIPS `lui`/`ori` absolute address construction.
+- Follow MIPS register-to-register forwarding copies before `jr` and no-link `jalr`.
+- Handle immediate-only MIPS address materialization from the zero register.
+- Apply MIPS32 modulo-32 address arithmetic without host-width leakage.
+- Sign-extend MIPS64 `lui` results and 32-bit `addiu` results correctly.
+- Reject mixed MIPS OR/add arithmetic chains that cannot be reconstructed safely.
+- Bound MIPS target setup walks to 16 preceding instructions.
+- Require recovered MIPS targets to match known code, symbols, or import slots.
+- Classify MIPS `jalr $zero, target` as an indirect jump rather than a call.
+- Classify MIPS no-link `jalr` through `$ra`/`$31` as a return.
+- Recognize MIPS `$31`/`$ra` return aliases without substring matching.
+- Recognize RISC-V `jr x1` and zero-link `jalr` return forms.
+- Recognize AArch64 `br x30` and ARM32 `bx r14` return aliases.
+- Mark multi-instruction x86/x64 register-forwarding stubs as thunks when setup is safe.
+- Mark resolved ARM/Thumb, AArch64, RISC-V, MIPS, and PowerPC forwarding stubs as thunks.
+- Require one straight-line block and a bounded setup sequence for thunk labels.
+- Restrict thunk setup to architecture-specific address-forming/copy instructions.
+- Accept MIPS delay-slot thunks only when the separate delay block contains a no-op.
+- Carry validated tail-call targets into existing caller, xref, and no-return propagation.
+
+GitHub Actions candidate checks are pending. No local build or installation was performed. Provisional source estimate: 49.7% weighted IDA Pro capability (approximate 46.2–53.2% range); the 50% target remains unmet.
+
 # Lens 0.6.554 — Fourier
 
 Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. Pseudocode also names 20 common Linux helper IDs, uses their typed argument lists, and models endian conversion and 32/64-bit min/max instructions. LLDB can set aligned read, write, or read/write data watchpoints at 1, 2, 4, or 8 bytes from the debugger's memory view. CO-RE relocation and kernel runtime verification remain outside this release.

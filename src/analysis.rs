@@ -556,6 +556,79 @@ fn resolve_riscv_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64
     None
 }
 
+/// Resolve MIPS `jr` veneers whose target is materialized by a bounded
+/// `lui`/`addiu`, `lui`/`ori`, or register-copy sequence in the same block.
+fn resolve_mips_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    if crate::multiarch::decode_info(bin, jump_addr)?.flow != Flow::IndirectJump { return None; }
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    let jump_operands: Vec<&str> = jump.ops.split(',').map(str::trim).collect();
+    let mut wanted = match jump.mnemonic.as_str() {
+        "jr" | "jr.hb" => jump_operands.first()?.to_ascii_lowercase(),
+        "jalr" | "jalr.hb" if matches!(jump_operands.first().copied(), Some("$zero" | "$0")) => jump_operands.get(1)?.to_ascii_lowercase(),
+        _ => return None,
+    };
+    if matches!(wanted.as_str(), "$ra" | "$31" | "$zero" | "$0") { return None; }
+    let mut addend = 0i64;
+    let mut arithmetic_count = 0u8;
+    let mut addiu_32bit_result = false;
+    let mut low_or = None::<u16>;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let operands: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        let Some(destination) = operands.first() else { continue };
+        if destination.to_ascii_lowercase() != wanted { continue; }
+        match instruction.mnemonic.as_str() {
+            "lui" if operands.len() >= 2 => {
+                let high = (parse_riscv_signed(operands[1])? as u16 as u32).wrapping_shl(16);
+                let base = if low_or.is_some() {
+                    if addend != 0 { return None; }
+                    let high = if bin.arch == Arch::Mips64 { high as i32 as i64 as u64 } else { u64::from(high) };
+                    high | u64::from(low_or.unwrap())
+                } else if bin.arch == Arch::Mips32 {
+                    u64::from((high as i32 as u32).wrapping_add(addend as i32 as u32))
+                } else if addiu_32bit_result {
+                    (high.wrapping_add(addend as u32) as i32 as i64) as u64
+                } else {
+                    (high as i32 as i64 as u64).wrapping_add(addend as u64)
+                };
+                return Some(base);
+            }
+            "addiu" | "daddiu" if operands.len() >= 3 => {
+                if low_or.is_some() { return None; }
+                arithmetic_count = arithmetic_count.saturating_add(1);
+                if arithmetic_count > 1 { return None; }
+                addiu_32bit_result = instruction.mnemonic == "addiu";
+                let immediate = parse_riscv_signed(operands[2])? as u16 as i16 as i64;
+                if matches!(operands[1].to_ascii_lowercase().as_str(), "$zero" | "$0") {
+                    let value = immediate.wrapping_add(addend);
+                    return Some(if bin.arch == Arch::Mips32 { value as i32 as u32 as u64 } else { value as u64 });
+                }
+                addend = addend.checked_add(immediate)?;
+                wanted = operands[1].to_ascii_lowercase();
+            }
+            "ori" if operands.len() >= 3 => {
+                if addend != 0 { return None; }
+                low_or = Some(parse_riscv_signed(operands[2])? as u16);
+                if matches!(operands[1].to_ascii_lowercase().as_str(), "$zero" | "$0") {
+                    return Some(u64::from(low_or.unwrap()));
+                }
+                wanted = operands[1].to_ascii_lowercase();
+            }
+            "move" if operands.len() >= 2 => wanted = operands[1].to_ascii_lowercase(),
+            "addu" | "daddu" | "or" if operands.len() >= 3
+                && (matches!(operands[2].to_ascii_lowercase().as_str(), "$zero" | "$0")
+                    || matches!(operands[1].to_ascii_lowercase().as_str(), "$zero" | "$0")) =>
+            {
+                let source = if matches!(operands[2].to_ascii_lowercase().as_str(), "$zero" | "$0") { operands[1] } else { operands[2] };
+                wanted = source.to_ascii_lowercase();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Resolve a PowerPC `bctr` whose CTR value comes from a bounded lis/addi
 /// (or lis/ori) sequence in the same basic block.
 fn resolve_ppc_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
@@ -2388,6 +2461,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 resolve_arm64_indirect_tail_target(bin, block)
             } else if matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) {
                 resolve_riscv_indirect_tail_target(bin, block)
+            } else if matches!(bin.arch, Arch::Mips32 | Arch::Mips64) {
+                resolve_mips_indirect_tail_target(bin, block)
             } else if matches!(bin.arch, Arch::Ppc32 | Arch::Ppc64) {
                 resolve_ppc_indirect_tail_target(bin, block)
             } else {
@@ -2401,6 +2476,53 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             if !f.calls.contains(&target) {
                 f.calls.push(target);
                 f.calls.sort_unstable();
+            }
+            // The bounded register-chain resolver also finds optimized
+            // forwarding stubs such as `mov rax, target; jmp rax`. Keep the
+            // call edge for every tail call, but label a function as a thunk
+            // only when its single block contains nothing except simple
+            // address setup, recognized padding, and the terminal jump.
+            let setup_only = |setup_addr: u64| {
+                let Some(info) = insns.get(&setup_addr) else { return false };
+                if info.flow != Flow::Normal { return false; }
+                if bin.arch.is_x86() {
+                    return decode_at(bin, setup_addr).is_some_and(|(setup, _)| match setup.mnemonic() {
+                        Mnemonic::Nop | Mnemonic::Endbr32 | Mnemonic::Endbr64 => true,
+                        Mnemonic::Mov => setup.op0_kind() == OpKind::Register
+                            && matches!(setup.op1_kind(), OpKind::Register | OpKind::Memory
+                                | OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32
+                                | OpKind::Immediate64 | OpKind::Immediate8to16 | OpKind::Immediate8to32
+                                | OpKind::Immediate8to64 | OpKind::Immediate32to64),
+                        Mnemonic::Lea => setup.op0_kind() == OpKind::Register
+                            && setup.op1_kind() == OpKind::Memory && setup.is_ip_rel_memory_operand(),
+                        _ => false,
+                    });
+                }
+                let Some(setup) = crate::multiarch::one(bin, setup_addr) else { return false };
+                match bin.arch {
+                    Arch::Arm64 => matches!(setup.mnemonic.as_str(), "adr" | "adrp" | "add" | "sub" | "ldr" | "mov" | "movz" | "movn" | "movk" | "nop"),
+                    Arch::Arm32 | Arch::Thumb => matches!(setup.mnemonic.as_str(), "adr" | "adr.w" | "add" | "add.w" | "sub" | "sub.w" | "ldr" | "ldr.w" | "mov" | "movw" | "movt" | "nop"),
+                    Arch::RiscV32 | Arch::RiscV64 => matches!(setup.mnemonic.as_str(), "auipc" | "lui" | "addi" | "mv" | "c.mv"),
+                    Arch::Mips32 | Arch::Mips64 => matches!(setup.mnemonic.as_str(), "lui" | "addiu" | "daddiu" | "ori" | "move" | "addu" | "daddu" | "or"),
+                    Arch::Ppc32 | Arch::Ppc64 => matches!(setup.mnemonic.as_str(), "lis" | "addis" | "addi" | "ori" | "mtctr" | "nop"),
+                    _ => false,
+                }
+            };
+            let has_only_mips_nop_delay_slot = matches!(bin.arch, Arch::Mips32 | Arch::Mips64)
+                && f.blocks.len() == 2
+                && insns.get(&addr).and_then(|instruction| addr.checked_add(instruction.len as u64)).is_some_and(|delay_addr| {
+                    f.blocks.iter().any(|delay| delay.start == delay_addr && delay.insns.len() == 1
+                        && crate::multiarch::one(bin, delay_addr).is_some_and(|instruction| {
+                            let operands: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+                            instruction.mnemonic == "nop"
+                                || (instruction.mnemonic == "sll"
+                                    && matches!(operands.as_slice(), ["$zero", "$zero", "0"] | ["$0", "$0", "0"]))
+                        }))
+                });
+            if (f.blocks.len() == 1 || has_only_mips_nop_delay_slot) && block.insns.len() <= 17
+                && block.insns[..block.insns.len().saturating_sub(1)].iter().all(|&setup_addr| setup_only(setup_addr))
+            {
+                f.thunk_target = Some(target);
             }
             tail_calls.push((addr, target));
         }
