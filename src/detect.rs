@@ -937,8 +937,8 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
     let code_ent = bin
         .segments
         .iter()
-        .filter(|s| s.exec && s.data.len() > 4096)
-        .map(|s| entropy_of(&s.data))
+        .filter(|s| s.exec && bin.segment_bytes(s).len() > 4096)
+        .map(|s| entropy_of(bin.segment_bytes(s)))
         .fold(0.0f32, f32::max);
     if code_ent > 7.2 {
         pack.add("Code section looks encrypted or packed", 0.6, format!("Executable section entropy is {code_ent:.2} of 8"));

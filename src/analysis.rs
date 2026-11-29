@@ -1833,7 +1833,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let n = s.name.to_ascii_lowercase();
             if n.contains("init_array") || n.contains("fini_array") || n.contains("mod_init") || n.contains("ctors") {
                 let w = (bin.bitness() / 8) as usize;
-                for c in s.data.chunks_exact(w) {
+                for c in bin.segment_bytes(s).chunks_exact(w) {
                     if let Some(v) = bin.read_ptr_bytes(c) {
                         push(&mut queue, v);
                     }
@@ -2202,10 +2202,11 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     let mut vtable_names: HashMap<u64, String> = HashMap::new();
     let mut pointer_tables: HashMap<u64, Vec<u64>> = HashMap::new();
     for s in bin.segments.iter().filter(|s| !s.exec && s.file_offset.is_some()) {
+        let data = bin.segment_bytes(s);
         let mut off = 0usize;
-        while off <= s.data.len().saturating_sub(w) {
+        while off <= data.len().saturating_sub(w) {
             let Some(from) = s.start.checked_add(off as u64) else { off += 1; continue };
-            let v = s.data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+            let v = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if v != 0 && bin.is_mapped(v) {
                 xrefs_to.entry(v).or_default().push(Xref { from, kind: XrefKind::Data });
                 data_size.entry(from).or_insert(w as u8 | 0x80);
@@ -2234,8 +2235,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             }
             entries.clear();
         };
-        for off in (0..=s.data.len().saturating_sub(w)).step_by(w) {
-            let v = s.data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+        for off in (0..=data.len().saturating_sub(w)).step_by(w) {
+            let v = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if v != 0 && bin.is_mapped(v) {
                 if run.is_empty() { run_start = off; }
                 run.push(v);
@@ -2249,7 +2250,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         // shifted alignment once; restarting a forward scan at every byte in
         // a long pointer run made this pass quadratic and emitted overlapping
         // duplicate tables.
-        let last = s.data.len().saturating_sub(w);
+        let last = data.len().saturating_sub(w);
         for residue in 1..w {
             if residue > last.saturating_sub(w) { continue; }
             let mut run_start = None;
@@ -2273,7 +2274,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 entries.clear();
             };
             for pos in (residue..=last).step_by(w) {
-                let value = s.data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+                let value = data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
                 if value != 0 && bin.is_mapped(value) {
                     if run_start.is_none() { run_start = Some(pos); }
                     entries.push(value);
@@ -2288,16 +2289,16 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         // slots: offset-to-top and a pointer to the typeinfo object. The
         // function-pointer run starts after that header, so the conservative
         // all-executable scan above intentionally cannot see these tables.
-        for off in (0..=s.data.len().saturating_sub(4 * w)).step_by(w) {
+        for off in (0..=data.len().saturating_sub(4 * w)).step_by(w) {
             let Some(header) = s.start.checked_add(off as u64) else { break };
-            let top = s.data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(u64::MAX);
+            let top = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(u64::MAX);
             let top_ok = top == 0 || (top as i64).unsigned_abs() <= 0x10_0000;
-            let typeinfo = s.data.get(off + w..off + 2 * w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+            let typeinfo = data.get(off + w..off + 2 * w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if !top_ok || !bin.is_mapped(typeinfo) || bin.is_exec(typeinfo) { continue; }
             let mut funcs = Vec::new();
             let mut pos = off + 2 * w;
-            while pos <= s.data.len().saturating_sub(w) && funcs.len() < 256 {
-                let target = s.data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+            while pos <= data.len().saturating_sub(w) && funcs.len() < 256 {
+                let target = data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
                 if !bin.is_exec(target) || decode_info(bin, target).is_none() { break; }
                 funcs.push(target);
                 pos += w;
@@ -2679,7 +2680,7 @@ fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
     let mut out = vec![];
     let printable = |ch: char| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r');
     for s in bin.segments.iter().filter(|s| !s.exec && s.file_offset.is_some()) {
-        let d = &s.data;
+        let d = bin.segment_bytes(s);
         // NUL-terminated UTF-8 (including ASCII) strings. Decode one scalar at
         // a time so malformed bytes cannot turn the remaining file into a
         // lossy, apparently printable string.

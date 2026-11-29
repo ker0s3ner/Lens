@@ -1076,7 +1076,7 @@ impl LensApp {
         let mut segs: Vec<&crate::loader::Segment> = l.bin.segments.iter().collect();
         segs.sort_by_key(|s| s.start);
         let scan = |s: &crate::loader::Segment, from: usize| -> Option<u64> {
-            let d = &s.data;
+            let d = l.bin.segment_bytes(s);
             if d.len() < pat.len() {
                 return None;
             }

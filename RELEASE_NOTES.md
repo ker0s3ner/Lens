@@ -2,6 +2,8 @@
 
 Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. Pseudocode also names 20 common Linux helper IDs, uses their typed argument lists, and models endian conversion and 32/64-bit min/max instructions. LLDB can set aligned read, write, or read/write data watchpoints at 1, 2, 4, or 8 bytes from the debugger's memory view. CO-RE relocation and kernel runtime verification remain outside this release.
 
+ELF, PE, and Mach-O segments now reference one shared source-file image by validated offsets instead of copying section bytes. Reads, search, and static analysis use that shared backing, while a section is copied only when a patch writes to it. Raw binary handling remains unchanged. Large-file performance measurement is pending the GitHub gate.
+
 String discovery now decodes valid UTF-8 and target-endian UTF-16 (including surrogate pairs) in file-backed data segments. It rejects malformed encodings, preserves decoded Unicode text and exact byte lengths, and caps each stored string at 1 MiB to bound per-string memory use on unusually large inputs.
 
 Struct-member pseudocode now recovers all dimensions of fixed multidimensional arrays from checked byte offsets, including nested struct array elements. Typed pointers to fixed arrays also render compiler-scaled variable address terms as nested subscripts such as `matrix[row][column]`. Unknown dimensions, overflowing extents, and layouts that disagree with the recorded field size remain unresolved.
@@ -72,6 +74,7 @@ Hard-float ARM32 ELF files now use prototype-backed scalar VFP argument location
 - Read the ARM ELF hard-float flag and route prototype-backed scalar AAPCS32 floats/doubles through the VFP argument bank.
 - Align AAPCS32 double arguments to even single-register slots, spill exhausted scalar candidates to stack, and use the VFP result register for known floating returns.
 - Keep AAPCS32 homogeneous aggregates, variadic VFP argument placement, and complete S/D register alias tracking unsupported.
+- Keep parsed ELF, PE, and Mach-O section data in a shared source image and detach only a section being edited.
 - Discover valid NUL-terminated UTF-8 strings in non-executable file-backed data, preserving Unicode scalars and exact source byte lengths.
 - Decode target-endian UTF-16 strings including surrogate pairs; discard malformed encodings and cap decoded strings at 1 MiB.
 - Provisional IDA Pro parity estimate is 49.5% weighted capability coverage (approximate uncertainty range 46.0–53.0%); the 50% target remains unmet.

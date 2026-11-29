@@ -358,7 +358,7 @@ fn cli(args: &[String]) -> bool {
                 "start": s.start,
                 "end": s.end(),
                 "size": s.size,
-                "file_bytes": s.data.len(),
+                "file_bytes": bin.segment_bytes(s).len(),
                 "executable": s.exec,
                 "writable": s.write,
                 "file_offset": s.file_offset,

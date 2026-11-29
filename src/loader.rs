@@ -71,10 +71,12 @@ impl Arch {
 pub struct Segment {
     pub name: String,
     pub start: u64,
-    /// Shared immutable bytes across cloned analysis snapshots; edits detach only this segment.
+    /// Owned or edited bytes. Parsed file-backed sections read from `Binary::file_data` until edited.
     pub data: Arc<Vec<u8>>,
-    /// Size in memory (may be larger than `data` for zero-filled sections).
+    /// Size in memory (may exceed file-backed bytes for zero-filled sections).
     pub size: u64,
+    /// Number of bytes backed by the source file (may be smaller than `size`).
+    pub file_len: u64,
     pub exec: bool,
     pub write: bool,
     pub file_offset: Option<u64>,
@@ -150,6 +152,8 @@ pub struct Binary {
     pub exports: Vec<Export>,
     pub libraries: Vec<String>,
     pub file_size: u64,
+    /// Shared source image for parsed formats; file-backed segments refer into it by offset.
+    pub file_data: Arc<Vec<u8>>,
     pub notes: Vec<String>,
     /// CPU parts found in a universal (fat) Mach-O, e.g. ["x86_64", "arm64"].
     pub slices: Vec<String>,
@@ -188,14 +192,31 @@ impl Binary {
         let end = self.segments.partition_point(|s| s.start <= a);
         self.segments[..end].iter().rev().find(|s| s.contains(a))
     }
+    /// Returns the currently visible file-backed bytes for a segment. Unmodified
+    /// parsed segments borrow the shared source image; edited/raw segments use
+    /// their copy-on-write storage.
+    pub fn segment_bytes<'a>(&'a self, segment: &'a Segment) -> &'a [u8] {
+        if !segment.data.is_empty() || segment.file_len == 0 {
+            return &segment.data;
+        }
+        let Some(offset) = segment.file_offset
+            .and_then(|offset| self.file_base.checked_add(offset))
+            .and_then(|offset| usize::try_from(offset).ok()) else {
+            return &[];
+        };
+        let Some(length) = usize::try_from(segment.file_len).ok() else { return &[]; };
+        let Some(end) = offset.checked_add(length) else { return &[]; };
+        self.file_data.get(offset..end).unwrap_or(&[])
+    }
     pub fn read(&self, a: u64, len: usize) -> &[u8] {
         if let Some(s) = self.segment_of(a) {
             let Some(off) = a.checked_sub(s.start).and_then(|off| usize::try_from(off).ok()) else {
                 return &[];
             };
-            if off < s.data.len() {
-                let end = off.saturating_add(len).min(s.data.len());
-                return &s.data[off..end];
+            let data = self.segment_bytes(s);
+            if off < data.len() {
+                let end = off.saturating_add(len).min(data.len());
+                return &data[off..end];
             }
             if off < usize::try_from(s.size).unwrap_or(usize::MAX) {
                 let remaining = usize::try_from(s.size).unwrap_or(usize::MAX) - off;
@@ -215,9 +236,10 @@ impl Binary {
         if offset >= size { return Vec::new(); }
         let count = len.min(size - offset);
         let mut bytes = vec![0; count];
-        if offset < segment.data.len() {
-            let backed = count.min(segment.data.len() - offset);
-            bytes[..backed].copy_from_slice(&segment.data[offset..offset + backed]);
+        let data = self.segment_bytes(segment);
+        if offset < data.len() {
+            let backed = count.min(data.len() - offset);
+            bytes[..backed].copy_from_slice(&data[offset..offset + backed]);
         }
         bytes
     }
@@ -233,9 +255,25 @@ impl Binary {
             return false;
         };
         let Some(write_end) = offset.checked_add(bytes.len()) else { return false };
+        let source = self.file_data.clone();
+        let file_base = self.file_base;
         let segment = &mut self.segments[index];
         if u64::try_from(write_end).map_or(true, |end| end > segment.size) { return false; }
-        if write_end > segment.data.len() && write_end > MAX_MATERIALIZED_ZERO_FILL { return false; }
+        let old_len = segment.data.len().max(usize::try_from(segment.file_len).unwrap_or(usize::MAX));
+        if write_end > old_len && write_end > MAX_MATERIALIZED_ZERO_FILL { return false; }
+        if segment.data.is_empty() && segment.file_len > 0 {
+            let Some(source_offset) = segment.file_offset
+                .and_then(|offset| file_base.checked_add(offset))
+                .and_then(|offset| usize::try_from(offset).ok()) else { return false; };
+            let Some(file_len) = usize::try_from(segment.file_len).ok() else { return false; };
+            let Some(source_end) = source_offset.checked_add(file_len) else { return false; };
+            let Some(initial) = source.get(source_offset..source_end) else { return false; };
+            let new_len = file_len.max(write_end);
+            let mut materialized = Vec::with_capacity(new_len);
+            materialized.extend_from_slice(initial);
+            materialized.resize(new_len, 0);
+            segment.data = Arc::new(materialized);
+        }
         let data = Arc::make_mut(&mut segment.data);
         if write_end > data.len() {
             data.resize(write_end, 0);
@@ -265,9 +303,10 @@ impl Binary {
         let size = usize::try_from(segment.size).ok()?;
         if offset.checked_add(w)? > size { return None; }
         let mut bytes = [0; 8];
-        if offset < segment.data.len() {
-            let backed = w.min(segment.data.len() - offset);
-            bytes[..backed].copy_from_slice(&segment.data[offset..offset + backed]);
+        let data = self.segment_bytes(segment);
+        if offset < data.len() {
+            let backed = w.min(data.len() - offset);
+            bytes[..backed].copy_from_slice(&data[offset..offset + backed]);
         }
         self.read_ptr_bytes(&bytes[..w])
     }
@@ -381,7 +420,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         format!("{inside} is a folder; opened the main program inside it: {shown}")
     });
     let path = real.to_str().ok_or("The file's path can't be read as text.")?;
-    let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
+    let bytes = Arc::new(std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?);
     let file_size = bytes.len() as u64;
     let file_name = std::path::Path::new(path)
         .file_name()
@@ -403,6 +442,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         exports: vec![],
         libraries: vec![],
         file_size,
+        file_data: bytes.clone(),
         notes: resolved_note.into_iter().collect(),
         slices: vec![],
         big_endian: false,
@@ -417,25 +457,24 @@ pub fn load(path: &str) -> Result<Binary, String> {
         debug_structs: vec![],
         debug_locals: vec![],
     };
-    match Object::parse(&bytes) {
+    match Object::parse(bytes.as_slice()) {
         Ok(Object::Elf(elf)) => {
-            load_elf(&mut bin, &elf, &bytes);
+            load_elf(&mut bin, &elf, bytes.as_slice());
         }
         Ok(Object::PE(pe)) => {
-            load_pe(&mut bin, &pe, &bytes);
+            load_pe(&mut bin, &pe, bytes.as_slice());
             if matches!(bin.arch, Arch::X64 | Arch::Arm64 | Arch::Arm32 | Arch::Thumb) {
                 bin.func_hints = crate::hints::pe_pdata(&bin, pe.image_base as u64);
             }
         }
-        Ok(Object::Mach(mach)) => load_mach(&mut bin, mach, &bytes)?,
+        Ok(Object::Mach(mach)) => load_mach(&mut bin, mach, bytes.as_slice())?,
         _ => {}
     }
     if bin.format.is_empty() {
-        // Move raw inputs into their segment so loading doesn't duplicate the entire file.
-        load_raw(&mut bin, bytes);
+        // Retain raw inputs directly in their segment without copying the source image.
+        load_raw(&mut bin);
     } else {
-        // Parsed object records borrow the source bytes; the match ends their borrow here.
-        drop(bytes);
+        // Parsed segments refer to the shared source image by file offset.
     }
     crate::dwarf::apply(&mut bin);
     bin.symbols.sort();
@@ -448,7 +487,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
 pub static RAW_PREF: std::sync::Mutex<Option<(Arch, bool, u64)>> = std::sync::Mutex::new(None);
 pub static RAW_ENTRY_PREF: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
-fn load_raw(bin: &mut Binary, bytes: Vec<u8>) {
+fn load_raw(bin: &mut Binary) {
     let pref = RAW_PREF.lock().ok().and_then(|g| *g);
     let entry = RAW_ENTRY_PREF.lock().ok().and_then(|g| *g);
     let (arch, big, base) = pref.unwrap_or((Arch::X64, false, 0));
@@ -465,11 +504,14 @@ fn load_raw(bin: &mut Binary, bytes: Vec<u8>) {
     } else {
         "The file format wasn't recognised; it was loaded as raw x86-64 code at address 0. Use Tools > Hex to Code to pick another CPU.".into()
     });
+    let raw_data = bin.file_data.clone();
+    let raw_size = raw_data.len() as u64;
     bin.segments.push(Segment {
         name: "RAW".into(),
         start: base,
-        size: bytes.len() as u64,
-        data: Arc::new(bytes),
+        size: raw_size,
+        file_len: raw_size,
+        data: raw_data,
         exec: true,
         write: false,
         file_offset: Some(0),
@@ -539,20 +581,21 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             next_object_addr = start.saturating_add(sh.sh_size).saturating_add(0x1000);
             start
         } else { sh.sh_addr };
-        let (data, foff) = if sh.sh_type == SHT_NOBITS {
-            (vec![], None)
+        let (file_len, foff) = if sh.sh_type == SHT_NOBITS {
+            (0, None)
         } else {
-            let Some(data) = checked_file_range(bytes, sh.sh_offset, sh.sh_size) else {
+            let Some(_) = checked_file_range(bytes, sh.sh_offset, sh.sh_size) else {
                 note_invalid_file_range(bin, format!("Skipped ELF section `{name}` because its declared file range is outside the input."));
                 continue;
             };
-            (data.to_vec(), Some(sh.sh_offset))
+            (sh.sh_size, Some(sh.sh_offset))
         };
         bin.segments.push(Segment {
             name,
             start: start_addr,
             size: sh.sh_size,
-            data: Arc::new(data),
+            file_len,
+            data: Arc::new(Vec::new()),
             exec: sh.sh_flags as u32 & SHF_EXECINSTR != 0,
             write: sh.sh_flags as u32 & SHF_WRITE != 0,
             file_offset: foff,
@@ -568,16 +611,16 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
                 note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its file size exceeds its memory size.", ph.p_vaddr));
                 continue;
             }
-            let Some(data) = checked_file_range(bytes, ph.p_offset, ph.p_filesz) else {
+            let Some(_) = checked_file_range(bytes, ph.p_offset, ph.p_filesz) else {
                 note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its declared file range is outside the input.", ph.p_vaddr));
                 continue;
             };
-            let data = data.to_vec();
             bin.segments.push(Segment {
                 name: format!("LOAD{}", bin.segments.len()),
                 start: ph.p_vaddr,
                 size: ph.p_memsz,
-                data: Arc::new(data),
+                file_len: ph.p_filesz,
+                data: Arc::new(Vec::new()),
                 exec: ph.is_executable(),
                 write: ph.is_write(),
                 file_offset: Some(ph.p_offset),
@@ -889,20 +932,17 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
     for s in &pe.sections {
         let name = s.name().unwrap_or("?").to_string();
         let vsize = (s.virtual_size.max(s.size_of_raw_data)) as u64;
-        let data = if s.size_of_raw_data == 0 {
-            Vec::new()
-        } else if let Some(data) = checked_file_range(bytes, s.pointer_to_raw_data as u64, s.size_of_raw_data as u64) {
-            data.to_vec()
-        } else {
+        if s.size_of_raw_data != 0 && checked_file_range(bytes, s.pointer_to_raw_data as u64, s.size_of_raw_data as u64).is_none() {
             note_invalid_file_range(bin, format!("Skipped PE section `{name}` because its declared file range is outside the input."));
             continue;
-        };
+        }
         let ch = s.characteristics;
         bin.segments.push(Segment {
             name,
             start: base + s.virtual_address as u64,
             size: vsize,
-            data: Arc::new(data),
+            file_len: s.size_of_raw_data as u64,
+            data: Arc::new(Vec::new()),
             exec: ch & goblin::pe::section_table::IMAGE_SCN_MEM_EXECUTE != 0,
             write: ch & goblin::pe::section_table::IMAGE_SCN_MEM_WRITE != 0,
             file_offset: Some(s.pointer_to_raw_data as u64),
@@ -1157,7 +1197,7 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
                 continue;
             }
             bin.slice = id.to_string();
-            bin.file_base = offset as u64;
+            bin.file_base = bin.file_base.saturating_add(offset as u64);
             bin.notes.push(format!("Mach-O fileset: opened embedded entry '{id}' at file offset 0x{offset:X}."));
             load_macho(bin, &child, child_slice);
             return;
@@ -1166,7 +1206,7 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
             let Some(child_slice) = slice.get(offset..) else { return };
             let Ok(child) = goblin::mach::MachO::parse(child_slice, 0) else { return };
             bin.slice = id.clone();
-            bin.file_base = offset as u64;
+            bin.file_base = bin.file_base.saturating_add(offset as u64);
             bin.notes.push(format!("Mach-O fileset: requested entry unavailable; opened fallback '{id}' at file offset 0x{offset:X}."));
             load_macho(bin, &child, child_slice);
             return;
@@ -1249,13 +1289,14 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
                     start
                 } else { sec.addr };
                 let zerofill = matches!(sec.flags & 0xff, 0x1 | 0xc | 0x12);
-                let d = if zerofill { vec![] } else { data.to_vec() };
+                let file_len = if zerofill { 0 } else { data.len() as u64 };
                 let exec = sec.flags & 0x8000_0000 != 0 || sec.flags & 0x400 != 0;
                 bin.segments.push(Segment {
                     name: format!("{segname},{sname}"),
                     start: start_addr,
                     size: sec.size,
-                    data: Arc::new(d),
+                    file_len,
+                    data: Arc::new(Vec::new()),
                     exec,
                     write: seg.initprot & 2 != 0,
                     file_offset: if zerofill { None } else { Some(sec.offset as u64) },
@@ -1323,7 +1364,7 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
         }
     }
     if let Some(unwind) = bin.segments.iter().find(|s| s.name.ends_with(",__unwind_info")) {
-        let mut starts = crate::hints::macho_unwind_info(&unwind.data, text_base, bin);
+        let mut starts = crate::hints::macho_unwind_info(bin.segment_bytes(unwind), text_base, bin);
         bin.func_hints.append(&mut starts);
         bin.func_hints.sort_unstable();
         bin.func_hints.dedup();
@@ -1618,6 +1659,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         exports: vec![],
         libraries: vec![],
         file_size: total,
+        file_data: Arc::new(Vec::new()),
         notes: vec![format!("Raw code loaded as {}{}.", spec.arch.name(), if spec.big { " (big-endian)" } else { "" })],
         slices: vec![],
         big_endian: spec.big,
@@ -1637,6 +1679,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
             name: if spec.segs.len() == 1 { "RAW".into() } else { format!("RAW{}", i + 1) },
             start: *start,
             size: data.len() as u64,
+            file_len: data.len() as u64,
             data: Arc::new(data.clone()),
             exec: true,
             write: false,
