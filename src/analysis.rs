@@ -948,12 +948,41 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
     let ptr = (bin.bitness() / 8) as usize;
     let mut table = 0u64;
     let mut rel = false;
+    let mut entry_width = ptr;
     let mut bound: Option<u64> = None;
     if jmp.op0_kind() == OpKind::Memory {
-        if jmp.memory_index() == Register::None || jmp.memory_base() != Register::None {
+        if jmp.memory_index() == Register::None {
             return vec![];
         }
-        table = jmp.memory_displacement64();
+        entry_width = jmp.memory_index_scale() as usize;
+        if !matches!(entry_width, 4 | 8) { return vec![]; }
+        let displacement = jmp.memory_displacement64() as i64;
+        table = if jmp.memory_base() == Register::None {
+            jmp.memory_displacement64()
+        } else if jmp.is_ip_rel_memory_operand() {
+            jmp.ip_rel_memory_address()
+        } else {
+            let base = jmp.memory_base().full_register();
+            let mut resolved = None;
+            for (&previous, _) in insns.range(..at).rev().take(16) {
+                let Some((setup, _)) = decode_at(bin, previous) else { continue };
+                if setup.op0_kind() != OpKind::Register || setup.op0_register().full_register() != base { continue; }
+                if setup.mnemonic() == Mnemonic::Lea && setup.op1_kind() == OpKind::Memory && setup.is_ip_rel_memory_operand() {
+                    resolved = Some(setup.ip_rel_memory_address());
+                } else if setup.mnemonic() == Mnemonic::Mov {
+                    resolved = match setup.op1_kind() {
+                        OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 => Some(setup.immediate(1)),
+                        OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 => Some(setup.immediate(1)),
+                        OpKind::Immediate64 => Some(setup.immediate64()),
+                        _ => None,
+                    };
+                }
+                break;
+            }
+            let Some(base) = resolved else { return vec![] };
+            let Some(base) = base.checked_add_signed(displacement) else { return vec![] };
+            base
+        };
     } else {
         let mut seen_idx_load = false;
         let mut prev: Vec<u64> = insns.range(..at).rev().take(16).map(|(a, _)| *a).collect();
@@ -999,7 +1028,7 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
     let count = switch_count(bound);
     let mut out: Vec<u64> = vec![];
     for k in 0..count {
-        let Some(entry_addr) = switch_entry_addr(table, k, if rel { 4 } else { ptr as usize }) else { break };
+        let Some(entry_addr) = switch_entry_addr(table, k, if rel { 4 } else { entry_width }) else { break };
         let t = if rel {
             let b = bin.read(entry_addr, 4);
             if b.len() < 4 {
@@ -1010,11 +1039,11 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
             let Some(target) = target else { break };
             target
         } else {
-            let b = bin.read(entry_addr, ptr);
-            if b.len() < ptr {
+            let b = bin.read(entry_addr, entry_width);
+            if b.len() < entry_width {
                 break;
             }
-            if ptr == 8 { u64::from_le_bytes(b.try_into().unwrap()) } else { u32::from_le_bytes(b.try_into().unwrap()) as u64 }
+            if entry_width == 8 { u64::from_le_bytes(b.try_into().unwrap()) } else { u32::from_le_bytes(b.try_into().unwrap()) as u64 }
         };
         let near = t.abs_diff(fstart) < 0x40_0000;
         if !bin.is_exec(t) || !near || decode_info(bin, t).is_none() {

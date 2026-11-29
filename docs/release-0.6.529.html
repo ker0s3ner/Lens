@@ -21,6 +21,7 @@
 <li>Render PDB pointers to procedures as C function-pointer declarators while preserving pointer-valued function returns and pointer-sized struct fields.</li>
 <li>Render PDB pointers to fixed arrays with correct C pointer-to-array precedence and pointer-sized field layout.</li>
 <li>Preserve callback parameters in PDB procedure prototypes by parsing the outer function signature with balanced parentheses.</li>
+<li>Recover x86/x64 indirect jump tables whose scaled index uses a base from RIP-relative <code>LEA</code> or immediate <code>MOV</code>.</li>
 <li>Recover Thumb <code>TBB</code>/<code>TBH</code> tables when <code>ADR</code> or PC-relative <code>ADD</code>/<code>SUB</code> establishes the table base in a register.</li>
 <li>Resolve table bases loaded from PC-relative Thumb literal-pool entries using target byte order.</li>
 <li>Import CodeView <code>LF_ALIAS</code> and legacy <code>LF_ALIAS_ST</code> typedefs into the Types database, preserving alias names and known storage widths.</li>
