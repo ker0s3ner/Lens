@@ -313,7 +313,7 @@ fn behavior_api_category(api: &str) -> &'static str {
         "sandbox"
     } else if ["credread", "credwrite", "creddelete", "credenumerate", "lsaretrieveprivatedata", "secitemcopymatching", "seckeychainfindgenericpassword", "pam_get_authtok", "getpass"].iter().any(|name| api.contains(name)) {
         "credentials"
-    } else if ["createtoolhelp32snapshot", "process32first", "process32next", "thread32first", "thread32next", "module32first", "module32next", "enumprocesses", "enumprocessmodules", "getmodulebasename", "getmodulefilenameex", "openthread", "suspendthread", "resumethread", "thread_suspend", "thread_resume", "thread_terminate", "task_for_pid", "task_suspend", "task_resume", "task_terminate", "task_info", "getthreadcontext", "getthreadid", "getprocessid", "getexitcodeprocess", "getexitcodethread", "waitforsingleobject", "waitformultipleobjects"].iter().any(|name| api.contains(name)) {
+    } else if ["createtoolhelp32snapshot", "process32first", "process32next", "thread32first", "thread32next", "module32first", "module32next", "enumprocesses", "enumprocessmodules", "getmodulebasename", "getmodulefilenameex", "queryfullprocessimagename", "getprocessimagefilename", "openthread", "suspendthread", "resumethread", "thread_suspend", "thread_resume", "thread_terminate", "task_for_pid", "task_suspend", "task_resume", "task_terminate", "task_info", "getthreadcontext", "getthreadid", "getprocessid", "getexitcodeprocess", "getexitcodethread", "waitforsingleobject", "waitformultipleobjects"].iter().any(|name| api.contains(name)) {
         "process"
     } else if ["bcrypt", "ncrypt", "crypt", "evp_", "aes_", "rsa_", "sha256", "md5", "cc_sha", "cc_md5", "cccrypt", "seckey", "secrandom", "mbedtls", "sodium_", "gcry_"].iter().any(|name| api.contains(name)) {
         "cryptography"
@@ -422,6 +422,12 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         } else {
             "reported API success; inspect the debugger-present output parameter"
         }.into());
+    }
+    if matches!(name.as_str(), "queryfullprocessimagenamea" | "queryfullprocessimagenamew") {
+        return Some(if numeric == 0 { "reported image-path query failure; inspect GetLastError" } else { "reported image-path query success; inspect the output buffer and character count" }.into());
+    }
+    if matches!(name.as_str(), "getprocessimagefilenamea" | "getprocessimagefilenamew") {
+        return Some(if numeric == 0 { "reported image-path query failure" } else { "reported image-path character count; inspect the output buffer" }.into());
     }
     if matches!(name.as_str(), "writefile" | "writefilea" | "writefilew" | "writefileex" | "writefileexa" | "writefileexw") {
         return Some(if numeric == 0 {

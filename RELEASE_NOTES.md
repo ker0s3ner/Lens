@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Add typed `QueryFullProcessImageNameA/W` and `GetProcessImageFileNameA/W` inspection calls, process-event categories, and API-specific BOOL/character-count result summaries.
 - Add typed `Nt/ZwQueryInformationThread` events and symbolize common thread-information classes, including `ThreadHideFromDebugger` and `ThreadBreakOnTermination`.
 - Import PDB function-pointer typedef aliases into the Types database with the alias name in the correct C declarator position.
 - Type remote-debugger checks, thread-information controls, and debug-output calls; summarize `IsDebuggerPresent` detections and distinguish `CheckRemoteDebuggerPresent` API success from its output result.
