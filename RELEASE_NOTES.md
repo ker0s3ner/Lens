@@ -1,3 +1,23 @@
+# Lens 0.6.546 — Fourier
+
+Dense call graphs now use a smaller edge budget and cached edge geometry, reducing the work required to open and repaint the view. When the graph is truncated, relationships to the selected function are kept ahead of surrounding links.
+
+- Limit dense call graphs to 768 rendered edges and report when the edge limit is reached.
+- Keep direct outgoing edges from the selected function before surrounding relationships.
+- Keep direct incoming caller edges to the selected function before surrounding relationships.
+- Precompute each call-graph curve's four control points when the graph is built.
+- Precompute each curve's clipping bounds when the graph is built.
+- Reuse cached curve geometry across repaints.
+- Apply pan transforms to cached graph-coordinate points without rebuilding routes.
+- Apply zoom transforms to cached graph-coordinate points without rebuilding routes.
+- Draw straight edges instead of cubic curves below 55% zoom.
+- Skip arrowhead polygons in the simplified zoomed-out rendering mode.
+- Use shared node-size and layer-spacing constants for node rectangles and edge anchors.
+- Preserve endpoint hover highlighting with cached edge geometry.
+- Keep viewport culling so offscreen edges are skipped before painting.
+- Preserve the existing node and neighbor caps for unusually large call graphs.
+- Continue to show explicit truncation feedback when relationships are omitted.
+
 # Lens 0.6.545 — Fourier
 
 Jump-table switches now structure cases whose bodies span straight-line basic blocks. The decompiler retains case fallthrough and shared exits when their control flow is unambiguous, and leaves branching or overlapping regions in the existing goto form.
