@@ -13,7 +13,7 @@
 - Omit guessed call arguments and emit an explanatory pseudocode comment when a typed scalar layout needs unsupported multi-register placement.
 - Decline automatic aggregate placement until imported field layouts are available to the ABI classifier.
 
-The mapper still does not reconstruct split multi-register scalars, homogeneous floating aggregates, stack arguments set up in predecessor blocks, or indirect-call prototypes. GitHub Actions release gates must pass before publication. No local app build or installation was performed.
+The mapper still does not reconstruct split multi-register scalars, homogeneous floating aggregates, stack arguments set up in predecessor blocks, or indirect-call prototypes. GitHub Actions passed unit tests, smoke corpus, golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `87060b46b59fbd7cc6b140f7762226e3308115a6b884704e328587b9f0c8ed58`. No local app build or installation was performed.
 
 
 # Lens 0.6.534 — Fourier
