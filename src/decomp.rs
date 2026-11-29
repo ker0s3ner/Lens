@@ -248,7 +248,18 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
         .trim_start_matches("enum ")
         .trim();
     if let Some(def) = structs.iter().find(|def| def.name == name) {
-        if def.is_enum { return Some(ScalarClass::Integer { bits: 32, signed: true }); }
+        if def.is_enum {
+            let min = def.enum_values.iter().map(|item| item.value).min().unwrap_or(0);
+            let max = def.enum_values.iter().map(|item| item.value).max().unwrap_or(0);
+            let (bits, signed) = if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
+                (32, true)
+            } else if min >= 0 && max <= u32::MAX as i64 {
+                (32, false)
+            } else {
+                (64, true)
+            };
+            return Some(ScalarClass::Integer { bits, signed });
+        }
         return def.alias_of.as_deref().and_then(|alias| scalar_class(alias, structs, depth + 1));
     }
     let (bits, signed) = match name {
@@ -261,6 +272,8 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
         "unsigned" | "unsigned int" | "uint32_t" | "u32" | "char32_t" | "DWORD" | "ULONG" => (32, false),
         "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "i64" => (64, true),
         "unsigned long long" | "unsigned long long int" | "uint64_t" | "u64" | "QWORD" => (64, false),
+        "__int128" | "__int128_t" | "int128_t" => (128, true),
+        "unsigned __int128" | "__uint128" | "__uint128_t" | "uint128_t" => (128, false),
         "float" => return Some(ScalarClass::Float { bits: 32 }),
         "double" => return Some(ScalarClass::Float { bits: 64 }),
         "long double" => return Some(ScalarClass::Float { bits: 80 }),
@@ -300,6 +313,7 @@ fn common_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDe
         (16, true) => "int16_t", (16, false) => "uint16_t",
         (32, true) => "int32_t", (32, false) => "uint32_t",
         (64, true) => "int64_t", (64, false) => "uint64_t",
+        (128, true) => "int128_t", (128, false) => "uint128_t",
         _ => return None,
     }.into())
 }
@@ -324,13 +338,18 @@ fn promote_integer_type(ty: &str, structs: &[crate::types::StructDef]) -> Option
     }
 }
 
-/// Apply C's integer promotion to unary arithmetic while retaining floating
-/// operand types. Unary `+`, `-`, and `~` operate on promoted integer values,
-/// so byte/word temporaries produce `int` results in pseudocode and inference.
-fn unary_arithmetic_result_type(ty: &str, structs: &[crate::types::StructDef]) -> Option<String> {
-    match scalar_class(ty, structs, 0)? {
-        ScalarClass::Integer { .. } => promote_integer_type(ty, structs),
-        ScalarClass::Float { .. } => Some(ty.to_string()),
+/// Apply C's integer promotions to unary arithmetic. Floating `+` and `-`
+/// retain their type, while `~` remains unresolved for floating operands.
+fn unary_arithmetic_result_type(
+    op: &str,
+    ty: &str,
+    structs: &[crate::types::StructDef],
+) -> Option<String> {
+    match (op, scalar_class(ty, structs, 0)?) {
+        ("~", ScalarClass::Integer { .. }) => promote_integer_type(ty, structs),
+        ("~", ScalarClass::Float { .. }) => None,
+        (_, ScalarClass::Integer { .. }) => promote_integer_type(ty, structs),
+        (_, ScalarClass::Float { .. }) => Some(ty.to_string()),
     }
 }
 
@@ -434,7 +453,9 @@ fn arithmetic_scalar_type(ty: &str, structs: &[crate::types::StructDef], depth: 
             | "unsigned long long" | "unsigned long long int" | "int8_t"
             | "uint8_t" | "int16_t" | "uint16_t" | "int32_t" | "uint32_t"
             | "int64_t" | "uint64_t" | "i8" | "u8" | "i16" | "u16" | "i32"
-            | "u32" | "i64" | "u64" | "bool" | "_Bool" | "float" | "double" | "long double"
+            | "u32" | "i64" | "u64" | "__int128" | "__int128_t" | "int128_t"
+            | "unsigned __int128" | "__uint128" | "__uint128_t" | "uint128_t"
+            | "bool" | "_Bool" | "float" | "double" | "long double"
             | "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" | "ptrdiff_t"
             | "off_t" | "time_t" | "pid_t" | "socklen_t" | "long32" | "BYTE" | "byte" | "WORD"
             | "DWORD" | "QWORD" | "HRESULT" | "ULONG" | "ULONG_PTR" | "DWORD_PTR"
@@ -760,9 +781,9 @@ impl Fmt<'_> {
                 )
             }
             Ex::Un("!", _) => Some("int".into()),
-            Ex::Un("+" | "-" | "~", inner) => self
+            Ex::Un(op @ ("+" | "-" | "~"), inner) => self
                 .expression_type(inner)
-                .and_then(|ty| unary_arithmetic_result_type(&ty, self.structs)),
+                .and_then(|ty| unary_arithmetic_result_type(op, &ty, self.structs)),
             _ => None,
         }
     }
@@ -4763,8 +4784,8 @@ fn render_expression_type(
             structs,
         ),
         Ex::Un("!", _) => Some("int".into()),
-        Ex::Un("+" | "-" | "~", inner) => render_expression_type(inner, types, structs, abi)
-            .and_then(|ty| unary_arithmetic_result_type(&ty, structs)),
+        Ex::Un(op @ ("+" | "-" | "~"), inner) => render_expression_type(inner, types, structs, abi)
+            .and_then(|ty| unary_arithmetic_result_type(op, &ty, structs)),
         Ex::Tern(_, yes, no) => {
             let yes_ty = render_expression_type(yes, types, structs, abi);
             let no_ty = render_expression_type(no, types, structs, abi);
