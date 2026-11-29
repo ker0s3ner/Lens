@@ -1,6 +1,6 @@
 # Lens 0.6.554 — Fourier
 
-Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. CO-RE relocation and kernel runtime verification remain outside this release.
+Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. Pseudocode also names 20 common Linux helper IDs, uses their typed argument lists, and models endian conversion and 32/64-bit min/max instructions. CO-RE relocation and kernel runtime verification remain outside this release.
 
 - Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
 - Add eBPF to the architecture selector and CLI raw-architecture list.
@@ -11,6 +11,8 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Recover unconditional and conditional BPF jump destinations from signed instruction offsets.
 - Respect ELF byte order when decoding BPF jump offsets and call immediates.
 - Keep helper IDs out of the direct-address call/reference path.
+- Name 20 stable Linux helper IDs, including map access, time/random, task identity, packet reads, perf output, and ring-buffer operations.
+- Render known helper calls with their helper names and typed BPF ABI arguments; leave unknown IDs as raw calls.
 - Resolve BPF pseudo-calls to mapped function addresses in linked and relocatable code.
 - Apply `R_BPF_64_32` relocations for global and section-symbol subprogram calls.
 - Apply `R_BPF_64_64` relocations to validated `lddw` wide-immediate pairs.
@@ -18,6 +20,8 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Model the BPF ABI with `r0` return, `r1`–`r5` arguments, `r6`–`r9` callee-saved, and `r10` frame pointer.
 - Lift `lddw` assignments into register values so relocated global-data addresses can be named.
 - Lift common `mov`, arithmetic, bitwise, shift, division, remainder, and negation operations.
+- Lift 16/32/64-bit big- and little-endian conversion instructions according to the ELF byte order.
+- Lift unsigned and signed 32/64-bit minimum and maximum operations with matching comparison types.
 - Preserve 32-bit ALU zero-extension and distinguish signed comparisons and arithmetic shifts.
 - Recover byte, halfword, word, and doubleword stack loads and stores.
 - Retain safe fallback behavior for unsupported BPF instructions and unresolved relocations.
@@ -48,7 +52,7 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Bound BTF section size, type count, string access, recursion depth, and all file/address ranges.
 - Keep unsupported BTF kinds and invalid or unmapped records out of imported type data.
 - Leave CO-RE relocations, `.BTF.ext`, split BTF, verifier semantics, and kernel runtime debugging unsupported.
-- Provisional IDA Pro parity estimate is 48.8% weighted capability coverage; the 50% target remains unmet.
+- Provisional IDA Pro parity estimate is 49.0% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier

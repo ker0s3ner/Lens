@@ -463,6 +463,34 @@ fn mips_fcc_index(ops: &[String]) -> u8 {
     }).unwrap_or(0)
 }
 
+/// Stable Linux eBPF helper IDs from `linux/bpf.h`. Unknown IDs are left as
+/// raw calls because helper numbering is kernel ABI, not an ELF property.
+fn bpf_helper_name(id: i64) -> Option<&'static str> {
+    Some(match id {
+        1 => "bpf_map_lookup_elem",
+        2 => "bpf_map_update_elem",
+        3 => "bpf_map_delete_elem",
+        4 => "bpf_probe_read",
+        5 => "bpf_ktime_get_ns",
+        6 => "bpf_trace_printk",
+        7 => "bpf_get_prandom_u32",
+        8 => "bpf_get_smp_processor_id",
+        12 => "bpf_tail_call",
+        14 => "bpf_get_current_pid_tgid",
+        15 => "bpf_get_current_uid_gid",
+        16 => "bpf_get_current_comm",
+        25 => "bpf_perf_event_output",
+        35 => "bpf_probe_read_str",
+        45 => "bpf_skb_load_bytes",
+        113 => "bpf_ringbuf_output",
+        130 => "bpf_ringbuf_reserve",
+        131 => "bpf_ringbuf_submit",
+        132 => "bpf_ringbuf_discard",
+        133 => "bpf_ringbuf_query",
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Debug)]
 struct M {
     base: R,
@@ -890,7 +918,7 @@ impl<'a> Dc<'a> {
     fn g_call(&mut self, st: &mut St, addr: u64, callee: Ex, noret: bool) {
         let abi = ABI.with(|a| a.borrow().as_ref().cloned());
         let (arg_regs, caller, hard_float): (Vec<u8>, Vec<u8>, bool) = abi.as_ref().map(|x| (x.args.clone(), x.caller_saved.clone(), x.hard_float)).unwrap_or_default();
-        let proto = if hard_float {
+        let proto = if hard_float || self.bin.arch == Arch::Bpf {
             match &callee { Ex::Var(name) => crate::protos::find(name), _ => None }
         } else { None };
         let mut call_args_incomplete = false;
@@ -1064,6 +1092,10 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
             Flow::Call | Flow::IndirectCall => {
                 let (callee, nr, skip) = if info.flow == Flow::Call && info.target != 0 {
                     dc.g_target_call(&info)
+                } else if dc.bin.arch == Arch::Bpf && mn == "call" {
+                    ops.first().and_then(|operand| parse_imm(operand)).and_then(bpf_helper_name)
+                        .map(|name| (Ex::Var(name.into()), false, false))
+                        .unwrap_or_else(|| (Ex::Raw(raw.ops.clone()), false, false))
                 } else if info.mem != 0 && (dc.names.contains_key(&info.mem) || dc.an.import_slot.contains_key(&info.mem)) {
                     let n = dc.callee_name(info.mem);
                     let nr = is_noreturn_name(&n);
@@ -1269,6 +1301,21 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             set(dc, st, 0, value);
             return;
         }
+        if matches!(mn, "be16" | "be32" | "be64" | "le16" | "le32" | "le64") {
+            let bits = mn[2..].parse::<u8>().unwrap_or(64);
+            let swap = mn.starts_with("be") != dc.bin.big;
+            let source = dc.g_val(st, o(0), None);
+            let ty = match bits { 16 => "uint16_t", 32 => "uint32_t", _ => "uint64_t" };
+            let value = if swap {
+                Ex::Call(Box::new(var(match bits { 16 => "__builtin_bswap16", 32 => "__builtin_bswap32", _ => "__builtin_bswap64" })), vec![source])
+            } else if bits < 64 {
+                Ex::Cast(ty, Box::new(source))
+            } else {
+                source
+            };
+            set(dc, st, 0, value);
+            return;
+        }
         let size = if mn.ends_with('b') { 1 } else if mn.ends_with('h') { 2 } else if mn.ends_with("dw") { 8 } else if mn.ends_with('w') { 4 } else { 8 };
         if mn.starts_with("ldx") {
             if let Some((memory, _)) = parse_mem(fm, ops, 1) {
@@ -1291,12 +1338,12 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             }
             return;
         }
-        if matches!(base_mn, "mov" | "add" | "sub" | "mul" | "div" | "sdiv" | "mod" | "smod" | "or" | "and" | "xor" | "lsh" | "rsh" | "arsh" | "neg") {
+        if matches!(base_mn, "mov" | "add" | "sub" | "mul" | "div" | "sdiv" | "mod" | "smod" | "or" | "and" | "xor" | "lsh" | "rsh" | "arsh" | "neg" | "min" | "max" | "smin" | "smax") {
             let value = if base_mn == "mov" {
                 dc.g_val(st, o(1), None)
             } else {
                 let width = if mn.ends_with("32") { 4 } else { 8 };
-                let signed = matches!(base_mn, "sdiv" | "smod" | "arsh");
+                let signed = matches!(base_mn, "sdiv" | "smod" | "arsh" | "smin" | "smax");
                 let cast = if signed {
                     if width == 4 { "int32_t" } else { "int64_t" }
                 } else if width == 4 { "uint32_t" } else { "uint64_t" };
@@ -1312,6 +1359,8 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 "and" => bin("&", left, right), "xor" => bin("^", left, right),
                 "lsh" => bin("<<", left, right), "rsh" => bin(">>", Ex::Cast("uint64_t", Box::new(left)), right),
                 "arsh" => bin(">>", Ex::Cast("int64_t", Box::new(left)), right),
+                "min" | "smin" => Ex::Tern(Box::new(bin("<", left.clone(), right.clone())), Box::new(left), Box::new(right)),
+                "max" | "smax" => Ex::Tern(Box::new(bin(">", left.clone(), right.clone())), Box::new(left), Box::new(right)),
                 "neg" => Ex::Un("-", Box::new(left)),
                 _ => unreachable!(),
                 }

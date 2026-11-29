@@ -259,6 +259,17 @@ pub fn count_builtin_names() -> Vec<String> {
 }
 
 const LIBRARY: &str = r#"
+// ---- Linux eBPF helpers (stable helper IDs; only common base helpers are modeled)
+void *bpf_map_lookup_elem(void *map, const void *key); long bpf_map_update_elem(void *map, const void *key, const void *value, uint64_t flags); long bpf_map_delete_elem(void *map, const void *key);
+long bpf_probe_read(void *dst, uint32_t size, const void *unsafe_ptr); uint64_t bpf_ktime_get_ns(void); long bpf_trace_printk(const char *fmt, uint32_t fmt_size, ...);
+uint32_t bpf_get_prandom_u32(void); uint32_t bpf_get_smp_processor_id(void); long bpf_tail_call(void *ctx, void *map, uint32_t index);
+uint64_t bpf_get_current_pid_tgid(void); uint64_t bpf_get_current_uid_gid(void); long bpf_get_current_comm(char *buf, uint32_t size);
+long bpf_perf_event_output(void *ctx, void *map, uint64_t flags, void *data, uint32_t size); long bpf_probe_read_str(void *dst, uint32_t size, const void *unsafe_ptr);
+long bpf_skb_load_bytes(void *skb, uint32_t offset, void *to, uint32_t len); long bpf_ringbuf_output(void *ringbuf, void *data, uint64_t size, uint64_t flags);
+void *bpf_ringbuf_reserve(void *ringbuf, uint64_t size, uint64_t flags); void bpf_ringbuf_submit(void *data, uint64_t flags); void bpf_ringbuf_discard(void *data, uint64_t flags);
+uint64_t bpf_ringbuf_query(void *ringbuf, uint64_t flags);
+// ---- byte-order intrinsics used by eBPF endian-conversion instructions
+uint16_t __builtin_bswap16(uint16_t value); uint32_t __builtin_bswap32(uint32_t value); uint64_t __builtin_bswap64(uint64_t value);
 // ---- program entry
 int main(int argc, char **argv, char **envp);
 // ---- string / memory
