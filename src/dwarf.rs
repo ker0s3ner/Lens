@@ -32,6 +32,9 @@ pub struct DebugLocal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebugLocalLocation {
     Stack(i64),
+    /// Offset from a DWARF frame-base register. Generic decompilers normalize
+    /// this against their observed frame-pointer position before matching it.
+    FrameStack { register: u16, offset: i64 },
     Register(u16),
 }
 
@@ -330,11 +333,14 @@ fn frame_local_expression_location(
     let mut operations = expression.operations(encoding);
     let location = match operations.next().ok()?? {
         gimli::Operation::FrameOffset { offset } => match frame_base? {
-            FrameBase::Register(_) => DebugLocalLocation::Stack(offset),
+            FrameBase::Register(register) => DebugLocalLocation::FrameStack { register, offset },
             FrameBase::CallFrameCfa(delta) => DebugLocalLocation::Stack(offset.checked_add(delta)?),
         },
         gimli::Operation::RegisterOffset { register, offset, .. }
-            if frame_base.is_some_and(|base| matches!(base, FrameBase::Register(base) if register.0 == base)) => DebugLocalLocation::Stack(offset),
+            if frame_base.is_some_and(|base| matches!(base, FrameBase::Register(base) if register.0 == base)) =>
+        {
+            DebugLocalLocation::FrameStack { register: register.0, offset }
+        }
         gimli::Operation::Register { register } => DebugLocalLocation::Register(register.0),
         _ => return None,
     };
@@ -680,7 +686,7 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                     let Some(name) = inherited_name(&c, &unit, e.offset(), 0) else { continue; };
                     if name.is_empty() { continue; }
                     let Some(location) = frame_local_location(&dwarf, &unit, e, unit.encoding(), local_frame_base) else { continue; };
-                    if matches!(location, DebugLocalLocation::Stack(offset) if offset >= 0) { continue; }
+                    if matches!(location, DebugLocalLocation::Stack(offset) | DebugLocalLocation::FrameStack { offset, .. } if offset >= 0) { continue; }
                     let Some(type_offset) = inherited_type(&unit, e.offset(), 0) else { continue; };
                     let ty = tidy(&type_name(&c, &unit, Some(type_offset), 0));
                     if ty == "void" { continue; }

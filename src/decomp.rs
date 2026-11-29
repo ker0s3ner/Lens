@@ -2299,6 +2299,19 @@ fn dwarf_register_name(arch: crate::loader::Arch, register: u16) -> Option<Strin
     }
 }
 
+fn dwarf_frame_register(arch: crate::loader::Arch) -> Option<u16> {
+    use crate::loader::Arch;
+    match arch {
+        Arch::Arm64 => Some(29),
+        Arch::Arm32 | Arch::Thumb => Some(11),
+        Arch::RiscV32 | Arch::RiscV64 => Some(8),
+        Arch::Mips32 | Arch::Mips64 => Some(30),
+        Arch::Ppc32 | Arch::Ppc64 => Some(31),
+        Arch::M68k => Some(14),
+        _ => None,
+    }
+}
+
 fn argument_variable(index: usize, registers: &[String]) -> String {
     registers.get(index).cloned().unwrap_or_else(|| format!("a{}", index + 1))
 }
@@ -4651,8 +4664,8 @@ fn decompile_inner(
         }).unwrap_or_default())
     };
     // Match DWARF stack/register locations to Lens variables. Stack offsets are
-    // accepted only for recognized x86 frame-pointer functions. Register locals
-    // use architecture-specific DWARF numbering where Lens tracks that register.
+    // accepted only when Lens observed the corresponding frame slot; register
+    // locals use architecture-specific DWARF numbering where Lens tracks it.
     let mut debug_local_slots = BTreeMap::<String, Option<(String, String)>>::new();
     for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
         let slot = match local.location {
@@ -4661,11 +4674,28 @@ fn decompile_inner(
                 if !dc.locals.contains_key(&slot) { continue; }
                 slot
             }
+            crate::dwarf::DebugLocalLocation::FrameStack { register, offset }
+                if x86 && dc.fp && offset < 0 && dwarf_register_name(bin.arch, register).as_deref() == Some("rbp") =>
+            {
+                let slot = format!("var_{:X}", offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
+            crate::dwarf::DebugLocalLocation::FrameStack { register, offset }
+                if !x86 && offset < 0 && dwarf_frame_register(bin.arch) == Some(register) =>
+            {
+                let Some(frame_offset) = sp_in.iter().copied().flatten().find_map(|(_, bp)| bp)
+                    .and_then(|base| base.checked_add(offset))
+                    .filter(|frame_offset| *frame_offset < 0) else { continue; };
+                let slot = format!("var_{:X}", frame_offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
             crate::dwarf::DebugLocalLocation::Register(register) => {
                 let Some(register) = dwarf_register_name(bin.arch, register) else { continue; };
                 register
             }
-            crate::dwarf::DebugLocalLocation::Stack(_) => continue,
+            crate::dwarf::DebugLocalLocation::Stack(_) | crate::dwarf::DebugLocalLocation::FrameStack { .. } => continue,
         };
         let candidate = (local.name.clone(), local.ty.clone());
         debug_local_slots.entry(slot).and_modify(|existing| {

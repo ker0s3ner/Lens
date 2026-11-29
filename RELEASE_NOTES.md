@@ -31,7 +31,8 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Preserve a DWARF local name/type only when every recovered record for that register agrees.
 - Reject unmapped architecture registers and conflicting local names without replacing generated variables.
 - Carry accepted non-x86 DWARF local types into pseudocode declaration and expression type inference.
-- Keep DWARF stack-local recovery restricted to recognized x86 frame-pointer slots.
+- Recover DWARF stack locals from supported x86 and non-x86 frame-pointer locations when the decompiler independently observes the matching stack slot.
+- Keep CFA-only, moving-location, conflicting, or unobserved stack slots on generated conservative paths.
 - Parse bounded base ELF `.BTF` headers, string tables, and supported type records.
 - Import named BTF integer aliases and typedefs into the existing type database.
 - Import supported BTF structure and union member layouts.
@@ -46,7 +47,7 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Bound BTF section size, type count, string access, recursion depth, and all file/address ranges.
 - Keep unsupported BTF kinds and invalid or unmapped records out of imported type data.
 - Leave CO-RE relocations, `.BTF.ext`, split BTF, verifier semantics, and kernel runtime debugging unsupported.
-- Provisional IDA Pro parity estimate is 48.5% weighted capability coverage; the 50% target remains unmet.
+- Provisional IDA Pro parity estimate is 48.7% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier
