@@ -4490,7 +4490,7 @@ fn decompile_inner(
             }
         }
     }
-    sse_types.extend(mips_fp_types);
+    sse_types.extend(float_register_types(bin, f));
     decl_regs.retain(|name| {
         if let Some(ty) = sse_types.get(name) {
             typed.push((ty.clone(), name.clone()));
