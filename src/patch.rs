@@ -30,6 +30,7 @@ pub fn nop_bytes(arch: Arch, big: bool, len: usize) -> Option<Vec<u8>> {
         Arch::Mips32 | Arch::Mips64 => vec![0, 0, 0, 0],
         Arch::Ppc32 | Arch::Ppc64 => if big { vec![0x60, 0, 0, 0] } else { vec![0, 0, 0, 0x60] },
         Arch::M68k => vec![0x4E, 0x71],
+        Arch::Bpf => return None,
         Arch::Other => return None,
     };
     if len % unit.len() != 0 {

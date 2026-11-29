@@ -1,4 +1,4 @@
-//! Non-x86 instruction decoding (ARM64, ARM, Thumb, RISC-V, MIPS, PowerPC) through Capstone.
+//! Non-x86 instruction decoding (ARM64, ARM, Thumb, RISC-V, MIPS, PowerPC, eBPF) through Capstone.
 //! Gives the analysis the same arch-neutral `Insn` summary the x86 path produces, and turns the
 //! text into coloured tokens for the listing.
 
@@ -34,6 +34,7 @@ fn build(arch: Arch, big: bool) -> Option<Capstone> {
         Arch::Ppc32 => Capstone::new().ppc().mode(ppc::ArchMode::Mode32).endian(endian).build(),
         Arch::Ppc64 => Capstone::new().ppc().mode(ppc::ArchMode::Mode64).endian(endian).build(),
         Arch::M68k => Capstone::new().m68k().mode(m68k::ArchMode::M68k000).build(),
+        Arch::Bpf => Capstone::new().bpf().mode(bpf::ArchMode::Ebpf).endian(endian).build(),
         Arch::Other => return None,
     };
     r.ok()
@@ -95,7 +96,7 @@ fn first_reg(ops: &str) -> &str {
 
 const ARM_CC: [&str; 15] = ["eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt"];
 
-fn classify(arch: Arch, mn: &str, ops: &str) -> (Flow, u64) {
+fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8]) -> (Flow, u64) {
     let tgt = last_target(ops).unwrap_or(0);
     let direct = tgt != 0;
     let pick = |direct_flow: Flow, indirect_flow: Flow| if direct { (direct_flow, tgt) } else { (indirect_flow, 0) };
@@ -187,6 +188,33 @@ fn classify(arch: Arch, mn: &str, ops: &str) -> (Flow, u64) {
             "bcc" | "bcs" | "beq" | "bge" | "bgt" | "bhi" | "bhs" | "blo" | "ble" | "bls" | "blt" | "bmi" | "bne" | "bpl" | "bvc" | "bvs" | "bt" | "bf" => pick(Flow::CondJump, Flow::Normal),
             _ => (Flow::Normal, 0),
         },
+        Arch::Bpf => {
+            if mn == "exit" { return (Flow::Ret, 0); }
+            // A source-register nibble of 1 marks a relative pseudo-call to
+            // another BPF function; ordinary helper IDs are not addresses.
+            if mn == "call" {
+                let source_reg = if big { bytes.get(1).map(|b| *b & 0x0f) } else { bytes.get(1).map(|b| *b >> 4) };
+                if bytes.len() >= 8 && source_reg == Some(1) {
+                    if let Ok(immediate) = <[u8; 4]>::try_from(&bytes[4..8]) {
+                        let raw = if big { i32::from_be_bytes(immediate) as i64 } else { i32::from_le_bytes(immediate) as i64 };
+                        let target = (addr as i64).saturating_add(8).saturating_add(raw.saturating_mul(8));
+                        if target >= 0 { return (Flow::Call, target as u64); }
+                    }
+                }
+                return (Flow::IndirectCall, 0);
+            }
+            let is_branch = matches!(mn, "ja" | "ja32" | "jeq" | "jne" | "jneq" | "jgt" | "jge" | "jlt" | "jle" | "jset" | "jsge" | "jsgt" | "jsle" | "jslt" | "jlt32" | "jle32" | "jgt32" | "jge32" | "jeq32" | "jne32" | "jneq32" | "jset32" | "jslt32" | "jsle32" | "jsgt32" | "jsge32");
+            if is_branch && bytes.len() >= 4 {
+                let raw = if bytes.len() >= 4 {
+                    if big { i16::from_be_bytes([bytes[2], bytes[3]]) as i64 } else { i16::from_le_bytes([bytes[2], bytes[3]]) as i64 }
+                } else { 0 };
+                let target = (addr as i64).saturating_add(8).saturating_add(raw.saturating_mul(8));
+                if target >= 0 {
+                    return (if matches!(mn, "ja" | "ja32") { Flow::Jump } else { Flow::CondJump }, target as u64);
+                }
+            }
+            (Flow::Normal, 0)
+        }
         _ => (Flow::Normal, 0),
     }
 }
@@ -257,7 +285,7 @@ pub fn decode_info(bin: &Binary, addr: u64) -> Option<Insn> {
             return Some(i);
         }
     }
-    let (flow, target) = classify(bin.arch, &a.mnemonic, &a.ops);
+    let (flow, target) = classify(bin.arch, bin.big_endian, &a.mnemonic, &a.ops, a.addr, &a.bytes);
     let mut mem = 0;
     let mut mem_size = 0;
     let mut imm = 0;
@@ -297,6 +325,7 @@ fn is_reg(arch: Arch, t: &str) -> bool {
         Arch::Mips32 | Arch::Mips64 => b[0] == b'$',
         Arch::Ppc32 | Arch::Ppc64 => (b.len() >= 2 && matches!(b[0], b'r' | b'f' | b'v' | b'c') && t[1..].chars().all(|c| c.is_ascii_digit())) || t.starts_with("cr"),
         Arch::M68k => matches!(t, "sp" | "pc" | "sr" | "ccr") || (b.len() == 2 && matches!(b[0], b'd' | b'a') && b[1].is_ascii_digit()),
+        Arch::Bpf => b.len() >= 2 && b[0] == b'r' && t[1..].chars().all(|c| c.is_ascii_digit()) && t[1..].parse::<u8>().is_ok_and(|n| n <= 10),
         _ => false,
     }
 }

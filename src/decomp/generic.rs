@@ -308,6 +308,22 @@ const MIPS: [&str; 32] = [
 ];
 
 pub fn abi_for(arch: Arch) -> Abi {
+    if arch == Arch::Bpf {
+        return Abi {
+            names: (0..=10).map(|i| format!("r{i}")).collect(),
+            word_bytes: 8,
+            ret: 0,
+            integer_ret: 0,
+            sp: 10,
+            args: (1..=5).collect(),
+            float_args: vec![],
+            hard_float: false,
+            float_abi: 0,
+            caller_saved: (0..=5).collect(),
+            callee_saved: (6..=9).collect(),
+            x86: false,
+        };
+    }
     let (names, ret, sp, args, caller, callee): (Vec<String>, u8, u8, Vec<u8>, Vec<u8>, Vec<u8>) = match fam(arch) {
         Fam::A64 => {
             let mut n: Vec<String> = (0..29).map(|i| format!("x{i}")).collect();
@@ -466,6 +482,18 @@ fn parse_mem(f: Fam, ops: &[String], k: usize) -> Option<(M, usize)> {
     }
     let inner = t.strip_prefix('[')?;
     let (body, tail) = inner.split_once(']')?;
+    // Capstone prints eBPF memory operands as `[r10 - 0xc]` rather than the
+    // comma-separated base/index form used by ARM and other bracketed ISAs.
+    if f == Fam::Ppc && body.starts_with('r') && body.contains(' ') {
+        let mut parts = body.split_whitespace();
+        let base = parse_reg(f, parts.next()?)?;
+        let sign = parts.next().unwrap_or("");
+        let value = parts.next().and_then(parse_imm).unwrap_or(0);
+        let disp = match sign { "-" => value.saturating_neg(), "+" => value, _ => 0 };
+        if parts.next().is_none() {
+            return Some((M { base, disp, idx: None, pre: tail.contains('!'), post: None }, 1));
+        }
+    }
     let parts: Vec<&str> = body.split(',').map(|s| s.trim()).collect();
     let base = parse_reg(f, parts[0])?;
     let mut disp = 0;
@@ -1142,6 +1170,23 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
 fn g_condition(dc: &mut Dc, st: &mut St, fm: Fam, mn: &str, ops: &[String]) -> Ex {
     let reg = |k: usize| ops.get(k).and_then(|s| parse_reg(fm, s));
     let cmp = |op: &'static str, a: Ex, b: Ex| Ex::Bin(op, Box::new(a), Box::new(b));
+    if dc.bin.arch == Arch::Bpf {
+        let a = reg(0).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Raw("?".into()));
+        let b = ops.get(1).and_then(|s| parse_reg(fm, s)).map(|r| dc.g_rd(st, r))
+            .or_else(|| ops.get(1).and_then(|s| parse_imm(s)).map(Ex::Num)).unwrap_or(Ex::Num(0));
+        let signed = mn.starts_with("js");
+        let width = if mn.ends_with("32") { 4 } else { 8 };
+        let (a, b) = if signed {
+            (Ex::Cast(if width == 4 { "int32_t" } else { "int64_t" }, Box::new(a)), Ex::Cast(if width == 4 { "int32_t" } else { "int64_t" }, Box::new(b)))
+        } else { unsigned_operands(width, a, b) };
+        return match mn.trim_end_matches("32") {
+            "jeq" => cmp("==", a, b), "jne" | "jneq" => cmp("!=", a, b),
+            "jgt" | "jsgt" => cmp(">", a, b), "jge" | "jsge" => cmp(">=", a, b),
+            "jlt" | "jslt" => cmp("<", a, b), "jle" | "jsle" => cmp("<=", a, b),
+            "jset" => cmp("!=", bin("&", a, b), Ex::Num(0)),
+            _ => Ex::Raw(format!("/* {mn} */ cond")),
+        };
+    }
     match fm {
         Fam::A64 | Fam::A32 | Fam::Ppc | Fam::M68k => {
             if matches!(mn, "cbz" | "cbnz") {
@@ -1195,7 +1240,9 @@ fn g_condition(dc: &mut Dc, st: &mut St, fm: Fam, mn: &str, ops: &[String]) -> E
 fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String], _fp_idx: u8) {
     let o = |k: usize| ops.get(k).map(|s| s.as_str()).unwrap_or("");
     let reg = |k: usize| parse_reg(fm, o(k));
-    let base_mn = base_mnemonic(mn);
+    let base_mn = if dc.bin.arch == Arch::Bpf {
+        mn.strip_suffix("64").or_else(|| mn.strip_suffix("32")).unwrap_or(mn)
+    } else { base_mnemonic(mn) };
     // shifted last operand: ["x1", "lsl #3"]
     let shifted = |dc: &mut Dc, st: &mut St, k: usize| -> Ex {
         match ops.get(k + 1) {
@@ -1216,6 +1263,64 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             dc.g_val(st, o(k), None)
         }
     };
+    if dc.bin.arch == Arch::Bpf {
+        if mn == "lddw" {
+            let value = dc.g_val(st, o(1), None);
+            set(dc, st, 0, value);
+            return;
+        }
+        let size = if mn.ends_with('b') { 1 } else if mn.ends_with('h') { 2 } else if mn.ends_with("dw") { 8 } else if mn.ends_with('w') { 4 } else { 8 };
+        if mn.starts_with("ldx") {
+            if let Some((memory, _)) = parse_mem(fm, ops, 1) {
+                dc.g_load(st, reg(0), &memory, size, false, addr);
+            }
+            return;
+        }
+        if mn.starts_with("stx") {
+            if let Some((memory, _)) = parse_mem(fm, ops, 0) {
+                let source = reg(1);
+                let value = source.map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Raw("?".into()));
+                dc.g_store(st, value, source, &memory, size, addr);
+            }
+            return;
+        }
+        if mn.starts_with("st") {
+            if let Some((memory, _)) = parse_mem(fm, ops, 0) {
+                let value = dc.g_val(st, o(1), None);
+                dc.g_store(st, value, None, &memory, size, addr);
+            }
+            return;
+        }
+        if matches!(base_mn, "mov" | "add" | "sub" | "mul" | "div" | "sdiv" | "mod" | "smod" | "or" | "and" | "xor" | "lsh" | "rsh" | "arsh" | "neg") {
+            let value = if base_mn == "mov" {
+                dc.g_val(st, o(1), None)
+            } else {
+                let width = if mn.ends_with("32") { 4 } else { 8 };
+                let signed = matches!(base_mn, "sdiv" | "smod" | "arsh");
+                let cast = if signed {
+                    if width == 4 { "int32_t" } else { "int64_t" }
+                } else if width == 4 { "uint32_t" } else { "uint64_t" };
+                let left = dc.g_val(st, o(0), None);
+                let right = dc.g_val(st, o(1), None);
+                let left = Ex::Cast(cast, Box::new(left));
+                let right = Ex::Cast(cast, Box::new(right));
+                match base_mn {
+                "mov" => right,
+                "add" => bin("+", left, right), "sub" => bin("-", left, right),
+                "mul" => bin("*", left, right), "div" | "sdiv" => bin("/", left, right),
+                "mod" | "smod" => bin("%", left, right), "or" => bin("|", left, right),
+                "and" => bin("&", left, right), "xor" => bin("^", left, right),
+                "lsh" => bin("<<", left, right), "rsh" => bin(">>", Ex::Cast("uint64_t", Box::new(left)), right),
+                "arsh" => bin(">>", Ex::Cast("int64_t", Box::new(left)), right),
+                "neg" => Ex::Un("-", Box::new(left)),
+                _ => unreachable!(),
+                }
+            };
+            let value = if mn.ends_with("32") { Ex::Cast("uint32_t", Box::new(value)) } else { value };
+            set(dc, st, 0, value);
+            return;
+        }
+    }
     // ARM condition suffix on data ops (movne, addeq …): only `mov` family is lifted conditionally
     if fm == Fam::A32 {
         for cc in ["eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"] {

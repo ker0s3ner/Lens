@@ -2,9 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.553 — Fourier**. The decompiler now recovers conditional values at direct two-arm CFG merges from safe pure expressions as well as constants, provided neither branch changes the condition or any variable read by the incoming values. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.553), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed the unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, regression, and large-file gates. Artifact SHA-256: 1472093a97b430def4d499979268e2219d4eacf54a32a78d9768d36831f60f02. No local app build or installation was performed.
+Latest published GitHub build: **0.6.553 — Fourier**. The next release candidate, **0.6.554 — Fourier**, adds initial eBPF ELF static analysis, including BPF control flow, selected ELF relocations, the BPF register ABI, and common stack/ALU pseudocode. It does not resolve CO-RE relocations or emulate kernel verification/runtime behavior. See [published GitHub releases](https://github.com/ker0s3ner/Lens/releases), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). Candidate changes have not been built or installed locally.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
+
+0.6.554 adds initial eBPF ELF static analysis, relocations, CFG edges, and generic register/stack pseudocode.
 
 0.6.553 recovers safe pure-expression values at two-arm CFG merges.
 
@@ -61,7 +63,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest incremental source audit through **0.6.553 estimates 48.0% weighted IDA Pro capability coverage**, with an approximate **44.5–51.5% uncertainty range**. This applies conservative rubric adjustments through 0.6.553, including DWARF/PDB local recovery and safe pure-expression reconstruction at CFG merges. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+The latest incremental source estimate through **0.6.554 is 48.2% weighted IDA Pro capability coverage**, with an approximate **44.7–51.7% uncertainty range**. This applies conservative adjustments through 0.6.554, including supported eBPF ELF static analysis alongside DWARF/PDB local recovery and safe CFG merge reconstruction. It does not establish 50% parity: broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
@@ -322,6 +324,6 @@ Release versions use `x.y.z`: `x` is a themed major release, `y` is a monthly fe
 - GitHub release automation runs both `cargo test --locked` and the smoke corpus before packaging or publishing a release.
 - Enum-aware decompiler behavior has direct regression coverage for call arguments, returns, conditions, switch cases, and transparent casts.
 - PDB type recovery is intentionally conservative: primitive, pointer, modifier, procedure and argument-list records can contribute prototypes; CodeView enum, struct/union, and simple C++ class/interface records import named members/layouts, including split field-list continuations, supported callback fields, nested record sizes, enum storage widths, bitfield positions/widths, fixed arrays of scalars, pointers, structs, unions, enums, and nested arrays, plus const/volatile qualifiers. PDB array sizing uses the PE target's pointer width and recognizes Windows wide-character element sizes; members extending outside their record are rejected. Inheritance, virtual layouts, and other unsupported records are skipped without exposing partial class types. CodeView procedures marked never-returning terminate both PE control-flow analysis and pseudocode call lifting, with exact-name regression coverage. 0.6.520: PDB global type spellings appear in the Data list and address comments; direct struct/union globals expose validated field names and pointer-member xrefs.
-- Java, .NET, DEX/APK, WebAssembly, firmware and the additional processor families listed in the roadmap are not supported as native analysis targets yet.
+- eBPF support is limited to static ELF analysis, common instruction lifting, and two ELF relocation forms; CO-RE/BTF type recovery, verifier behavior, and kernel runtime debugging are not implemented. Java, .NET, DEX/APK, WebAssembly, firmware, and the other additional processor families listed in the roadmap remain unsupported as native analysis targets.
 
 See [ROADMAP.md](ROADMAP.md) for planned work and [MECHANICS.md](MECHANICS.md) for naming and analysis rules.

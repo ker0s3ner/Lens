@@ -1,0 +1,22 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.554 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release</p><h1>0.6.554 — Fourier</h1><p class="lead">Initial static analysis support for eBPF ELF objects, including control flow, selected relocations, ABI handling, and common pseudocode.</p><ul>
+<li>Recognize ELF machine type <code>EM_BPF</code> as 64-bit eBPF.</li>
+<li>Add eBPF to the architecture selector and CLI raw-architecture list.</li>
+<li>Decode eBPF instructions through Capstone's extended BPF mode.</li>
+<li>Use eight-byte instruction slots for eBPF code scanning.</li>
+<li>Color BPF <code>r0</code>–<code>r10</code> operands as registers.</li>
+<li>Classify <code>exit</code> as a return in control-flow analysis.</li>
+<li>Recover unconditional and conditional BPF jump destinations from signed offsets.</li>
+<li>Respect ELF byte order for jump offsets and call immediates.</li>
+<li>Keep helper IDs out of direct-address call and reference resolution.</li>
+<li>Resolve BPF pseudo-calls to mapped function addresses.</li>
+<li>Apply <code>R_BPF_64_32</code> relocations for supported subprogram calls.</li>
+<li>Apply <code>R_BPF_64_64</code> relocations to validated wide-immediate pairs.</li>
+<li>Keep unresolved map and external symbols conservative.</li>
+<li>Model <code>r0</code> return, <code>r1</code>–<code>r5</code> arguments, <code>r6</code>–<code>r9</code> callee-saved, and <code>r10</code> frame-pointer roles.</li>
+<li>Lift <code>lddw</code> assignments into register values.</li>
+<li>Lift common move, arithmetic, bitwise, shift, divide, remainder, and negation instructions.</li>
+<li>Preserve 32-bit ALU zero-extension and signed comparisons.</li>
+<li>Recover byte, halfword, word, and doubleword memory accesses.</li>
+<li>Keep unsupported instructions and unresolved relocations on conservative paths.</li>
+<li>Do not offer native debugging or patching for eBPF.</li>
+</ul><p>CO-RE/BTF type recovery and kernel runtime/verifier behavior are not included. The 50% IDA Pro target remains unmet. Weighted source estimate: 48.2% (approximate uncertainty range 44.7–51.7%). GitHub Actions builds the release artifact; no local app build or installation was performed.</p><p><a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.554">GitHub release and download</a> · <a href="whats-new.html">What’s New</a> · <a href="releases.html">Release archive</a></p></div></main></body></html>

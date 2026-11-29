@@ -19,6 +19,8 @@ pub enum Arch {
     Ppc32,
     Ppc64,
     M68k,
+    /// 64-bit extended Berkeley Packet Filter bytecode in ELF objects.
+    Bpf,
     Other,
 }
 
@@ -48,16 +50,18 @@ impl Arch {
             Arch::Ppc32 => "PowerPC",
             Arch::Ppc64 => "PowerPC 64",
             Arch::M68k => "Motorola 68000",
+            Arch::Bpf => "eBPF",
             Arch::Other => "unknown",
         }
     }
-    pub fn all() -> [Arch; 13] {
-        [Arch::X64, Arch::X86, Arch::X16, Arch::Arm64, Arch::Arm32, Arch::Thumb, Arch::RiscV64, Arch::RiscV32, Arch::Mips32, Arch::Mips64, Arch::Ppc32, Arch::Ppc64, Arch::M68k]
+    pub fn all() -> [Arch; 14] {
+        [Arch::X64, Arch::X86, Arch::X16, Arch::Arm64, Arch::Arm32, Arch::Thumb, Arch::RiscV64, Arch::RiscV32, Arch::Mips32, Arch::Mips64, Arch::Ppc32, Arch::Ppc64, Arch::M68k, Arch::Bpf]
     }
     /// Fixed instruction size, when the architecture has one.
     pub fn fixed_width(self) -> Option<u64> {
         match self {
             Arch::Arm64 | Arch::Arm32 | Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 => Some(4),
+            Arch::Bpf => Some(8),
             _ => None,
         }
     }
@@ -504,6 +508,7 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         EM_PPC => bin.arch = Arch::Ppc32,
         EM_PPC64 => bin.arch = Arch::Ppc64,
         goblin::elf::header::EM_68K => { bin.arch = Arch::M68k; bin.arch_name = "Motorola 68000".into(); },
+        247 => { bin.arch = Arch::Bpf; bin.arch_name = "eBPF".into(); },
         _ => {}
     }
     bin.big_endian = !elf.little_endian;
@@ -742,6 +747,55 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
             let Some(sym) = symtab.get(rel.r_sym) else { skipped += 1; continue };
             let Some(s) = object_symbol_addr(&sym, bases) else { skipped += 1; continue };
             let place = target_base.saturating_add(rel.r_offset);
+            if elf.header.e_machine == 247 {
+                match rel.r_type {
+                    // R_BPF_64_64 relocates the two immediate halves of an
+                    // LDDW instruction, commonly used for global data addresses.
+                    1 => {
+                        let Some(lo) = read_elf_word(bin, place.saturating_add(4), 4) else { skipped += 1; continue };
+                        let Some(hi) = read_elf_word(bin, place.saturating_add(12), 4) else { skipped += 1; continue };
+                        let addend = rel.r_addend.unwrap_or_else(|| (((hi as u32 as u64) << 32) | lo as u32 as u64) as i64);
+                        let value = (s as i128) + (addend as i128);
+                        let instruction = bin.read(place, 16);
+                        if !(0..=u64::MAX as i128).contains(&value)
+                            || instruction.len() < 16
+                            || instruction[0] != 0x18
+                            || instruction[8..12] != [0; 4]
+                        {
+                            skipped += 1;
+                            continue;
+                        }
+                        let value = value as u64;
+                        let (lo, hi) = (value as u32 as i64, (value >> 32) as u32 as i64);
+                        let ok = write_elf_word(bin, place.saturating_add(4), 4, lo)
+                            && write_elf_word(bin, place.saturating_add(12), 4, hi);
+                        if ok { applied += 1; } else { skipped += 1; }
+                    }
+                    // R_BPF_64_32 stores the relative instruction count in a
+                    // CALL's imm field: target = next instruction + imm * 8.
+                    10 => {
+                        let Some(encoded_addend) = read_elf_word(bin, place.saturating_add(4), 4) else { skipped += 1; continue };
+                        // A global function's -1 imm is a placeholder. For a
+                        // section-symbol relocation, imm instead carries the
+                        // target function's section-relative instruction offset.
+                        let implicit_addend = if sym.st_type() == goblin::elf::sym::STT_SECTION {
+                            (encoded_addend as i128 + 1) * 8
+                        } else { 0 };
+                        let addend = rel.r_addend.map(i128::from).unwrap_or(implicit_addend);
+                        let delta = (s as i128) + addend - (place as i128) - 8;
+                        if delta % 8 != 0 || !(i32::MIN as i128..=i32::MAX as i128).contains(&(delta / 8))
+                            || !bin.read(place, 1).first().is_some_and(|opcode| *opcode == 0x85)
+                        {
+                            skipped += 1;
+                            continue;
+                        }
+                        let ok = write_elf_word(bin, place.saturating_add(4), 4, (delta / 8) as i64);
+                        if ok { applied += 1; } else { skipped += 1; }
+                    }
+                    _ => skipped += 1,
+                }
+                continue;
+            }
             let (width, formula) = match (elf.header.e_machine, rel.r_type) {
                 (EM_X86_64, R_X86_64_64) => (8, 0),
                 (EM_X86_64, R_X86_64_PC32 | R_X86_64_PLT32) => (4, 1),

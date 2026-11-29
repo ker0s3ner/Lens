@@ -1,3 +1,30 @@
+# Lens 0.6.554 — Fourier
+
+Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. CO-RE relocation and kernel runtime verification remain outside this release.
+
+- Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
+- Add eBPF to the architecture selector and CLI raw-architecture list.
+- Decode eBPF instructions through Capstone's extended BPF mode.
+- Use the fixed eight-byte instruction slot for eBPF code scanning and recovery.
+- Color BPF `r0`–`r10` operands as registers in the listing and hex disassembly view.
+- Classify `exit` as a function return in control-flow analysis.
+- Recover unconditional and conditional BPF jump destinations from signed instruction offsets.
+- Respect ELF byte order when decoding BPF jump offsets and call immediates.
+- Keep helper IDs out of the direct-address call/reference path.
+- Resolve BPF pseudo-calls to mapped function addresses in linked and relocatable code.
+- Apply `R_BPF_64_32` relocations for global and section-symbol subprogram calls.
+- Apply `R_BPF_64_64` relocations to validated `lddw` wide-immediate pairs.
+- Keep unresolved map or external symbols conservative when their target is absent.
+- Model the BPF ABI with `r0` return, `r1`–`r5` arguments, `r6`–`r9` callee-saved, and `r10` frame pointer.
+- Lift `lddw` assignments into register values so relocated global-data addresses can be named.
+- Lift common `mov`, arithmetic, bitwise, shift, division, remainder, and negation operations.
+- Preserve 32-bit ALU zero-extension and distinguish signed comparisons and arithmetic shifts.
+- Recover byte, halfword, word, and doubleword stack loads and stores.
+- Retain safe fallback behavior for unsupported BPF instructions and unresolved relocations.
+- Leave patching and native debugging unavailable for eBPF targets.
+- IDA Pro parity estimate remains 48.2% weighted capability coverage; the 50% target remains unmet.
+- GitHub Actions builds the release artifact; no local app build or installation is performed.
+
 # Lens 0.6.553 — Fourier
 
 Safe two-arm CFG merges now recover conditional values from pure expressions, not just literal constants. Lens substitutes a C-style conditional only when both branch expressions and the original condition read variables that neither arm changes.
