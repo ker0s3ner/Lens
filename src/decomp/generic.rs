@@ -988,6 +988,14 @@ fn g_condition(dc: &mut Dc, st: &mut St, fm: Fam, mn: &str, ops: &[String]) -> E
             }
         }
         Fam::Rv | Fam::Mips => {
+            if fm == Fam::Mips && matches!(mn, "bc1t" | "bc1f") {
+                let cc = ops.iter().find_map(|op| {
+                    let token = op.trim().trim_start_matches('$');
+                    token.strip_prefix("fcc")?.parse::<u8>().ok().filter(|n| *n < 8)
+                }).unwrap_or(0);
+                let condition = Ex::Var(format!("mips_fcc{cc}"));
+                return if mn == "bc1t" { condition } else { Ex::Un("!", Box::new(condition)) };
+            }
             // branches compare registers directly
             let a = reg(0).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Raw("?".into()));
             let b = ops.get(1).and_then(|s| parse_reg(fm, s)).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
@@ -1218,11 +1226,21 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![left, right]));
         }
         (Fam::Mips, m) if matches!(m, "c.eq" | "c.lt" | "c.le" | "c.ueq" | "c.ult" | "c.ule") && ops.len() >= 2 => {
-            let left = dc.g_val(st, o(0), None);
-            let right = dc.g_val(st, o(1), None);
-            let operator = match base_mn { "c.eq" | "c.ueq" => "==", "c.lt" | "c.ult" => "<", _ => "<=" };
-            st.flags = Flags::Cmp(left, right);
-            let _ = operator;
+            let cc_index = ops.iter().position(|op| {
+                let token = op.trim().trim_start_matches('$');
+                token.strip_prefix("fcc").and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n < 8)
+            });
+            let cc = cc_index.and_then(|i| {
+                ops[i].trim().trim_start_matches('$').strip_prefix("fcc")?.parse::<u8>().ok()
+            }).unwrap_or(0);
+            let first_value = usize::from(cc_index == Some(0));
+            let left = dc.g_val(st, o(first_value), None);
+            let right = dc.g_val(st, o(first_value + 1), None);
+            // Keep the ISA predicate explicit: the unordered forms differ
+            // from ordinary C comparisons when either input is NaN.
+            let helper = format!("mips_{}", base_mn.replace('.', "_"));
+            let predicate = Ex::Call(Box::new(var(&helper)), vec![left, right]);
+            st.stmts.push((addr, Stmt::Assign(var(&format!("mips_fcc{cc}")), predicate)));
         }
         (Fam::A32, "vmla" | "vmls" | "vnmla" | "vnmls") if ops.len() >= 3 => {
             let accumulator = dc.g_val(st, o(0), None);
