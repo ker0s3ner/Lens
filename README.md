@@ -2,7 +2,7 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.538 — Fourier**. Decompiler dataflow now carries valid copy and constant values through merge blocks with harmless trailing statements; conditional object and function pointers retain types only when their target qualifiers or signatures are compatible. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.538), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `0900a44ca5bc82177aa5c89ecee7292e2059cf6cf41d34e2cca1f5779cbbfa3f`. No local app build or installation was performed.
+Latest published GitHub build: **0.6.539 — Fourier**. Lens now infers target-width `ptrdiff_t` for pointer differences with known compatible complete object targets, and uses one reverse pass for CFG merge reaching definitions. [Read the GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.539), [What's New](docs/whats-new.html), or the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed all release gates and published the Apple Silicon artifact. SHA-256: `71e36245cc76efdde546ad2c05eede2a3062c3c86cb757a45e3959d193210346`. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 
@@ -39,7 +39,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-The latest manual source review estimates **45.4% weighted IDA Pro capability coverage** for 0.6.538, with a **42–49% uncertainty range**. It weighs seven capability areas and reflects source changes through 0.6.538; it estimates feature coverage, not runtime accuracy or reliability. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
+The latest manual source review estimates **45.6% weighted IDA Pro capability coverage** for 0.6.539, with a **42–49% uncertainty range**. It weighs seven capability areas and reflects source changes through 0.6.539; it estimates feature coverage, not runtime accuracy or reliability. The 50% goal remains unmet. Decompiler/type recovery, processor breadth, debugger platform coverage, and real-binary scale validation remain the largest gaps. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 

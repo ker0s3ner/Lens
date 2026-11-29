@@ -18,7 +18,7 @@ Pointer-difference expressions now recover their signed result type when both op
 - Allow unrelated trailing assignments while rejecting values whose source variables are overwritten later.
 - Preserve side-effect, self-reference, and expression-size guards during merge propagation.
 
-GitHub Actions validation and release publication are pending. No local app build or installation is performed.
+GitHub Actions passed unit tests, smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, artifact upload, and release publication. No local app build or installation was performed.
 
 # Lens 0.6.538 — Fourier
 
