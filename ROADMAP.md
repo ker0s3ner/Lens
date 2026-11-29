@@ -316,6 +316,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Improve the existing `.rhai` plugin workflow with examples, discovery/management, error reporting, and a compatibility/versioning story. A basic embedded runtime and load/on-open hooks already exist; there is no stable native plugin ABI or package manager.
 
 ## Phase 7 - Formats and CPUs
+- 0.6.529 candidate: Mach-O chained-fixup import recovery now covers 32-bit, 64-bit, and ARM64e pointer formats, with checked multi-start page traversal; compressed symbol pools remain unsupported.
 - Firmware, raw flash dumps, kernels, Android DEX / APK, Java class, .NET IL, WebAssembly, Mach-O fileset.
 - More processors: AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF. Basic Motorola 68000 decode and core arithmetic semantics are implemented via Capstone; more instruction families and corpus validation remain.
 - Proper per-CPU semantics for each, not just text classification.

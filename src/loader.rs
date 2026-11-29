@@ -1391,7 +1391,12 @@ fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
         let Some(base) = m.segments.iter().find(|s| s.name().map(|n| n == "__TEXT").unwrap_or(false)).map(|s| s.vmaddr) else { continue };
         let Some(vm) = base.checked_add(seg_off) else { continue };
         let Some(sg) = m.segments.iter().find(|s| s.vmaddr == vm) else { continue };
-        let (stride, next_shift, next_bits) = match ptr_fmt { 1 | 9 | 12 => (8u64, 51u32, 11u32), 2 | 6 => (4, 51, 12), _ => continue };
+        let (stride, next_shift, next_bits, pointer_width) = match ptr_fmt {
+            1 | 9 | 12 => (8u64, 51u32, 11u32, 8usize),
+            2 | 6 => (4, 51, 12, 8),
+            3 => (4, 26, 5, 4),
+            _ => continue,
+        };
         for p in 0..pages as usize {
             let Some(page_offset) = p.checked_mul(2).and_then(|offset| page_starts.checked_add(offset)) else { break };
             let Some(start) = u16_at(page_offset) else { break };
@@ -1425,10 +1430,15 @@ fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
                 let Some(mut addr) = page_base.checked_add(chain_start as u64) else { continue };
                 for _ in 0..(page_size as usize / 4 + 1) {
                     let Some(o) = addr.checked_sub(sg.vmaddr).and_then(|offset| usize::try_from(offset).ok()) else { break };
-                    let Some(end) = o.checked_add(8) else { break };
+                    let Some(end) = o.checked_add(pointer_width) else { break };
                     let Some(raw) = sg.data.get(o..end) else { break };
-                    let v = u64::from_le_bytes(raw.try_into().unwrap());
+                    let v = if pointer_width == 4 {
+                        u32::from_le_bytes(raw.try_into().unwrap()) as u64
+                    } else {
+                        u64::from_le_bytes(raw.try_into().unwrap())
+                    };
                     let (bind, ord) = match ptr_fmt {
+                        3 => ((v >> 31) & 1 == 1, (v & 0xF_FFFF) as usize),
                         1 | 9 => ((v >> 62) & 1 == 1, (v & 0xFFFF) as usize),
                         12 => ((v >> 62) & 1 == 1, (v & 0xFF_FFFF) as usize),
                         _ => ((v >> 63) & 1 == 1, (v & 0xFF_FFFF) as usize),
