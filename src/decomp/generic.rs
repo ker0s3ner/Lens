@@ -145,7 +145,10 @@ mod tests {
 }
 
 fn base_mnemonic(mn: &str) -> &str {
-    mn.trim_end_matches(".s")
+    mn.trim_end_matches(".aqrl")
+        .trim_end_matches(".aq")
+        .trim_end_matches(".rl")
+        .trim_end_matches(".s")
         .trim_end_matches(".d")
         .trim_end_matches(".f32")
         .trim_end_matches(".f64")
@@ -2355,8 +2358,63 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             }
         }
         (Fam::Rv, m) if m.starts_with("amo") && ops.len() >= 3 => {
-            let args = ops.iter().skip(1).enumerate().map(|(i, _)| dc.g_val(st, o(i + 1), None)).collect();
-            set(dc, st, 0, Ex::Call(Box::new(var(m)), args));
+            let width = if mn.contains(".d") { 8 } else { 4 };
+            if let Some((memory, _)) = parse_mem(fm, ops, 2) {
+                let (location, _) = dc.g_mem(st, &memory, width);
+                dc.tmp += 1;
+                let old_value_name = format!("t{}", dc.tmp);
+                st.stmts.push((addr, Stmt::Assign(var(&old_value_name), location.clone())));
+                let old_value = var(&old_value_name);
+                let previous = if width == 4 && dc.bin.bitness() == 64 {
+                    Ex::Cast("int32_t", Box::new(old_value.clone()))
+                } else {
+                    old_value.clone()
+                };
+                let operand = dc.g_val(st, o(1), None);
+                let operation = base_mn.strip_prefix("amo").unwrap_or(base_mn);
+                let old_for_operation = if width == 4 {
+                    Ex::Cast("uint32_t", Box::new(old_value.clone()))
+                } else {
+                    old_value.clone()
+                };
+                let operand_for_operation = if width == 4 {
+                    Ex::Cast("uint32_t", Box::new(operand.clone()))
+                } else {
+                    operand.clone()
+                };
+                let replacement = match operation {
+                    "swap" => operand,
+                    "add" => bin("+", old_for_operation.clone(), operand_for_operation.clone()),
+                    "xor" => bin("^", old_for_operation.clone(), operand_for_operation.clone()),
+                    "and" => bin("&", old_for_operation.clone(), operand_for_operation.clone()),
+                    "or" => bin("|", old_for_operation.clone(), operand_for_operation.clone()),
+                    "min" | "max" | "minu" | "maxu" => {
+                        let minimum = operation.starts_with("min");
+                        let unsigned = operation.ends_with('u');
+                        let helper = match (minimum, unsigned) {
+                            (true, true) => "__riscv_amo_min_unsigned",
+                            (false, true) => "__riscv_amo_max_unsigned",
+                            (true, false) => "__riscv_amo_min_signed",
+                            (false, false) => "__riscv_amo_max_signed",
+                        };
+                        let (old, value) = if unsigned {
+                            (old_for_operation, operand_for_operation)
+                        } else if width == 4 {
+                            (
+                                Ex::Cast("int32_t", Box::new(old_value.clone())),
+                                Ex::Cast("int32_t", Box::new(operand)),
+                            )
+                        } else {
+                            (old_value.clone(), operand)
+                        };
+                        Ex::Call(Box::new(var(helper)), vec![old, value])
+                    }
+                    _ => Ex::Call(Box::new(var(m)), vec![old_value.clone(), operand]),
+                };
+                dc.store(st, addr, location.clone(), replacement);
+                set(dc, st, 0, previous);
+                dc.g_writeback(st, &memory, addr);
+            }
         }
         (Fam::Mips, "sc") if ops.len() >= 2 => {
             if let Some((mm, _)) = parse_mem(fm, ops, 1) {

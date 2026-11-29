@@ -1,5 +1,11 @@
 # Lens 0.6.529 — Fourier
 
+- Lift RISC-V atomic swap, add, XOR, AND, and OR operations as explicit memory updates.
+- Lift RISC-V signed and unsigned atomic minimum/maximum operations with distinct semantic helpers.
+- Preserve the previous memory value as the destination register result for RISC-V atomic read/modify/write instructions.
+- Apply word and doubleword memory widths to RISC-V atomic operations, including sign-extended word results on RV64.
+- Normalize RISC-V acquire/release mnemonic suffixes before semantic dispatch so ordering variants retain their operation semantics.
+- Extend shared decompiler mnemonic normalization to recognize `.aq`, `.rl`, and `.aqrl` suffixes.
 - Capture watched API argument registers for ARM32 and Thumb (`r0`–`r3`).
 - Capture watched API argument registers for RISC-V 32/64 (`a0`–`a7`).
 - Capture watched API argument registers for MIPS32 (`a0`–`a3`) and MIPS64 (`a0`–`a7`).
