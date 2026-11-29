@@ -6,6 +6,7 @@
 <li>Show native register-capture failures in debugger events for diagnosis.</li>
 <li>Follow Linux fork and vfork child processes during native attach and include them in pause, termination, memory reads, and detach.</li>
 <li>Highlight bounded image-unmap, memory replacement, thread-context, and resume call sequences as heuristic process-hollowing evidence.</li>
+<li>Normalize module-qualified and import-decorated API names before sequence matching, and include section mapping, thread-context, and resume calls in targeted process-control highlighting.</li>
 <li>Read up to 128 bytes from paused native macOS local-child and attached debugger sessions.</li>
 <li>Model MIPS64 N64's eight argument registers and aliases while retaining MIPS32 o32's four-register convention.</li>
 <li>Correct MIPS and PowerPC stack-parameter numbering so ABI home/linkage areas are not counted twice in generic decompiler output.</li>

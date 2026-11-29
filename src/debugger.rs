@@ -735,23 +735,35 @@ struct RuntimeBehaviorSequence {
 }
 
 fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequence> {
-    let is_remote_allocation = |name: &str| ["VirtualAllocEx", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "NtMapViewOfSection", "ZwMapViewOfSection", "mach_vm_allocate", "mach_vm_map"]
-        .iter().any(|api| name.contains(api));
-    let is_memory_write = |name: &str| ["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid"]
-        .iter().any(|api| name.contains(api));
-    let is_memory_protection = |name: &str| ["VirtualProtectEx", "NtProtectVirtualMemory", "ZwProtectVirtualMemory", "mach_vm_protect", "vm_protect"]
-        .iter().any(|api| name.contains(api));
-    let is_thread_control = |name: &str| ["CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "thread_create_running"]
-        .iter().any(|api| name.contains(api));
     let api_basename = |name: &str| {
-        name.rsplit(['!', ':']).next().unwrap_or(name)
+        name.rsplit(['!', ':']).next().unwrap_or(name).to_ascii_lowercase()
             .trim_start_matches("__imp_").trim_start_matches("imp_").trim_start_matches('_')
-            .split('@').next().unwrap_or(name).to_ascii_lowercase()
+            .split('@').next().unwrap_or("").to_string()
     };
     let has_api_variant = |name: &str, base: &str| {
         name == base || name.strip_prefix(base).is_some_and(|suffix| {
             matches!(suffix, "a" | "w" | "ex" | "exa" | "exw" | "asusera" | "asuserw" | "withtokenw" | "withlogonw" | "internalw")
         })
+    };
+    let is_remote_allocation = |name: &str| {
+        let name = api_basename(name);
+        ["virtualallocex", "ntallocatevirtualmemory", "zwallocatevirtualmemory", "ntmapviewofsection", "zwmapviewofsection", "mach_vm_allocate", "mach_vm_map"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_memory_write = |name: &str| {
+        let name = api_basename(name);
+        ["writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_memory_protection = |name: &str| {
+        let name = api_basename(name);
+        ["virtualprotectex", "ntprotectvirtualmemory", "zwprotectvirtualmemory", "mach_vm_protect", "vm_protect"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_thread_control = |name: &str| {
+        let name = api_basename(name);
+        ["createremotethread", "ntcreatethreadex", "zwcreatethreadex", "queueuserapc", "ntqueueapcthread", "zwqueueapcthread", "rtlcreateuserthread", "thread_create_running"]
+            .iter().any(|api| has_api_variant(&name, api))
     };
     let is_network_activity = |name: &str| {
         let name = api_basename(name);
@@ -765,7 +777,7 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     };
     let is_targeted_process_control = |name: &str| {
         let name = api_basename(name);
-        ["openprocess", "ntopenprocess", "terminateprocess", "ntterminateprocess", "writeprocessmemory", "ntwritevirtualmemory", "process_vm_writev", "createremotethread", "ntcreatethreadex", "queueuserapc", "ntqueueapcthread", "task_for_pid"]
+        ["openprocess", "ntopenprocess", "terminateprocess", "ntterminateprocess", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "process_vm_writev", "createremotethread", "ntcreatethreadex", "zwcreatethreadex", "queueuserapc", "ntqueueapcthread", "zwqueueapcthread", "ntunmapviewofsection", "zwunmapviewofsection", "ntmapviewofsection", "zwmapviewofsection", "setthreadcontext", "wow64setthreadcontext", "ntsetcontextthread", "zwsetcontextthread", "resumethread", "ntresumethread", "zwresumethread", "ntalertresumethread", "task_for_pid"]
             .iter().any(|api| has_api_variant(&name, api))
     };
     let is_image_unmap = |name: &str| {
