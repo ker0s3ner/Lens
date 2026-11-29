@@ -265,13 +265,13 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
     let (bits, signed) = match name {
         "bool" | "_Bool" => (1, false),
         "char" | "signed char" | "int8_t" | "i8" => (8, true),
-        "unsigned char" | "uint8_t" | "u8" | "char8_t" | "BYTE" | "byte" => (8, false),
+        "unsigned char" | "uint8_t" | "u8" | "char8_t" | "BYTE" | "byte" | "BOOLEAN" => (8, false),
         "short" | "short int" | "signed short" | "signed short int" | "int16_t" | "i16" => (16, true),
         "unsigned short" | "unsigned short int" | "uint16_t" | "u16" | "char16_t" | "WORD" => (16, false),
-        "int" | "signed" | "signed int" | "int32_t" | "i32" | "HRESULT" => (32, true),
-        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "char32_t" | "DWORD" | "ULONG" => (32, false),
-        "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "i64" => (64, true),
-        "unsigned long long" | "unsigned long long int" | "uint64_t" | "u64" | "QWORD" => (64, false),
+        "int" | "signed" | "signed int" | "int32_t" | "i32" | "HRESULT" | "long32" | "pid_t" | "INT" | "LONG" | "BOOL" => (32, true),
+        "unsigned" | "unsigned int" | "uint32_t" | "u32" | "char32_t" | "DWORD" | "ULONG" | "socklen_t" | "UINT" => (32, false),
+        "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "i64" | "LONGLONG" | "LONG64" => (64, true),
+        "unsigned long long" | "unsigned long long int" | "uint64_t" | "u64" | "QWORD" | "ULONGLONG" | "DWORD64" | "ULONG64" => (64, false),
         "__int128" | "__int128_t" | "int128_t" => (128, true),
         "unsigned __int128" | "__uint128" | "__uint128_t" | "uint128_t" => (128, false),
         "float" => return Some(ScalarClass::Float { bits: 32 }),
@@ -457,8 +457,9 @@ fn arithmetic_scalar_type(ty: &str, structs: &[crate::types::StructDef], depth: 
             | "unsigned __int128" | "__uint128" | "__uint128_t" | "uint128_t"
             | "bool" | "_Bool" | "float" | "double" | "long double"
             | "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" | "ptrdiff_t"
-            | "off_t" | "time_t" | "pid_t" | "socklen_t" | "long32" | "BYTE" | "byte" | "WORD"
-            | "DWORD" | "QWORD" | "HRESULT" | "ULONG" | "ULONG_PTR" | "DWORD_PTR"
+            | "off_t" | "time_t" | "pid_t" | "socklen_t" | "long32" | "BYTE" | "byte" | "BOOLEAN" | "WORD"
+            | "DWORD" | "QWORD" | "HRESULT" | "ULONG" | "ULONG_PTR" | "DWORD_PTR" | "INT" | "UINT" | "LONG" | "BOOL"
+            | "LONGLONG" | "LONG64" | "ULONGLONG" | "DWORD64" | "ULONG64"
             | "WPARAM" | "LPARAM" | "LRESULT"
     )
 }
