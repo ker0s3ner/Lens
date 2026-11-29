@@ -605,6 +605,11 @@ impl<'a> Dc<'a> {
                 // At entry, (sp) is the return address; the first argument is
                 // therefore 4 bytes above entry SP, or 8(A6) after LINK.
                 ((off.saturating_sub(4) as usize) / k.max(1)) + 1
+            } else if matches!(fam(self.bin.arch), Fam::Mips | Fam::Ppc) {
+                // These ABIs reserve stack home/linkage slots for register
+                // arguments. `off` already includes that area, so adding the
+                // register count again skips the first overflow argument.
+                (off as usize / k.max(1)) + 1
             } else {
                 nregs + (off as usize / k.max(1)) + 1
             };
