@@ -2,9 +2,11 @@
 
 Lens is a Rust and egui desktop workbench for inspecting executable files, following their control flow, and editing analysis annotations. It supports common native binary formats and several processor families. It is still an early analysis tool, not a drop-in replacement for IDA Pro.
 
-Latest published GitHub build: **0.6.544 — Fourier**. The decompiler now structures eligible header-tested counting loops as C-style `for` statements, preserving initialization and update order while retaining conservative fallbacks. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.544), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: bfd81fcb104cb1a63c4b87fc7976970df8892f1c3ed2138958a017973b82bd73. No local app build or installation was performed.
+Latest published GitHub build: **0.6.545 — Fourier**. The decompiler now structures jump-table cases that span straight-line basic blocks, preserving terminal returns, shared exits, and eligible fallthrough. [GitHub release notes](https://github.com/ker0s3ner/Lens/releases/tag/v0.6.545), [What’s New](docs/whats-new.html), and the [complete GitHub Pages release archive](docs/releases.html). GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, and Apple Silicon release gates. Artifact SHA-256: 917949eb386316fc327085a3ea65b6f1fa20060f52dc1b5f556f4c9a1429225d. No local app build or installation was performed.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
+
+0.6.545 structures multi-block jump-table cases with shared exits and safe fallthrough.
 
 0.6.544 structures safe header-tested counting loops as C-style `for` statements.
 
@@ -49,7 +51,7 @@ The **0.6.535 — Fourier** release adds typed scalar RISC-V stack-argument reco
 
 ## IDA Pro parity status
 
-A manual source re-audit through **0.6.544 estimates 46.6% weighted IDA Pro capability coverage**, with a **43.0–50.0% uncertainty range**. The estimate credits the narrowly scoped `for`-loop structuring improvement; it does not establish 50% parity, because broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
+A manual source re-audit through **0.6.545 estimates 46.8% weighted IDA Pro capability coverage**, with a **43.2–50.2% uncertainty range**. The estimate credits safe counting-loop and multi-block switch structuring; it does not establish 50% parity, because broad decompiler, type-recovery, processor, debugger, and real-binary coverage remain incomplete. This estimates feature coverage, not runtime accuracy, reliability, or performance. See the roadmap for the category breakdown and evidence.
 
 ## What it can do
 
