@@ -1003,20 +1003,42 @@ fn arm32_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
     } else {
         let mem = ops.split('[').nth(1).and_then(|s| s.split(',').next()).unwrap_or("").trim();
         let mut found = None;
+        let mut movt_high = None;
         for (&addr, _) in insns.range(..at).rev().take(24) {
             let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
             let lower = prev.ops.to_ascii_lowercase();
-            let p = lower.split(", ").map(str::trim).collect::<Vec<_>>();
-            if matches!(prev.mnemonic.as_str(), "add" | "sub") && p.len() >= 3 && p[0] == mem && p[1] == "pc" {
-                let imm = p[2].trim_start_matches('#');
+            let p = lower.split(", ").map(str::to_owned).collect::<Vec<_>>();
+            if p.first().is_none_or(|dst| dst.trim() != mem) { continue; }
+            let parse = |s: &str| -> Option<u64> {
+                let s = s.trim().trim_start_matches('#');
+                s.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| s.parse().ok())
+            };
+            if matches!(prev.mnemonic.as_str(), "adr" | "adr.w") && p.len() >= 2 {
+                found = parse(&p[1]);
+            } else if prev.mnemonic == "movt" && p.len() >= 2 {
+                movt_high = parse(&p[1]).map(|value| (value & 0xffff) << 16);
+                continue;
+            } else if prev.mnemonic == "movw" && p.len() >= 2 {
+                found = parse(&p[1]).map(|value| movt_high.unwrap_or(0) | (value & 0xffff));
+            } else if matches!(prev.mnemonic.as_str(), "add" | "sub") && p.len() >= 3 && p[1].trim() == "pc" {
+                let imm = p[2].trim().trim_start_matches('#');
                 let (negative, digits) = imm.strip_prefix('-').map_or((false, imm), |digits| (true, digits));
-                let value = digits.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| digits.parse().ok());
-                if let Some(v) = value {
+                if let Some(v) = parse(digits) {
                     let base = addr.saturating_add(8);
                     found = Some(if negative || prev.mnemonic == "sub" { base.saturating_sub(v) } else { base.saturating_add(v) });
-                    break;
+                }
+            } else if prev.mnemonic.starts_with("ldr") && p.len() >= 2 && lower.contains("[pc") {
+                let immediate = lower.split('#').nth(1).unwrap_or("").trim_end_matches(']').trim();
+                let (negative, digits) = immediate.strip_prefix('-').map_or((false, immediate), |digits| (true, digits));
+                if let Some(offset) = parse(digits) {
+                    let literal = if negative { addr.saturating_add(8).saturating_sub(offset) } else { addr.saturating_add(8).saturating_add(offset) };
+                    let bytes = bin.read(literal, 4);
+                    if bytes.len() == 4 {
+                        found = Some(if bin.big_endian { u32::from_be_bytes(bytes.try_into().unwrap()) as u64 } else { u32::from_le_bytes(bytes.try_into().unwrap()) as u64 });
+                    }
                 }
             }
+            break;
         }
         let Some(table) = found else { return vec![] };
         table
