@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.530 — Fourier</title><link rel="stylesheet" href="style.css"></head>
-<body><main class="wrap docs"><p class="eyebrow">GitHub candidate · release build pending</p><h1>0.6.530 — Fourier</h1><p class="lead">Broader compressed RISC-V decompilation, explicit CSR operations, improved PowerPC branch conditions, and deeper PDB pointer-to-array recovery.</p>
+<body><main class="wrap docs"><p class="eyebrow">Published GitHub release · November 2026</p><h1>0.6.530 — Fourier</h1><p class="lead">Broader compressed RISC-V decompilation, explicit CSR operations, improved PowerPC branch conditions, and deeper PDB pointer-to-array recovery.</p>
 <ul>
 <li>Lift compressed RISC-V <code>c.sub</code>, <code>c.and</code>, <code>c.or</code>, <code>c.xor</code>, and <code>c.andi</code> using the destination's current value for two-operand encodings.</li>
 <li>Recover <code>c.addw</code>, <code>c.subw</code>, and <code>c.addiw</code> with RV64 32-bit sign extension.</li>
@@ -23,5 +23,5 @@
 <li>Lift PowerPC <code>nor.</code> and preserve its condition result.</li>
 <li>Keep unsupported instruction families and unknown pointer layouts on explicit conservative fallbacks.</li>
 </ul>
-<p class="note">The 50% IDA Pro parity goal remains unmet. The latest published release is 0.6.529; 0.6.530 awaits GitHub build and regression gates. No local build or installation is performed.</p>
+<p class="note">GitHub Actions passed unit tests, the analysis smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, and release upload. <a href="https://github.com/ker0s3ner/Lens/releases/tag/v0.6.530">Published GitHub release</a> · Apple Silicon artifact SHA-256: <code>f20f138ff1ccc29adf73d31d3990f4b0fb49c3ae574c27437ccdd755b2489b75</code>. No local app build or installation was performed.</p><p>The 50% IDA Pro parity goal remains unmet. The 44.2% provisional source estimate is based on the 0.6.529 review; this release has not been re-scored.</p>
 <p><a href="releases.html">Back to all releases</a></p></main></body></html>
