@@ -1,3 +1,39 @@
+# Lens 0.6.529 — Fourier
+
+- Capture watched API argument registers for ARM32 and Thumb (`r0`–`r3`).
+- Capture watched API argument registers for RISC-V 32/64 (`a0`–`a7`).
+- Capture watched API argument registers for MIPS32 (`a0`–`a3`) and MIPS64 (`a0`–`a7`).
+- Capture watched API argument registers for PowerPC 32/64 (`r3`–`r10`).
+- Keep argument labels tied to the imported API prototype and preserve raw register values in event exports.
+- Group curl, CFNetwork, NSURLSession, and NSURLConnection calls under the network behavior category.
+- Add prototypes for libcurl easy APIs, OpenSSL `SSL_read`/`SSL_write` families, and `WaitFor*Ex` APIs so watched calls expose typed arguments.
+- Correct `URLDownloadToCacheFileA/W` to return HRESULT and add the missing ANSI URL download prototypes.
+- Give dynamic library and symbol resolution calls a dedicated runtime-code-loading event category and filter.
+- Classify `LoadLibrary`, `LdrLoadDll`, `dlopen`, `dlsym`, and `GetProcAddress` call sites for runtime code-loading review.
+- Correlate observed URL, HTTP, socket receive, curl, and CFNetwork activity followed by a process-launch API.
+- Correlate the same network activity with a later `LoadLibrary`, `LdrLoadDll`, or `dlopen` call.
+- Bound behavior-sequence matching to 32 observed calls and 256 traced instructions, with at most 256 displayed/exported sequences.
+- Export each matched API in order with first/last trace steps and call-site addresses, and include a cap/may-be-truncated indicator; label matches as heuristics, not proof of downloaded execution or API success.
+- Interpret `exec`-family returns as failure or an unexpected return, since a successful exec replaces the process.
+- Interpret `posix_spawn` and `posix_spawnp` zero/nonzero return codes separately from `errno`-style APIs.
+- Apply the documented `WinExec` success threshold (`> 31`) to reported return values.
+- Apply the documented `ShellExecute` success threshold (`> 32`) without confusing `ShellExecuteEx` BOOL results.
+- Keep `system()` results labeled as wait status instead of treating them as a child exit code.
+- Interpret `URLDownloadToFile` and `URLDownloadToCacheFile` returns as HRESULT values.
+- Interpret `InternetReadFile`, `WinHttpReadData`, and `ShellExecuteEx` returns as reported BOOL outcomes.
+- Interpret `curl_easy_perform` zero/nonzero values as `CURLE_OK` or a reported CURLcode error.
+- Interpret `getaddrinfo` and `WSAStartup` results as resolver/Winsock status codes.
+- Interpret `connect` zero/nonzero returns using its reported status convention.
+- Interpret `WaitForSingleObject` and `WaitForMultipleObjects` outcomes as signaled, abandoned, timed out, failed, or alertable-completion statuses.
+- Add a low-severity process/thread status-query clue so `GetExitCodeProcess` and `GetExitCodeThread` calls can appear in runtime review.
+- Treat `CreateProcessA`/`W` and `GetExitCodeProcess`/`GetExitCodeThread` results as reported BOOL values.
+- Report `getrandom` as a byte count or an error result.
+- Treat OpenSSL read/write results as plaintext byte counts or nonpositive results requiring `SSL_get_error` context; `_ex` calls retain their BOOL result and note that byte counts use an output parameter.
+- Report `LoadLibrary`/`dlopen` module handles separately from `dlsym`/`GetProcAddress` symbol addresses.
+- Interpret `LdrLoadDll` and `LdrGetProcedureAddress` returns using NTSTATUS conventions.
+- Preserve raw return values; labels describe documented return conventions and do not prove the resulting system effect.
+- The last full weighted parity audit remains 41.8% at 0.6.514; 0.6.515–0.6.529 remain unscored and the 50% target is unverified.
+
 # Lens 0.6.528 — Fourier
 
 - Resolve `long` according to the loaded binary's known ABI: LLP64 for PE, and ILP32/LP64 for ELF and Mach-O.

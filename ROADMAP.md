@@ -242,6 +242,10 @@ Latest published build: **0.6.528 — Fourier**. The last full score audit measu
 
 Status checked against the repository on 2026-11-29, at **Lens 0.6.528 — Fourier**. Until the next category re-audit, the carried-forward weighted model is **41.8% of IDA Pro's breadth** (prior plausible range: **34–43%**) and the prior practical workflow estimate is **about 42–47%**. Builds 0.6.515–0.6.528 are not reflected in that score. These estimates measure feature coverage, not analysis accuracy, reliability, performance, polish, or production readiness. GitHub Actions analyzed a 104,865,792-byte synthetic ELF with 100 MiB file-backed data plus 128 MiB virtual zero-fill in 4.474 seconds at 212.74 MiB peak RSS; the earlier 0.6.505 fixture completed in 2.520 seconds at 267.77 MiB peak RSS. All are synthetic measurements, not a broad real-binary benchmark. Each phase still needs validation against real binaries as well as targeted regression fixtures. Planned work is kept separate from completed work.
 
+## Unreleased working-tree batch: 0.6.529 — Fourier
+
+The current source candidate broadens watched API argument-register capture to ARM32/Thumb, RISC-V, MIPS32/64, and PowerPC32/64. Dynamic review now distinguishes runtime code loading, correlates bounded network calls with later process launches or library loading, and exports sequence limits and truncation context. Return interpretation covers exec/spawn and Windows launch conventions, URL/HTTP and curl results, resolver/socket outcomes, TLS byte counts and errors, dynamic-loader handles/symbol addresses, and Windows process wait/status results. New curl/OpenSSL prototypes and corrected URLDownload HRESULT signatures support typed call review. These changes are not yet included in a published GitHub build and do not change the 41.8% score carried from 0.6.514.
+
 | Capability area | Weight | Lens coverage estimate | Weighted contribution |
 | --- | ---: | ---: | ---: |
 | File formats and processor breadth | 20% | 27% | 5.4% |

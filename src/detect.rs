@@ -143,6 +143,9 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     if let Some(c) = has("Process control") {
         out.push(ThreatSignal { severity: 2, name: "Process signaling or termination".into(), evidence: format!("imports: {}; runtime call correlation can show whether these APIs were observed", c.apis.join(", ")) });
     }
+    if let Some(c) = has("Process status queries") {
+        out.push(ThreatSignal { severity: 1, name: "Process or thread status inspection".into(), evidence: format!("imports: {}; runtime call correlation can show whether these status queries were observed", c.apis.join(", ")) });
+    }
     if let Some(c) = has("File downloads") {
         out.push(ThreatSignal { severity: 2, name: "File download capability".into(), evidence: format!("imports: {}; review correlated network and file activity", c.apis.join(", ")) });
     }
@@ -628,6 +631,7 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Data removal", &["DeleteFile", "RemoveDirectory", "SHFileOperation", "unlink", "unlinkat", "remove", "rmdir", "truncate", "ftruncate", "SetEndOfFile"]),
     ("Processes", &["CreateProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "posix_spawn", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess"]),
     ("Process and thread enumeration", &["CreateToolhelp32Snapshot", "Process32First", "Process32Next", "Thread32First", "Thread32Next", "Module32First", "Module32Next", "EnumProcesses", "EnumProcessModules", "GetModuleBaseName", "GetModuleFileNameEx"]),
+    ("Process status queries", &["GetExitCodeProcess", "GetExitCodeThread"]),
     ("System information queries", &["NtQuerySystemInformation", "ZwQuerySystemInformation"]),
     ("Process control", &["TerminateProcess", "task_terminate", "NtSuspendProcess", "ZwSuspendProcess", "NtResumeProcess", "ZwResumeProcess", "OpenThread", "SuspendThread", "ResumeThread", "kill", "killpg", "tgkill", "pidfd_send_signal"]),
     ("File downloads", &["URLDownloadToFile", "URLDownloadToCacheFile", "InternetReadFile", "WinHttpReadData", "URLSessionDownloadTask"]),

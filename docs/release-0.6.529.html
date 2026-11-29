@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.529 — Fourier candidate</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">Unreleased candidate · GitHub build pending</p><h1>0.6.529 — Fourier</h1><p class="lead">Broader dynamic API argument capture, network-to-execution correlation, and more accurate runtime result summaries.</p>
+<ul>
+<li>Capture watched API argument registers for ARM32 and Thumb (<code>r0</code>–<code>r3</code>).</li>
+<li>Capture watched API argument registers for RISC-V 32/64 (<code>a0</code>–<code>a7</code>).</li>
+<li>Capture watched API argument registers for MIPS32 (<code>a0</code>–<code>a3</code>) and MIPS64 (<code>a0</code>–<code>a7</code>).</li>
+<li>Capture watched API argument registers for PowerPC 32/64 (<code>r3</code>–<code>r10</code>).</li>
+<li>Keep argument labels tied to the imported API prototype and preserve raw register values in event exports.</li>
+<li>Group curl, CFNetwork, NSURLSession, and NSURLConnection calls under the network behavior category.</li>
+<li>Add prototypes for libcurl easy APIs, OpenSSL <code>SSL_read</code>/<code>SSL_write</code> families, and <code>WaitFor*Ex</code> APIs so watched calls expose typed arguments.</li>
+<li>Correct <code>URLDownloadToCacheFileA/W</code> to return HRESULT and add the missing ANSI URL download prototypes.</li>
+<li>Give dynamic library and symbol resolution calls a dedicated runtime-code-loading event category and filter.</li>
+<li>Classify <code>LoadLibrary</code>, <code>LdrLoadDll</code>, <code>dlopen</code>, <code>dlsym</code>, and <code>GetProcAddress</code> call sites for runtime code-loading review.</li>
+<li>Correlate observed URL, HTTP, socket receive, curl, and CFNetwork activity followed by a process-launch API.</li>
+<li>Correlate the same network activity with a later <code>LoadLibrary</code>, <code>LdrLoadDll</code>, or <code>dlopen</code> call.</li>
+<li>Bound behavior-sequence matching to 32 observed calls and 256 traced instructions, with at most 256 displayed/exported sequences.</li>
+<li>Export each matched API in order with first/last trace steps and call-site addresses, and include a cap/may-be-truncated indicator; label matches as heuristics, not proof of downloaded execution or API success.</li>
+<li>Interpret <code>exec</code>-family returns as failure or an unexpected return, since a successful exec replaces the process.</li>
+<li>Interpret <code>posix_spawn</code> and <code>posix_spawnp</code> zero/nonzero return codes separately from <code>errno</code>-style APIs.</li>
+<li>Apply the documented <code>WinExec</code> success threshold (<code>&gt; 31</code>) to reported return values.</li>
+<li>Apply the documented <code>ShellExecute</code> success threshold (<code>&gt; 32</code>) without confusing <code>ShellExecuteEx</code> BOOL results.</li>
+<li>Keep <code>system()</code> results labeled as wait status instead of treating them as a child exit code.</li>
+<li>Interpret <code>URLDownloadToFile</code> and <code>URLDownloadToCacheFile</code> returns as HRESULT values.</li>
+<li>Interpret <code>InternetReadFile</code>, <code>WinHttpReadData</code>, and <code>ShellExecuteEx</code> returns as reported BOOL outcomes.</li>
+<li>Interpret <code>curl_easy_perform</code> zero/nonzero values as <code>CURLE_OK</code> or a reported CURLcode error.</li>
+<li>Interpret <code>getaddrinfo</code> and <code>WSAStartup</code> results as resolver/Winsock status codes.</li>
+<li>Interpret <code>connect</code> zero/nonzero returns using its reported status convention.</li>
+<li>Interpret <code>WaitForSingleObject</code> and <code>WaitForMultipleObjects</code> outcomes as signaled, abandoned, timed out, failed, or alertable-completion statuses.</li>
+<li>Add a low-severity process/thread status-query clue so <code>GetExitCodeProcess</code> and <code>GetExitCodeThread</code> calls can appear in runtime review.</li>
+<li>Treat <code>CreateProcessA</code>/<code>W</code> and <code>GetExitCodeProcess</code>/<code>GetExitCodeThread</code> results as reported BOOL values.</li>
+<li>Report <code>getrandom</code> as a byte count or an error result.</li>
+<li>Treat OpenSSL read/write results as plaintext byte counts or nonpositive results requiring <code>SSL_get_error</code> context; <code>_ex</code> calls retain their BOOL result and note that byte counts use an output parameter.</li>
+<li>Report <code>LoadLibrary</code>/<code>dlopen</code> module handles separately from <code>dlsym</code>/<code>GetProcAddress</code> symbol addresses.</li>
+<li>Interpret <code>LdrLoadDll</code> and <code>LdrGetProcedureAddress</code> returns using NTSTATUS conventions.</li>
+<li>Preserve raw return values; labels describe documented return conventions and do not prove the resulting system effect.</li>
+<li>The last full weighted parity audit remains 41.8% at 0.6.514; 0.6.515–0.6.529 remain unscored and the 50% target is unverified.</li>
+</ul>
+<p>This is a source candidate. No GitHub build, release asset, or fresh IDA parity audit is available yet. The last complete weighted audit remains 41.8% at 0.6.514; the 50% target remains unverified.</p>
+<p><a href="whats-new.html">What's New</a> · <a href="releases.html">Release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases">Published GitHub releases</a></p></main></body></html>

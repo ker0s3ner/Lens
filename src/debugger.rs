@@ -301,8 +301,10 @@ fn behavior_api_category(api: &str) -> &'static str {
         "registry"
     } else if ["createservice", "changeserviceconfig", "startservice", "deleteservice", "ntloaddriver", "zwloaddriver", "registertaskdefinition", "smappserviceregister", "lssharedfilelistinsertitemurl"].iter().any(|name| api.contains(name)) {
         "persistence"
-    } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup"].iter().any(|name| api.contains(name)) {
+    } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup", "curl", "cfnetwork", "nsurlsession", "nsurlconnection", "urlsession", "ssl_"].iter().any(|name| api.contains(name)) {
         "network"
+    } else if ["loadlibrary", "ldrloaddll", "dlopen", "dlsym", "getprocaddress", "cfbundle", "nsbundle"].iter().any(|name| api.contains(name)) {
+        "runtime-code-loading"
     } else if ["virtualallocex", "virtualprotectex", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "ntallocvirtualmemory", "zwallocvirtualmemory", "ntprotectvirtualmemory", "createremotethread", "queueuserapc", "ntqueueapcthread"].iter().any(|name| api.contains(name)) {
         "process-injection"
     } else if ["virtualalloc", "virtualprotect", "virtualfree", "createfilemapping", "mapview", "ntmapviewofsection", "mmap", "mremap", "mprotect", "madvise", "mlock", "munlock", "mincore", "brk", "sbrk", "valloc", "pvalloc", "memfd_create", "memfd_secret", "shm_open", "shmget", "shmat", "shmdt", "shmctl", "shm_unlink", "aligned_alloc", "posix_memalign", "reallocarray", "heapalloc", "heapfree", "malloc", "calloc", "realloc", "free", "readprocessmemory"].iter().any(|name| api.contains(name)) {
@@ -311,7 +313,7 @@ fn behavior_api_category(api: &str) -> &'static str {
         "sandbox"
     } else if ["credread", "credwrite", "creddelete", "credenumerate", "lsaretrieveprivatedata", "secitemcopymatching", "seckeychainfindgenericpassword", "pam_get_authtok", "getpass"].iter().any(|name| api.contains(name)) {
         "credentials"
-    } else if ["createtoolhelp32snapshot", "process32first", "process32next", "thread32first", "thread32next", "module32first", "module32next", "enumprocesses", "enumprocessmodules", "getmodulebasename", "getmodulefilenameex", "openthread", "suspendthread", "resumethread", "getthreadcontext", "getthreadid", "getprocessid"].iter().any(|name| api.contains(name)) {
+    } else if ["createtoolhelp32snapshot", "process32first", "process32next", "thread32first", "thread32next", "module32first", "module32next", "enumprocesses", "enumprocessmodules", "getmodulebasename", "getmodulefilenameex", "openthread", "suspendthread", "resumethread", "getthreadcontext", "getthreadid", "getprocessid", "getexitcodeprocess", "getexitcodethread", "waitforsingleobject", "waitformultipleobjects"].iter().any(|name| api.contains(name)) {
         "process"
     } else if ["bcrypt", "ncrypt", "crypt", "evp_", "aes_", "rsa_", "sha256", "md5", "cc_sha", "cc_md5", "cccrypt", "seckey", "secrandom", "mbedtls", "sodium_", "gcry_"].iter().any(|name| api.contains(name)) {
         "cryptography"
@@ -374,6 +376,13 @@ fn abi_argument_registers(arch: crate::loader::Arch, format: &str) -> &'static [
         crate::loader::Arch::X64 if format.starts_with("PE") => &["rcx", "rdx", "r8", "r9"],
         crate::loader::Arch::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         crate::loader::Arch::Arm64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
+        crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb => &["r0", "r1", "r2", "r3"],
+        crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64 => {
+            &["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"]
+        }
+        crate::loader::Arch::Mips32 => &["a0", "a1", "a2", "a3"],
+        crate::loader::Arch::Mips64 => &["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"],
+        crate::loader::Arch::Ppc32 | crate::loader::Arch::Ppc64 => &["r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"],
         _ => &[],
     }
 }
@@ -407,12 +416,44 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
             format!("reported previous suspend count: {numeric}")
         });
     }
-    let outcome = if name.starts_with("reg") && !name.starts_with("register") {
+    if matches!(name.as_str(), "waitforsingleobject" | "waitforsingleobjectex" | "waitformultipleobjects" | "waitformultipleobjectsex") {
+        return Some(if numeric == u32::MAX as u64 || numeric == u64::MAX {
+            "reported WAIT_FAILED"
+        } else if numeric == 0x102 {
+            "reported WAIT_TIMEOUT"
+        } else if numeric == 0xC0 {
+            "reported WAIT_IO_COMPLETION"
+        } else if (0x80..0xC0).contains(&numeric) {
+            "reported WAIT_ABANDONED_0 plus an object index"
+        } else {
+            "reported a signaled-object result; decode the index against the requested object count"
+        }.into());
+    }
+    let outcome = if matches!(name.as_str(), "execl" | "execle" | "execlp" | "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "fexecve") {
+        if signed == -1 { "reported exec failure; successful exec replaces the process and does not return" }
+        else { "reported an unexpected return from an exec-family API" }
+    } else if matches!(name.as_str(), "posix_spawn" | "posix_spawnp") {
+        if signed == 0 { "reported successful spawn" } else { "reported spawn error code (nonzero)" }
+    } else if name == "winexec" {
+        if numeric <= 31 { "reported WinExec failure (return value <= 31)" } else { "reported WinExec success (return value > 31)" }
+    } else if matches!(name.as_str(), "shellexecute" | "shellexecutea" | "shellexecutew") {
+        if numeric <= 32 { "reported ShellExecute failure (return value <= 32)" } else { "reported ShellExecute success (return value > 32)" }
+    } else if name == "system" || name == "_system" {
+        if signed == -1 { "reported system() launch or wait failure" } else { "reported wait status; decode it before inferring child exit" }
+    } else if name.starts_with("reg") && !name.starts_with("register") {
         if numeric == 0 { "reported success (status 0)" } else { "reported error (nonzero status)" }
-    } else if name.starts_with("nt") || name.starts_with("zw") {
+    } else if name.starts_with("nt") || name.starts_with("zw") || matches!(name.as_str(), "ldrloaddll" | "ldrgetprocedureaddress") {
         if numeric & (1u64 << 31) == 0 { "reported NT success status" } else { "reported NT failure status" }
-    } else if matches!(name.as_str(), "urldownloadtofilew" | "urlopentostreamw") {
+    } else if matches!(name.as_str(), "urldownloadtofile" | "urldownloadtofilea" | "urldownloadtofilew" | "urldownloadtocachefilea" | "urldownloadtocachefilew" | "urlopentostreamw") {
         if numeric < 0x8000_0000 { "reported HRESULT success" } else { "reported HRESULT failure" }
+    } else if name == "curl_easy_perform" {
+        if numeric == 0 { "reported CURLcode success (CURLE_OK)" } else { "reported nonzero CURLcode error" }
+    } else if matches!(name.as_str(), "getaddrinfo" | "wsastartup") {
+        if numeric == 0 { "reported success (status 0)" } else { "reported resolver or Winsock startup error code" }
+    } else if matches!(name.as_str(), "ssl_read" | "ssl_write") {
+        if signed > 0 { "reported TLS plaintext byte count" } else { "reported nonpositive TLS result; inspect SSL_get_error and connection state" }
+    } else if matches!(name.as_str(), "ssl_read_ex" | "ssl_write_ex") {
+        if numeric != 0 { "reported SSL *_ex success; byte count is an output parameter" } else { "reported SSL *_ex failure; inspect SSL_get_error and connection state" }
     } else if matches!(name.as_str(), "registerclassa" | "registerclassw" | "registerclassexa" | "registerclassexw") {
         if numeric == 0 { "reported class registration failure (atom 0)" } else { "reported class registration success (nonzero atom)" }
     } else if matches!(name.as_str(), "registerservicectrlhandlera" | "registerservicectrlhandlerw" | "registerservicectrlhandlerexa" | "registerservicectrlhandlerexw") {
@@ -427,13 +468,15 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         if signed < 0 { "reported process creation failure" }
         else if signed == 0 { "reported child process" }
         else { "reported child process ID" }
-    } else if matches!(name.as_str(), "read" | "pread" | "pread64" | "readv" | "write" | "pwrite" | "pwrite64" | "writev" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto" | "sendmsg" | "copy_file_range" | "splice") {
+    } else if matches!(name.as_str(), "read" | "pread" | "pread64" | "readv" | "write" | "pwrite" | "pwrite64" | "writev" | "recv" | "recvfrom" | "recvmsg" | "send" | "sendto" | "sendmsg" | "copy_file_range" | "splice" | "getrandom") {
         if signed < 0 { "reported I/O failure (-1 or errno)" } else { "reported I/O byte count" }
-    } else if matches!(name.as_str(), "close" | "mprotect" | "munmap" | "ftruncate" | "unlink" | "unlinkat" | "rename" | "renameat" | "renameat2" | "chmod" | "fchmod" | "mkdir" | "mkdirat" | "rmdir" | "kill" | "ptrace" | "seccomp" | "prctl" | "pledge" | "unveil") {
+    } else if matches!(name.as_str(), "close" | "connect" | "mprotect" | "munmap" | "ftruncate" | "unlink" | "unlinkat" | "rename" | "renameat" | "renameat2" | "chmod" | "fchmod" | "mkdir" | "mkdirat" | "rmdir" | "kill" | "ptrace" | "seccomp" | "prctl" | "pledge" | "unveil") {
         if signed == 0 { "reported success (status 0)" } else { "reported failure (-1 or errno)" }
-    } else if matches!(name.as_str(), "createprocess" | "createprocessw" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject" | "enumprocesses" | "enumprocessmodules" | "enumprocessmodulesex" | "process32firsta" | "process32firstw" | "process32nexta" | "process32nextw" | "thread32first" | "thread32next" | "module32firsta" | "module32firstw" | "module32nexta" | "module32nextw" | "getthreadcontext") {
+    } else if matches!(name.as_str(), "createprocess" | "createprocessa" | "createprocessw" | "createprocessasusera" | "createprocessasuserw" | "createprocesswithtokenw" | "createprocesswithlogonw" | "createprocessinternalw" | "shellexecuteexa" | "shellexecuteexw" | "urldownloadtofilea" | "urldownloadtofilew" | "readfile" | "writefile" | "readprocessmemory" | "writeprocessmemory" | "virtualprotectex" | "internetreadfile" | "httpsendrequestw" | "winhttpsendrequest" | "winhttpreceiveresponse" | "winhttpreaddata" | "startservicew" | "controlservice" | "changeserviceconfig2w" | "deleteservice" | "credreadw" | "credwritew" | "creddeletew" | "internetsetoptionw" | "internetqueryoptionw" | "internetclosehandle" | "winhttpclosehandle" | "registerhotkey" | "registerwaitforsingleobject" | "enumprocesses" | "enumprocessmodules" | "enumprocessmodulesex" | "process32firsta" | "process32firstw" | "process32nexta" | "process32nextw" | "thread32first" | "thread32next" | "module32firsta" | "module32firstw" | "module32nexta" | "module32nextw" | "getthreadcontext" | "getexitcodeprocess" | "getexitcodethread") {
         if numeric == 0 { "reported false (API failure)" } else { "reported true" }
-    } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "openthread" | "createtoolhelp32snapshot" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew") {
+    } else if matches!(name.as_str(), "dlsym" | "getprocaddress") {
+        if numeric == 0 { "reported null symbol address" } else { "reported non-null symbol address" }
+    } else if matches!(name.as_str(), "internetopenw" | "internetconnectw" | "internetopenurlw" | "httpopenrequestw" | "winhttpopen" | "winhttpconnect" | "winhttpopenrequest" | "openprocess" | "openthread" | "createtoolhelp32snapshot" | "createfile" | "createfilew" | "createservicew" | "openscmanagerw" | "openservicew" | "loadlibrarya" | "loadlibraryw" | "loadlibraryexa" | "loadlibraryexw" | "dlopen") {
         if numeric == 0 || numeric == u32::MAX as u64 || numeric == u64::MAX { "reported null/invalid handle" } else { "reported non-null handle" }
     } else {
         return None;
@@ -631,8 +674,35 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         .iter().any(|api| name.contains(api));
     let is_thread_control = |name: &str| ["CreateRemoteThread", "NtCreateThreadEx", "ZwCreateThreadEx", "QueueUserAPC", "NtQueueApcThread", "ZwQueueApcThread", "RtlCreateUserThread", "thread_create_running"]
         .iter().any(|api| name.contains(api));
+    let api_basename = |name: &str| {
+        name.rsplit(['!', ':']).next().unwrap_or(name)
+            .trim_start_matches("__imp_").trim_start_matches("imp_").trim_start_matches('_')
+            .split('@').next().unwrap_or(name).to_ascii_lowercase()
+    };
+    let has_api_variant = |name: &str, base: &str| {
+        name == base || name.strip_prefix(base).is_some_and(|suffix| {
+            matches!(suffix, "a" | "w" | "ex" | "exa" | "exw" | "asusera" | "asuserw" | "withtokenw" | "withlogonw" | "internalw")
+        })
+    };
+    let is_network_activity = |name: &str| {
+        let name = api_basename(name);
+        ["urldownloadtofile", "urldownloadtocachefile", "internetreadfile", "winhttpreaddata", "urlsessiondownloadtask", "recv", "recvfrom", "recvmsg", "curl_easy_perform", "cfreadstreamread", "ssl_read", "ssl_read_ex", "ssl_write", "ssl_write_ex"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let execution_kind = |name: &str| {
+        let name = api_basename(name);
+        if matches!(name.as_str(), "execl" | "execle" | "execlp" | "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "posix_spawn" | "posix_spawnp" | "system" | "popen")
+            || ["createprocess", "shellexecute", "winexec"].iter().any(|api| has_api_variant(&name, api)) {
+            Some("ordered_network_activity_then_process_execution")
+        } else if ["loadlibrary", "ldrloaddll", "dlopen"].iter().any(|api| has_api_variant(&name, api)) {
+            Some("ordered_network_activity_then_runtime_code_loading")
+        } else {
+            None
+        }
+    };
     let mut sequences = Vec::new();
     for (control_index, control) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
         if !is_thread_control(&control.4) { continue; }
         let write_start = control_index.saturating_sub(32);
         let Some(write_index) = calls[write_start..control_index]
@@ -700,6 +770,31 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
                 apis: vec![write.4.clone(), control.4.clone()],
             });
         }
+    }
+    // A network-related API followed by a process-launch API is useful triage
+    // context, but temporal proximity alone does not prove downloaded content
+    // was executed or that either API succeeded.
+    for (execution_index, execution) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        let Some(kind) = execution_kind(&execution.4) else { continue };
+        let start = execution_index.saturating_sub(32);
+        let Some(network_index) = calls[start..execution_index]
+            .iter()
+            .rposition(|call| is_network_activity(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let network = &calls[network_index];
+        if execution.0.saturating_sub(network.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind,
+            first_step: network.0,
+            last_step: execution.0,
+            first_pc: network.2,
+            last_pc: execution.2,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![network.4.clone(), execution.4.clone()],
+        });
     }
     sequences
 }
@@ -1633,7 +1728,7 @@ impl LensApp {
                                     *counts.entry(runtime_event_category(event, annotation).to_string()).or_default() += 1;
                                     counts
                                 });
-                                let value = serde_json::json!({"schema": "lens.dynamic-trace.v1", "entries": d.trace.len(), "unique_addresses": unique_addresses, "hot_addresses": hot_addresses, "max_hits": max_hits, "flagged_addresses": flagged_addresses, "flagged_functions": flagged_functions, "flagged_function_names": flagged_function_names, "heuristic_matches": heuristic_matches, "signal_names": signal_names, "signal_counts": signal_counts, "signal_hit_counts": signal_hit_counts, "observed_call_count": observed_calls.len(), "observed_calls": observed_calls, "observed_behavior_sequence_count": observed_sequences.len(), "observed_behavior_sequences": observed_sequences, "event_count": d.dynamic_events.len(), "event_capacity": 512, "event_severity_counts": event_counts, "event_category_counts": event_category_counts, "events": d.dynamic_events.iter().map(|event| event.message.clone()).collect::<Vec<_>>(), "runtime_events": runtime_events, "records": records});
+                                let value = serde_json::json!({"schema": "lens.dynamic-trace.v1", "entries": d.trace.len(), "unique_addresses": unique_addresses, "hot_addresses": hot_addresses, "max_hits": max_hits, "flagged_addresses": flagged_addresses, "flagged_functions": flagged_functions, "flagged_function_names": flagged_function_names, "heuristic_matches": heuristic_matches, "signal_names": signal_names, "signal_counts": signal_counts, "signal_hit_counts": signal_hit_counts, "observed_call_count": observed_calls.len(), "observed_calls": observed_calls, "observed_behavior_sequence_count": observed_sequences.len(), "observed_behavior_sequence_limit": 256, "observed_behavior_sequences_may_be_truncated": behavior_sequences.len() >= 256, "observed_behavior_sequences": observed_sequences, "event_count": d.dynamic_events.len(), "event_capacity": 512, "event_severity_counts": event_counts, "event_category_counts": event_category_counts, "events": d.dynamic_events.iter().map(|event| event.message.clone()).collect::<Vec<_>>(), "runtime_events": runtime_events, "records": records});
                                 match std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap_or_default()) {
                                     Ok(_) => d.console.push(format!("trace JSON exported to {}", path.display())),
                                     Err(error) => d.console.push(format!("trace JSON export failed: {error}")),
@@ -1726,7 +1821,10 @@ impl LensApp {
                             ui.label(RichText::new(format!("call at {from:016X}")).monospace().small().color(p.muted));
                         }
                         if !behavior_sequences.is_empty() {
-                            ui.label(RichText::new(format!("OBSERVED BEHAVIOR SEQUENCES · {} heuristic", behavior_sequences.len())).small().color(p.edge_not));
+                            ui.label(RichText::new(format!("OBSERVED BEHAVIOR SEQUENCES · {} heuristic · cap 256", behavior_sequences.len())).small().color(p.edge_not));
+                            if behavior_sequences.len() >= 256 {
+                                ui.label(RichText::new("Sequence cap reached; additional matches may be omitted.").small().color(p.nav_unexplored));
+                            }
                             ui.label(RichText::new("Ordered call-site evidence only; this does not establish that an operation succeeded or prove malware activity.").small().color(p.muted));
                             for sequence in behavior_sequences.iter().rev().take(8) {
                                 let label = format!("steps {}–{} · {} · {:016X}", sequence.first_step, sequence.last_step, sequence.apis.join(" → "), sequence.last_pc);
@@ -1742,7 +1840,7 @@ impl LensApp {
                             .selected_text(if ui_state.event_category_filter.is_empty() { "All behavior categories" } else { ui_state.event_category_filter.as_str() })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut ui_state.event_category_filter, String::new(), "All behavior categories");
-                                for category in ["process", "system-information", "filesystem", "registry", "persistence", "memory", "network", "process-injection", "anti-debugging", "sandbox", "credentials", "cryptography", "behavior-callsite", "fault", "signal", "breakpoint", "memory-watch", "process-exit", "stop"] {
+                                for category in ["process", "system-information", "filesystem", "registry", "persistence", "memory", "network", "runtime-code-loading", "process-injection", "anti-debugging", "sandbox", "credentials", "cryptography", "behavior-callsite", "fault", "signal", "breakpoint", "memory-watch", "process-exit", "stop"] {
                                     ui.selectable_value(&mut ui_state.event_category_filter, category.to_string(), category);
                                 }
                             });
