@@ -39,7 +39,7 @@
 - Preserve MIPS Release 6 `min`/`max` as explicit `fmin()`/`fmax()` operations, including NaN suppression and signed-zero selection instead of using comparison ternaries.
 - Preserve all 16 standard MIPS floating-point compare predicates in named FCC values and make `bc1t`/`bc1f` branches consume the selected condition code, retaining ordered and unordered predicates as explicit architecture operations.
 - Track MIPS `$f0`–`$f31` as independent floating-point registers, seed their single/double types from instruction use, and propagate arithmetic, compare operands, and destination writes through decompiler value flow instead of leaving raw operand text.
-- Preserve MIPS `mfc1`/`mtc1` and `dmfc1`/`dmtc1` as explicit bit transfers between GPR and FPR state; 32-bit `mfc1` sign-extends on MIPS64.
+- Preserve MIPS `mfc1`/`mtc1`, `dmfc1`/`dmtc1`, and `mfhc1`/`mthc1` as explicit bit transfers between GPR and FPR state; word reads sign-extend on MIPS64, and `mthc1` retains the previous low word.
 - Preserve single- and double-precision PowerPC and RISC-V `fmadd`, `fmsub`, `fnmadd`, and `fnmsub` instructions as fused `fmaf()`/`fma()` expressions in pseudocode, including addend and result negation, instead of implying a separately rounded multiply and add/subtract.
 - Resolve PowerPC <code>bctr</code> tail transfers through bounded <code>lis</code>/<code>addis</code>/<code>addi</code>, <code>ori</code>, and <code>mtctr</code> setup when they yield a known function/import address.
 - Classify RISC-V <code>JALR x0</code> as a jump and resolve bounded <code>AUIPC</code>/<code>LUI</code> plus <code>ADDI</code> register chains for known indirect tail-call targets, applying signed offsets and JALR's low-bit clearing rule.

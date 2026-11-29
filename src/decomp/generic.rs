@@ -302,7 +302,7 @@ fn parse_reg(f: Fam, tok: &str) -> Option<R> {
             }
             let t = t.trim_start_matches('$');
             if let Some(i) = t.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) {
-                return Some(R { i: 64 + i, w: native_width });
+                return Some(R { i: 64 + i, w: 8 });
             }
             ABI.with(|abi| {
                 abi.borrow().as_ref().and_then(|a| a.names.iter().position(|n| n == t))
@@ -1228,22 +1228,31 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let helper = if base_mn == "min" { "fmin" } else { "fmax" };
             set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![left, right]));
         }
-        (Fam::Mips, "mfc1" | "dmfc1") if ops.len() >= 2 => {
+        (Fam::Mips, "mfc1" | "dmfc1" | "mfhc1") if ops.len() >= 2 => {
             let source = dc.g_val(st, o(1), None);
-            let word_move = base_mn == "mfc1";
-            let helper = if word_move { "mips_fpr_word_bits" } else { "mips_fpr_doubleword_bits" };
+            let word_move = matches!(base_mn, "mfc1" | "mfhc1");
+            let helper = match base_mn {
+                "mfc1" => "mips_fpr_word_bits",
+                "mfhc1" => "mips_fpr_high_word_bits",
+                _ => "mips_fpr_doubleword_bits",
+            };
             let value = Ex::Call(Box::new(var(helper)), vec![source]);
             let value = if word_move && dc.bin.arch == Arch::Mips64 {
                 Ex::Cast("int32_t", Box::new(value))
             } else { value };
             set(dc, st, 0, value);
         }
-        (Fam::Mips, "mtc1" | "dmtc1") if ops.len() >= 2 => {
+        (Fam::Mips, "mtc1" | "dmtc1" | "mthc1") if ops.len() >= 2 => {
             let source = dc.g_val(st, o(0), None);
             let word_move = base_mn == "mtc1";
-            let helper = if word_move { "mips_fpr_from_word_bits" } else { "mips_fpr_from_doubleword_bits" };
-            let value = Ex::Call(Box::new(var(helper)), vec![source]);
             if let Some(destination) = reg(1) {
+                let value = if base_mn == "mthc1" {
+                    let previous = dc.g_rd(st, destination);
+                    Ex::Call(Box::new(var("mips_fpr_with_high_word")), vec![previous, source])
+                } else {
+                    let helper = if word_move { "mips_fpr_from_word_bits" } else { "mips_fpr_from_doubleword_bits" };
+                    Ex::Call(Box::new(var(helper)), vec![source])
+                };
                 dc.g_wr(st, destination, value, addr);
             }
         }
