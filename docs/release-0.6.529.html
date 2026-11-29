@@ -120,6 +120,7 @@
 <li>Preserve MIPS Release 6 <code>min</code>/<code>max</code> with explicit NaN-suppressing <code>fmin</code>/<code>fmax</code> pseudocode semantics.</li>
 <li>Preserve all 16 standard MIPS floating-point compare predicates in named FCC values and make <code>bc1t</code>/<code>bc1f</code> branches consume the selected condition code, retaining ordered and unordered predicates as explicit architecture operations.</li>
 <li>Track MIPS <code>$f0</code>–<code>$f31</code> as independent floating-point registers, seed their single/double types from instruction use, and propagate arithmetic, compare operands, and destination writes through decompiler value flow instead of leaving raw operand text.</li>
+<li>Preserve MIPS <code>mfc1</code>/<code>mtc1</code> and <code>dmfc1</code>/<code>dmtc1</code> as explicit bit transfers between GPR and FPR state; 32-bit <code>mfc1</code> sign-extends on MIPS64.</li>
 <li>Capture native Linux AArch64 general registers using <code>NT_PRSTATUS</code> and read up to 128 bytes from paused local or attached targets.</li>
 <li>Recover Thumb-2 register-indexed <code>ldr pc</code> switch tables from PC-relative, literal-pool, or <code>movw</code>/<code>movt</code> address setup and validate absolute or signed-relative case entries.</li>
 <li>Recover ARM32 indexed <code>ldr pc</code> switch tables with ADR, PC-relative arithmetic, literal loads, or paired <code>movw</code>/<code>movt</code> table bases.</li>

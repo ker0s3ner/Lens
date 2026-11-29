@@ -1228,6 +1228,25 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let helper = if base_mn == "min" { "fmin" } else { "fmax" };
             set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![left, right]));
         }
+        (Fam::Mips, "mfc1" | "dmfc1") if ops.len() >= 2 => {
+            let source = dc.g_val(st, o(1), None);
+            let word_move = base_mn == "mfc1";
+            let helper = if word_move { "mips_fpr_word_bits" } else { "mips_fpr_doubleword_bits" };
+            let value = Ex::Call(Box::new(var(helper)), vec![source]);
+            let value = if word_move && dc.bin.arch == Arch::Mips64 {
+                Ex::Cast("int32_t", Box::new(value))
+            } else { value };
+            set(dc, st, 0, value);
+        }
+        (Fam::Mips, "mtc1" | "dmtc1") if ops.len() >= 2 => {
+            let source = dc.g_val(st, o(0), None);
+            let word_move = base_mn == "mtc1";
+            let helper = if word_move { "mips_fpr_from_word_bits" } else { "mips_fpr_from_doubleword_bits" };
+            let value = Ex::Call(Box::new(var(helper)), vec![source]);
+            if let Some(destination) = reg(1) {
+                dc.g_wr(st, destination, value, addr);
+            }
+        }
         (Fam::Mips, m) if matches!(m,
             "c.f" | "c.un" | "c.eq" | "c.ueq" | "c.olt" | "c.ult" | "c.ole" | "c.ule"
                 | "c.sf" | "c.ngle" | "c.seq" | "c.ngl" | "c.lt" | "c.nge" | "c.le" | "c.ngt"
