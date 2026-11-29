@@ -4476,6 +4476,40 @@ fn decompile_inner(
             abi.args.iter().map(|i| abi.names[*i as usize].clone()).collect()
         }).unwrap_or_default())
     };
+    // DWARF frame offsets can only be matched directly to Lens stack slots
+    // when the function uses the same recognized x86 frame-pointer base.
+    // If lexical scopes reuse a slot for different locals, keep the existing
+    // generated name and inferred type rather than choosing one arbitrarily.
+    let mut debug_local_slots = BTreeMap::<String, Option<(String, String)>>::new();
+    if x86 && dc.fp {
+        for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
+            let slot = format!("var_{:X}", local.stack_offset.unsigned_abs());
+            if !dc.locals.contains_key(&slot) { continue; }
+            let candidate = (local.name.clone(), local.ty.clone());
+            debug_local_slots.entry(slot).and_modify(|existing| {
+                if existing.as_ref() != Some(&candidate) { *existing = None; }
+            }).or_insert(Some(candidate));
+        }
+        let reserved = ["auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool"];
+        for (slot, candidate) in &debug_local_slots {
+            let Some((name, ty)) = candidate else { continue; };
+            if name.is_empty() || !name.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+                || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) || reserved.contains(&name.as_str())
+                || ty.starts_with("fn(") || rename.values().any(|existing| existing == name)
+                || own_proto.as_ref().is_some_and(|proto| proto.params.iter().any(|(_, parameter)| parameter == name))
+            { continue; }
+            rename.insert(slot.clone(), name.clone());
+        }
+    }
+    let debug_name_to_slot: HashMap<String, String> = debug_local_slots.iter().filter_map(|(slot, candidate)| {
+        let (name, _) = candidate.as_ref()?;
+        (rename.get(slot) == Some(name)).then(|| (name.clone(), slot.clone()))
+    }).collect();
+    let annotation_variable = |name: &str| {
+        parameter_index(name).map(|index| argument_variable(index, &arg_regs))
+            .or_else(|| debug_name_to_slot.get(name).cloned())
+            .unwrap_or_else(|| name.to_string())
+    };
     let mut nparams = 0;
     for (k, r) in arg_regs.iter().enumerate() {
         if r.starts_with("stack_arg_") {
@@ -4684,13 +4718,20 @@ fn decompile_inner(
             type_seeds.entry(display_symbol(name)).or_insert_with(|| ty.clone());
         }
     }
+    for (slot, candidate) in &debug_local_slots {
+        if let Some((_, ty)) = candidate {
+            if !ty.starts_with("fn(") {
+                type_seeds.insert(slot.clone(), ty.clone());
+            }
+        }
+    }
     let var_prefix = format!("{:X}:", f.start);
     for (key, ty) in var_type_overrides {
         if ty.trim().is_empty() { continue; }
         if key.starts_with("\u{1f}lens_function_return:") {
             type_seeds.insert(key.clone(), ty.trim().to_string());
         } else if let Some(name) = key.strip_prefix(&var_prefix) {
-            let variable = parameter_index(name).map(|index| argument_variable(index, &arg_regs)).unwrap_or_else(|| name.to_string());
+            let variable = annotation_variable(name);
             type_seeds.insert(variable, ty.trim().to_string());
         }
     }
@@ -4700,7 +4741,7 @@ fn decompile_inner(
     for (key, ty) in var_type_overrides {
         if let Some(name) = key.strip_prefix(&var_prefix) {
             if !ty.trim().is_empty() {
-                let variable = parameter_index(name).map(|index| argument_variable(index, &arg_regs)).unwrap_or_else(|| name.to_string());
+                let variable = annotation_variable(name);
                 render_types.insert(variable, ty.trim().to_string());
             }
         } else if key.starts_with("\u{1f}lens_function_return:") && !ty.trim().is_empty() {
@@ -4710,9 +4751,9 @@ fn decompile_inner(
     let enum_return = own_proto.as_ref().and_then(|p| p.ret.trim().strip_prefix("enum ").map(str::to_string));
     let mut enum_params: HashMap<String, String> = own_proto.as_ref().map(|p| p.params.iter().enumerate().filter_map(|(i, (ty, _))| ty.trim().strip_prefix("enum ").map(|name| (argument_variable(i, &arg_regs), name.to_string()))).collect()).unwrap_or_default();
     for (key, ty) in var_type_overrides {
-        let Some(parameter) = key.strip_prefix(&var_prefix).and_then(parameter_index) else { continue };
+        let Some(variable) = key.strip_prefix(&var_prefix).map(annotation_variable) else { continue };
         if let Some(enum_name) = ty.trim().strip_prefix("enum ") {
-            enum_params.insert(argument_variable(parameter, &arg_regs), enum_name.to_string());
+            enum_params.insert(variable, enum_name.to_string());
         }
     }
     let enum_vars = infer_enum_vars(&outs, &enum_params, &name, enum_return.as_deref());
@@ -4791,14 +4832,25 @@ fn decompile_inner(
     });
     lines.push(DLine { text: "{".into(), addr: f.start, indent: 0 });
     for (n, sz) in &dc.locals {
-        let t = match sz {
+        let fallback = match sz {
             1 => "int8_t",
             2 => "int16_t",
             4 => "int32_t",
             8 => "int64_t",
             _ => "int64_t",
         };
-        lines.push(DLine { text: format!("{t} {n};"), addr: f.start, indent: 1 });
+        let ty = render_types.get(n).map(String::as_str).unwrap_or(fallback);
+        let shown = rename.get(n).map(String::as_str).unwrap_or(n);
+        let declaration = if let Some(array) = ty.find('[') {
+            format!("{} {}{};", ty[..array].trim(), shown, &ty[array..])
+        } else if ty.contains("(*)") {
+            ty.replace("(*)", &format!("(*{shown})")) + ";"
+        } else if ty.trim_end().ends_with('*') {
+            format!("{}{shown};", ty.trim_end())
+        } else {
+            format!("{ty} {shown};")
+        };
+        lines.push(DLine { text: declaration, addr: f.start, indent: 1 });
     }
     // variables that are still plain registers or temps
     let mut used: BTreeSet<String> = BTreeSet::new();

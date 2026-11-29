@@ -1,3 +1,26 @@
+# Lens 0.6.548 — Fourier
+
+DWARF-backed x86 pseudocode now uses supported stack-local names and types instead of generic `var_XX` integer declarations. Import is limited to unambiguous frame-pointer locations; optimized-out, register-only, reused-slot, and unsupported locations retain conservative pseudocode.
+
+- Read simple register-based DWARF frame bases.
+- Read `DW_OP_call_frame_cfa` frame bases for recognized frame-pointer functions.
+- Resolve `DW_OP_fbreg` stack-local locations.
+- Resolve direct register-plus-offset locations when they use the declared frame register.
+- Require a single supported location operation instead of guessing through composite expressions.
+- Collect local-variable DIEs from nested lexical scopes within a function.
+- Associate each local with the owning subprogram address.
+- Ignore compiler-generated artificial local variables.
+- Ignore non-stack, optimized-out, and nonnegative frame locations.
+- Apply imported names only to stack slots actually discovered in the function body.
+- Show imported local types in pseudocode declarations.
+- Carry local DWARF types into expression inference and member access formatting.
+- Preserve pointer spelling in imported local declarations.
+- Format fixed-array local declarations with the name before array dimensions.
+- Keep generated names and inferred types when lexical scopes reuse one slot for different locals.
+- Avoid C keywords, invalid identifiers, and parameter-name collisions when renaming locals.
+- Preserve explicit user variable types over imported DWARF types.
+- Retain the existing generated-name and inferred-integer fallback when debug locations are unsupported.
+
 # Lens 0.6.547 — Fourier
 
 Mach-O analysis now recognizes common Objective-C runtime and dyld APIs with typed prototypes, and runtime traces classify reflective class, method, and selector activity separately. This improves call-site context for Objective-C programs while keeping behavior labels descriptive rather than treating reflection as malicious.
