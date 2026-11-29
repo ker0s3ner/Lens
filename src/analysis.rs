@@ -563,6 +563,19 @@ fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, 
             if ops.first().is_none_or(|dst| dst.trim() != base_register) { continue; }
             if prev.mnemonic == "adr" && ops.len() >= 2 {
                 resolved = parse(&ops[1]);
+            } else if prev.mnemonic == "ldr" && ops.len() >= 2 && ops[1].contains("[pc") {
+                let offset_text = ops[1].split('#').nth(1).unwrap_or("").trim_end_matches(']').trim();
+                if let Some(literal_offset) = parse(offset_text) {
+                    let literal = (addr.saturating_add(4) & !3).saturating_add(literal_offset);
+                    let bytes = bin.read(literal, 4);
+                    if bytes.len() == 4 {
+                        resolved = Some(if bin.big_endian {
+                            u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64
+                        } else {
+                            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64
+                        });
+                    }
+                }
             } else if matches!(prev.mnemonic.as_str(), "add" | "sub")
                 && ops.len() >= 3 && ops[1].trim() == "pc"
             {
