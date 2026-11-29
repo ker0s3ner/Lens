@@ -1,5 +1,7 @@
 # Lens 0.6.529 — Fourier
 
+- Bound Mach-O chained-fixup blob, symbol, table, segment, page, and pointer offsets with checked arithmetic; decode bounded multi-start overflow arrays; skip malformed pages and prevent pointer chains from crossing page bounds.
+- Skip compressed chained-fixup symbol pools until decompression is supported instead of interpreting compressed bytes as symbol names.
 - Add typed Mach VM read/overwrite, write, allocation, mapping, protection, region, task, and thread APIs for macOS call review.
 - Categorize Mach VM region inspection as memory activity, thread-state updates with process-injection primitives, and task/thread lifecycle calls as process activity.
 - Interpret Mach VM, task, and thread control return values as reported `KERN_SUCCESS` or Mach status errors while retaining the raw result.
