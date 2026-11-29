@@ -355,8 +355,11 @@ fn resolve_x86_indirect_tail_target(
         }
         if setup.mnemonic() != Mnemonic::Mov { return None; }
         match setup.op1_kind() {
-            OpKind::Immediate8 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64
-            | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate32to64 => return Some(setup.immediate(1)),
+            OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 => return Some(setup.immediate(1)),
+            OpKind::Immediate8to16 => return Some((setup.immediate(1) as u8 as i8 as i16) as u16 as u64),
+            OpKind::Immediate8to32 => return Some((setup.immediate(1) as u8 as i8 as i32) as u32 as u64),
+            OpKind::Immediate8to64 => return Some((setup.immediate(1) as u8 as i8 as i64) as u64),
+            OpKind::Immediate32to64 => return Some(setup.immediate32to64() as u64),
             OpKind::Immediate64 => return Some(setup.immediate64()),
             OpKind::Memory if import_slot.contains_key(&setup_info.mem) => return Some(setup_info.mem),
             OpKind::Register => wanted = setup.op1_register().full_register(),
@@ -2011,7 +2014,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             for block in &f.blocks {
                 let Some(&addr) = block.insns.last() else { continue };
                 let Some(target) = resolve_x86_indirect_tail_target(bin, block, &import_slot) else { continue };
-                if target == f.start || !(function_starts.contains(&target) || sym_at.contains_key(&target) || import_slot.contains_key(&target)) {
+                let known_code = function_starts.contains(&target) || (sym_at.contains_key(&target) && bin.is_exec(target));
+                if target == f.start || !(known_code || import_slot.contains_key(&target)) {
                     continue;
                 }
                 if !f.calls.contains(&target) {
