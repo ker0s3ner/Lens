@@ -1,3 +1,20 @@
+# Lens 0.6.549 — Fourier
+
+DWARF import now follows bounded same-compilation-unit abstract-origin and specification references when optimized concrete DIEs omit declaration attributes. Function signatures and supported frame-based locals can retain source names and types from their abstract declarations. Direct concrete-DIE attributes keep precedence; unsupported cross-unit references and malformed chains retain existing fallbacks.
+
+- Resolve function names through `DW_AT_abstract_origin` references.
+- Resolve function names through `DW_AT_specification` references.
+- Recover function return types from referenced declarations.
+- Recover formal-parameter names from referenced declarations.
+- Recover formal-parameter types from referenced declarations.
+- Recover local-variable names from referenced declarations.
+- Recover local-variable types from referenced declarations.
+- Reuse referenced frame-base expressions when a concrete subprogram omits them.
+- Prefer attributes present directly on the concrete DIE before inherited values.
+- Follow chained declaration references with a fixed depth bound.
+- Stop cyclic or malformed reference chains without unbounded traversal.
+- Preserve current fallbacks when attributes are absent or references are not same-unit references.
+
 # Lens 0.6.548 — Fourier
 
 DWARF-backed x86 pseudocode now uses supported stack-local names and types instead of generic `var_XX` integer declarations. Import is limited to unambiguous frame-pointer locations; optimized-out, register-only, reused-slot, and unsupported locations retain conservative pseudocode.

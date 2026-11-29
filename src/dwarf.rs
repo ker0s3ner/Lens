@@ -52,6 +52,37 @@ fn attr_string<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, v: AttributeValue<R<'
     Some(s.to_string_lossy().to_string())
 }
 
+/// Resolve common same-compilation-unit DWARF declaration references used by
+/// optimized concrete DIEs and their abstract declarations. Limit traversal so
+/// malformed or cyclic reference chains cannot stall binary loading.
+fn inherited_name<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, offset: gimli::UnitOffset, depth: u8) -> Option<String> {
+    if depth >= 8 { return None; }
+    let entry = unit.entry(offset).ok()?;
+    if let Some(name) = entry.attr_value(gimli::DW_AT_name).ok().flatten().and_then(|value| attr_string(c, unit, value)) {
+        return Some(name);
+    }
+    for attribute in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
+        if let Some(AttributeValue::UnitRef(target)) = entry.attr_value(attribute).ok().flatten() {
+            if let Some(name) = inherited_name(c, unit, target, depth + 1) { return Some(name); }
+        }
+    }
+    None
+}
+
+fn inherited_type<'a>(unit: &gimli::Unit<R<'a>>, offset: gimli::UnitOffset, depth: u8) -> Option<gimli::UnitOffset> {
+    if depth >= 8 { return None; }
+    let entry = unit.entry(offset).ok()?;
+    if let Some(AttributeValue::UnitRef(target)) = entry.attr_value(gimli::DW_AT_type).ok().flatten() {
+        return Some(target);
+    }
+    for attribute in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
+        if let Some(AttributeValue::UnitRef(target)) = entry.attr_value(attribute).ok().flatten() {
+            if let Some(ty) = inherited_type(unit, target, depth + 1) { return Some(ty); }
+        }
+    }
+    None
+}
+
 fn array_dimensions(unit: &gimli::Unit<R<'_>>, off: gimli::UnitOffset) -> Vec<Option<u64>> {
     let Ok(mut tree) = unit.entries_at_offset(off) else {
         return Vec::new();
@@ -302,6 +333,24 @@ fn frame_local_offset(
         _ => return None,
     };
     operations.next().ok()?.is_none().then_some(offset)
+}
+
+fn inherited_frame_base<'a>(
+    unit: &gimli::Unit<R<'a>>,
+    offset: gimli::UnitOffset,
+    encoding: gimli::Encoding,
+    address_size: u8,
+    depth: u8,
+) -> Option<FrameBase> {
+    if depth >= 8 { return None; }
+    let entry = unit.entry(offset).ok()?;
+    if let Some(base) = frame_base(&entry, encoding, address_size) { return Some(base); }
+    for attribute in [gimli::DW_AT_abstract_origin, gimli::DW_AT_specification] {
+        if let Some(AttributeValue::UnitRef(target)) = entry.attr_value(attribute).ok().flatten() {
+            if let Some(base) = inherited_frame_base(unit, target, encoding, address_size, depth + 1) { return Some(base); }
+        }
+    }
+    None
 }
 
 /// Full C text for struct / union / enum definitions.
@@ -568,25 +617,23 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                         Some(v @ AttributeValue::DebugAddrIndex(_)) => dwarf.attr_address(&unit, v).ok().flatten(),
                         _ => None,
                     };
-                    let name = e.attr_value(gimli::DW_AT_name).ok().flatten().and_then(|v| attr_string(&c, &unit, v));
+                    let name = inherited_name(&c, &unit, e.offset(), 0);
                     if let (Some(low), Some(name)) = (low, name) {
                         if low != 0 {
-                            let ret = match e.attr_value(gimli::DW_AT_type).ok().flatten() {
-                                Some(AttributeValue::UnitRef(o)) => type_name(&c, &unit, Some(o), 0),
-                                _ => "void".into(),
-                            };
+                            let ret = inherited_type(&unit, e.offset(), 0)
+                                .map(|offset| type_name(&c, &unit, Some(offset), 0))
+                                .unwrap_or_else(|| "void".into());
                             cur = Some((low, name, ret, vec![], false));
                             fdepth = depth;
-                            local_frame_base = frame_base(e, unit.encoding(), unit.header.address_size());
+                            local_frame_base = inherited_frame_base(&unit, e.offset(), unit.encoding(), unit.header.address_size(), 0);
                         }
                     }
                 }
                 gimli::DW_TAG_formal_parameter if cur.is_some() && depth == fdepth + 1 => {
-                    let n = e.attr_value(gimli::DW_AT_name).ok().flatten().and_then(|v| attr_string(&c, &unit, v)).unwrap_or_default();
-                    let t = match e.attr_value(gimli::DW_AT_type).ok().flatten() {
-                        Some(AttributeValue::UnitRef(o)) => type_name(&c, &unit, Some(o), 0),
-                        _ => "void".into(),
-                    };
+                    let n = inherited_name(&c, &unit, e.offset(), 0).unwrap_or_default();
+                    let t = inherited_type(&unit, e.offset(), 0)
+                        .map(|offset| type_name(&c, &unit, Some(offset), 0))
+                        .unwrap_or_else(|| "void".into());
                     if let Some(f) = cur.as_mut() { f.3.push((tidy(&t), n)); }
                 }
                 gimli::DW_TAG_unspecified_parameters if cur.is_some() && depth == fdepth + 1 => {
@@ -597,13 +644,11 @@ pub fn extract(bytes: &[u8]) -> Option<DebugInfo> {
                     if matches!(e.attr_value(gimli::DW_AT_artificial).ok().flatten(), Some(AttributeValue::Flag(true))) {
                         continue;
                     }
-                    let Some(name) = e.attr_value(gimli::DW_AT_name).ok().flatten().and_then(|value| attr_string(&c, &unit, value)) else { continue; };
+                    let Some(name) = inherited_name(&c, &unit, e.offset(), 0) else { continue; };
                     if name.is_empty() { continue; }
                     let Some(stack_offset) = frame_local_offset(e, unit.encoding(), frame_base).filter(|offset| *offset < 0) else { continue; };
-                    let ty = match e.attr_value(gimli::DW_AT_type).ok().flatten() {
-                        Some(AttributeValue::UnitRef(offset)) => tidy(&type_name(&c, &unit, Some(offset), 0)),
-                        _ => continue,
-                    };
+                    let Some(type_offset) = inherited_type(&unit, e.offset(), 0) else { continue; };
+                    let ty = tidy(&type_name(&c, &unit, Some(type_offset), 0));
                     if ty == "void" { continue; }
                     let function = cur.as_ref().unwrap().0;
                     debug_locals.push(DebugLocal { function, stack_offset, name, ty });
