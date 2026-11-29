@@ -6038,6 +6038,7 @@ mod tests {
             },
         ];
         let empty = HashMap::new();
+        let enum_constants = HashMap::new();
         let rename = HashMap::from([(String::from("rax"), String::from("i"))]);
         let switches = HashMap::new();
         let switch_case_indices = HashMap::new();
@@ -6049,7 +6050,7 @@ mod tests {
             lines: vec![], labels: HashSet::new(), suppress: HashSet::new(),
             suppressed_stmts: HashSet::new(), suppressed_mat: HashSet::new(), open: HashSet::new(), loops: HashMap::new(),
             done: HashSet::new(), switches: &switches,
-            switch_case_indices: &switch_case_indices, enum_constants: &empty,
+            switch_case_indices: &switch_case_indices, enum_constants: &enum_constants,
             enum_return: None, enum_vars: HashMap::new(),
         };
 
