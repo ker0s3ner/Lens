@@ -1840,6 +1840,111 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
     any_changed
 }
 
+/// Replace a two-arm constant phi at a direct diamond merge with a conditional
+/// expression. Restrict both incoming values to constants so moving the
+/// branch condition to the merge cannot reorder loads, calls, or mutable reads.
+fn propagate_diamond_constant(outs: &mut [BlockOut], f: &Function) -> bool {
+    let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, block)| (block.start, i)).collect();
+    let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
+    for (source, block) in f.blocks.iter().enumerate() {
+        for (target, _) in &block.succs {
+            if let Some(&target_index) = index.get(target) {
+                incoming[target_index].push(source);
+            }
+        }
+    }
+    let reaching: Vec<HashMap<String, Ex>> = outs.iter().map(reaching_merge_values).collect();
+    let mut changed_any = false;
+    for (branch, block) in f.blocks.iter().enumerate() {
+        let (cond, taken, fall) = match outs[branch].term.clone() {
+            Term::Cond { cond, taken, fall } => (cond, taken, fall),
+            _ => continue,
+        };
+        if !merge_safe_expression(&cond) { continue; }
+        let (Some(&then_index), Some(&else_index)) = (index.get(&taken), index.get(&fall)) else { continue };
+        if then_index == else_index || taken <= block.start || fall <= block.start { continue; }
+        let then_targets: HashSet<u64> = f.blocks[then_index].succs.iter().map(|(target, _)| *target).collect();
+        let else_targets: HashSet<u64> = f.blocks[else_index].succs.iter().map(|(target, _)| *target).collect();
+        for (target, target_block) in f.blocks.iter().enumerate() {
+            if target_block.start <= f.blocks[then_index].start || target_block.start <= f.blocks[else_index].start
+                || incoming[target].len() != 2
+                || !incoming[target].contains(&then_index) || !incoming[target].contains(&else_index)
+                || !then_targets.contains(&target_block.start) || !else_targets.contains(&target_block.start)
+            { continue; }
+
+            // Re-evaluating the condition after both arms is safe only when
+            // neither arm changes any variable used by that condition.
+            let mut condition_vars = HashMap::new();
+            count_vars(&cond, &mut condition_vars);
+            let condition_clobbered = [then_index, else_index].into_iter().any(|arm| {
+                condition_vars.keys().any(|name| {
+                    outs[arm].stmts.iter().any(|(_, stmt)| writes_var(stmt, name))
+                        || outs[arm].defs.keys().any(|register| reg_name(*register).as_str() == name.as_str())
+                })
+            });
+            if condition_clobbered { continue; }
+
+            let mut candidates = HashSet::new();
+            for (dst, then_value) in &reaching[then_index] {
+                if !(dst.starts_with('v') || dst.starts_with('t')) || !candidates.insert(dst.clone()) { continue; }
+                let Some(then_value) = constant_value(then_value) else { continue };
+                let Some(else_value) = reaching[else_index].get(dst).and_then(constant_value) else { continue };
+                if then_value == else_value { continue; }
+                let value = Ex::Tern(Box::new(cond.clone()), Box::new(then_value), Box::new(else_value));
+
+                let used = outs[target].stmts.iter().any(|(_, stmt)| match stmt {
+                    Stmt::Assign(left, right) => mentions(left, &Ex::Var(dst.clone())) || mentions(right, &Ex::Var(dst.clone())),
+                    Stmt::Expr(expr) => mentions(expr, &Ex::Var(dst.clone())),
+                    Stmt::Comment(_) => false,
+                }) || outs[target].defs.values().any(|expr| mentions(expr, &Ex::Var(dst.clone())))
+                    || match &outs[target].term {
+                        Term::Ret(Some(expr)) | Term::Indirect(expr) => mentions(expr, &Ex::Var(dst.clone())),
+                        Term::Cond { cond, .. } => mentions(cond, &Ex::Var(dst.clone())),
+                        _ => false,
+                    };
+                if !used { continue; }
+
+                let mut stopped = false;
+                let mut changed = false;
+                for (_, stmt) in &mut outs[target].stmts {
+                    if writes_var(stmt, dst) { stopped = true; break; }
+                    let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
+                    let new = match old.clone() {
+                        Stmt::Assign(left, right) => Stmt::Assign(
+                            subst(&left, &Ex::Var(dst.clone()), &value),
+                            subst(&right, &Ex::Var(dst.clone()), &value),
+                        ),
+                        Stmt::Expr(expr) => Stmt::Expr(subst(&expr, &Ex::Var(dst.clone()), &value)),
+                        Stmt::Comment(text) => Stmt::Comment(text),
+                    };
+                    changed |= old != new;
+                    *stmt = new;
+                }
+                if !stopped {
+                    for expression in outs[target].defs.values_mut() {
+                        let new = subst(expression, &Ex::Var(dst.clone()), &value);
+                        changed |= *expression != new;
+                        *expression = new;
+                    }
+                    let term = std::mem::replace(&mut outs[target].term, Term::Stop);
+                    let new = match term.clone() {
+                        Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
+                        Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), &value)),
+                        Term::Cond { cond, taken, fall } => Term::Cond {
+                            cond: subst(&cond, &Ex::Var(dst.clone()), &value), taken, fall,
+                        },
+                        other => other,
+                    };
+                    changed |= term != new;
+                    outs[target].term = new;
+                }
+                changed_any |= changed;
+            }
+        }
+    }
+    changed_any
+}
+
 fn inline_adjacent_call_temp(o: &mut BlockOut) {
     let mut i = 0;
     while i + 1 < o.stmts.len() {
@@ -4430,6 +4535,7 @@ fn decompile_inner(
         changed |= propagate_single_predecessor_constant(&mut outs, f);
         changed |= propagate_convergent_copy(&mut outs, f);
         changed |= propagate_convergent_constant(&mut outs, f);
+        changed |= propagate_diamond_constant(&mut outs, f);
         if !changed { break; }
     }
     for out in &mut outs {
