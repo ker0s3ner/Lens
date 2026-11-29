@@ -749,6 +749,7 @@ fn effective_event_severity<'a>(
         .unwrap_or(event.severity.as_str())
 }
 
+// (trace step, call-site PC, callee entry, caller name, callee/API name, signals)
 type RuntimeCall = (u64, u64, u64, String, String, Vec<String>);
 struct RuntimeBehaviorSequence {
     kind: &'static str,
@@ -756,6 +757,8 @@ struct RuntimeBehaviorSequence {
     last_step: u64,
     first_pc: u64,
     last_pc: u64,
+    first_call_site_pc: u64,
+    last_call_site_pc: u64,
     memory_write_api: String,
     thread_control_api: String,
     apis: Vec<String>,
@@ -898,6 +901,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
                     last_step: control.0,
                     first_pc: allocation.2,
                     last_pc: control.2,
+                    first_call_site_pc: allocation.1,
+                    last_call_site_pc: control.1,
                     memory_write_api: write.4.clone(),
                     thread_control_api: control.4.clone(),
                     apis: vec![allocation.4.clone(), write.4.clone(), protection.4.clone(), control.4.clone()],
@@ -910,6 +915,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
                 last_step: control.0,
                 first_pc: allocation.2,
                 last_pc: control.2,
+                first_call_site_pc: allocation.1,
+                last_call_site_pc: control.1,
                 memory_write_api: write.4.clone(),
                 thread_control_api: control.4.clone(),
                 apis: vec![allocation.4.clone(), write.4.clone(), control.4.clone()],
@@ -921,6 +928,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
                 last_step: control.0,
                 first_pc: write.2,
                 last_pc: control.2,
+                first_call_site_pc: write.1,
+                last_call_site_pc: control.1,
                 memory_write_api: write.4.clone(),
                 thread_control_api: control.4.clone(),
                 apis: vec![write.4.clone(), protection.4.clone(), control.4.clone()],
@@ -932,6 +941,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
                 last_step: control.0,
                 first_pc: write.2,
                 last_pc: control.2,
+                first_call_site_pc: write.1,
+                last_call_site_pc: control.1,
                 memory_write_api: write.4.clone(),
                 thread_control_api: control.4.clone(),
                 apis: vec![write.4.clone(), control.4.clone()],
@@ -963,6 +974,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
                     last_step: execution.0,
                     first_pc: write.2,
                     last_pc: execution.2,
+                    first_call_site_pc: write.1,
+                    last_call_site_pc: execution.1,
                     memory_write_api: String::new(),
                     thread_control_api: String::new(),
                     apis: vec![write.4.clone(), execution.4.clone()],
@@ -983,6 +996,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             last_step: execution.0,
             first_pc: network.2,
             last_pc: execution.2,
+            first_call_site_pc: network.1,
+            last_call_site_pc: execution.1,
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![network.4.clone(), execution.4.clone()],
@@ -1008,6 +1023,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             last_step: control.0,
             first_pc: discovery.2,
             last_pc: control.2,
+            first_call_site_pc: discovery.1,
+            last_call_site_pc: control.1,
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![discovery.4.clone(), control.4.clone()],
@@ -1040,6 +1057,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             last_step: start_call.0,
             first_pc: first.2,
             last_pc: start_call.2,
+            first_call_site_pc: first.1,
+            last_call_site_pc: start_call.1,
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: if let Some(manager) = manager {
@@ -1069,6 +1088,8 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             last_step: write_call.0,
             first_pc: key_open.2,
             last_pc: write_call.2,
+            first_call_site_pc: key_open.1,
+            last_call_site_pc: write_call.1,
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![key_open.4.clone(), write_call.4.clone()],
@@ -1114,12 +1135,28 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             last_step: resume.0,
             first_pc: unmap.2,
             last_pc: resume.2,
+            first_call_site_pc: unmap.1,
+            last_call_site_pc: resume.1,
             memory_write_api,
             thread_control_api: resume.4.clone(),
             apis,
         });
     }
     sequences
+}
+
+fn sequence_call_sites(sequence: &RuntimeBehaviorSequence, calls: &[RuntimeCall]) -> Vec<(u64, u64, String)> {
+    let mut cursor = calls.partition_point(|call| call.0 < sequence.first_step);
+    let mut sites = Vec::with_capacity(sequence.apis.len());
+    for api in &sequence.apis {
+        let relative = calls[cursor..].iter().take_while(|call| call.0 <= sequence.last_step)
+            .position(|call| call.4.as_str() == api.as_str())?;
+        cursor += relative;
+        let call = &calls[cursor];
+        sites.push((call.0, call.1, api.clone()));
+        cursor += 1;
+    }
+    sites
 }
 
 fn signal_matches_callee(signal: &crate::detect::ThreatSignal, callee_name: &str) -> bool {
@@ -2043,7 +2080,24 @@ impl LensApp {
                                 }
                                 let signal_hit_counts = weighted_signal_counts(&d.trace, &dynamic_lookup);
                                 let observed_calls = runtime_calls.iter().map(|(step, from, to, caller, callee, signals)| serde_json::json!({"step": step, "from": from, "to": to, "caller": caller, "callee": callee, "heuristic_signals": signals})).collect::<Vec<_>>();
-                                let observed_sequences = behavior_sequences.iter().map(|sequence| serde_json::json!({"kind": sequence.kind, "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "apis": sequence.apis, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})).collect::<Vec<_>>();
+                                let observed_sequences = behavior_sequences.iter().map(|sequence| {
+                                    let call_sites = sequence_call_sites(sequence, &runtime_calls).into_iter()
+                                        .map(|(step, pc, api)| {
+                                            let event = d.dynamic_events.iter().find(|event| event.address == Some(pc) && event.trace_step == Some(step));
+                                            let annotation = event.and_then(|event| event.address.and_then(|address| runtime_event_lookup.get(&address)));
+                                            serde_json::json!({
+                                                "step": step,
+                                                "call_site_pc": pc,
+                                                "api": api,
+                                                "event_id": event.map(|event| event.id),
+                                                "api_call_state": event.and_then(|event| api_call_state(event, annotation)),
+                                                "return_value": event.and_then(|event| event.return_value.as_deref()),
+                                                "return_outcome": event.and_then(|event| event.return_outcome.as_deref()),
+                                            })
+                                        })
+                                        .collect::<Vec<_>>();
+                                    serde_json::json!({"kind": sequence.kind, "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "first_call_site_pc": sequence.first_call_site_pc, "last_call_site_pc": sequence.last_call_site_pc, "apis": sequence.apis, "call_sites": call_sites, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})
+                                }).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                                     runtime_event_json(event, annotation, event_arch, &event_format)
@@ -2155,8 +2209,36 @@ impl LensApp {
                             }
                             ui.label(RichText::new("Ordered call-site evidence only; this does not establish that an operation succeeded or prove malware activity.").small().color(p.muted));
                             for sequence in behavior_sequences.iter().rev().take(8) {
-                                let label = format!("steps {}–{} · {} · {:016X}", sequence.first_step, sequence.last_step, sequence.apis.join(" → "), sequence.last_pc);
-                                if ui.add(egui::Button::new(RichText::new(label).small().color(p.edge_not))).clicked() { goto = Some(sequence.last_pc); }
+                                let label = format!("steps {}–{} · {} · call at {:016X}", sequence.first_step, sequence.last_step, sequence.apis.join(" → "), sequence.last_call_site_pc);
+                                if ui.add(egui::Button::new(RichText::new(label).small().color(p.edge_not))).clicked() { goto = Some(sequence.last_call_site_pc); }
+                                let call_sites = sequence_call_sites(sequence, &runtime_calls);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (step, pc, api) in call_sites.iter().take(8) {
+                                        let event = d.dynamic_events.iter().find(|event| event.address == Some(*pc) && event.trace_step == Some(*step));
+                                        let (marker, status) = match event {
+                                            Some(event) if event.api_stepped_over => (
+                                                "✓",
+                                                event.return_outcome.as_deref().unwrap_or("stepped over; return value unavailable"),
+                                            ),
+                                            Some(_) => ("…", "stopped before API completion"),
+                                            None => ("?", "API completion was not captured"),
+                                        };
+                                        if ui.small_button(format!("{step} · {api} @ {pc:X} {marker}")).on_hover_text(status).clicked() { goto = Some(*pc); }
+                                    }
+                                    if ui.small_button("Copy stages").clicked() {
+                                        let rows = call_sites.iter().map(|(step, pc, api)| {
+                                            let event = d.dynamic_events.iter().find(|event| event.address == Some(*pc) && event.trace_step == Some(*step));
+                                            let state = event.map(|event| if event.api_stepped_over { "stepped_over" } else { "stopped_before_call" }).unwrap_or("completion_unobserved");
+                                            let value = event.and_then(|event| event.return_value.as_deref()).unwrap_or("");
+                                            let outcome = event.and_then(|event| event.return_outcome.as_deref()).unwrap_or("");
+                                            format!("{step}\t{api}\t{pc:016X}\t{state}\t{value}\t{outcome}")
+                                        }).collect::<Vec<_>>().join("\n");
+                                        ui.ctx().copy_text(format!("step\tapi\tcall_site_pc\tstate\treturn_value\treturn_outcome\n{rows}"));
+                                    }
+                                    if call_sites.len() > 8 {
+                                        ui.label(RichText::new(format!("+{} stages in JSON", call_sites.len() - 8)).small().color(p.muted));
+                                    }
+                                });
                             }
                         }
                     }
