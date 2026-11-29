@@ -613,6 +613,9 @@ impl Fmt<'_> {
                 .or_else(|| self.types.get(name).and_then(|ty| self.function_proto(ty))),
             Ex::Cast(ty, _) => self.function_proto(ty),
             Ex::CastOwned(ty, _) => self.function_proto(ty),
+            Ex::Deref(..) | Ex::Bin(..) | Ex::Tern(..) | Ex::Call(..) => self
+                .expression_type(callee)
+                .and_then(|ty| self.function_proto(&ty)),
             _ => None,
         }
     }

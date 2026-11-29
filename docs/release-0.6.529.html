@@ -13,7 +13,7 @@
 <li>Symbolize common Linux <code>ptrace</code> requests and report request-dependent results; PTRACE_PEEK returns data, so a value of -1 needs errno context.</li>
 <li>Correlate observed process enumeration with later targeted process-control APIs in bounded trace windows; highlight and export both sites as heuristic evidence.</li>
 <li>Lay out function flow graphs with a linear topological pass after classifying cycle edges across disconnected components; cull offscreen edges and avoid a duplicate point-buffer allocation while rendering large functions.</li>
-<li>Recover return types through typed dereferenced function-pointer expressions, accept pointer-to-function-pointer declarators, and retain argument prototypes for explicitly cast dereferenced calls.</li>
+<li>Resolve return and argument signatures through typed dereferenced function-pointer slots, pointer-offset targets, conditional targets, and pointer-returning calls.</li>
 <li>Reuse explicit or inferred return types from direct callees already decompiled in the current session; unknown architecture-width fallback types are not propagated, and cached callers refresh when a summary becomes available.</li>
 <li>Reduce call-graph curve tessellation at high edge counts as well as low zoom, cutting per-frame drawing work when exploring dense graphs.</li>
 <li>Attach Linux native debugging to all existing threads in the selected process, including when the user enters one TID; follow later-created threads with ptrace clone events and suppress those internal stops.</li>
