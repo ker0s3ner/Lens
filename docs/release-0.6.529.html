@@ -3,6 +3,7 @@
 <body><main class="wrap docs"><p class="eyebrow">Unreleased candidate · GitHub build pending</p><h1>0.6.529 — Fourier</h1><p class="lead">Broader dynamic API argument capture, network-to-execution correlation, cross-platform injection triage, and more accurate runtime result summaries.</p>
 <ul>
 <li>Reuse explicit or inferred return types from direct callees already decompiled in the current session; unknown architecture-width fallback types are not propagated, and cached callers refresh when a summary becomes available.</li>
+<li>Reduce call-graph curve tessellation at high edge counts as well as low zoom, cutting per-frame drawing work when exploring dense graphs.</li>
 <li>Capture watched API argument registers for ARM32 and Thumb (<code>r0</code>–<code>r3</code>).</li>
 <li>Capture watched API argument registers for RISC-V 32/64 (<code>a0</code>–<code>a7</code>).</li>
 <li>Capture watched API argument registers for MIPS32 (<code>a0</code>–<code>a3</code>) and MIPS64 (<code>a0</code>–<code>a7</code>).</li>

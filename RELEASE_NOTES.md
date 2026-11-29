@@ -97,6 +97,7 @@
 - Treat OpenSSL read/write results as plaintext byte counts or nonpositive results requiring `SSL_get_error` context; `_ex` calls retain their BOOL result and note that byte counts use an output parameter.
 - Report `LoadLibrary`/`dlopen` module handles separately from `dlsym`/`GetProcAddress` symbol addresses.
 - Interpret `LdrLoadDll` and `LdrGetProcedureAddress` returns using NTSTATUS conventions.
+- Reduce call-graph curve tessellation based on both zoom and edge density, limiting per-frame painter work at the graph edge cap.
 - Preserve raw return values; labels describe documented return conventions and do not prove the resulting system effect.
 - The last full weighted parity audit remains 41.8% at 0.6.514; 0.6.515–0.6.529 remain unscored and the 50% target is unverified.
 
