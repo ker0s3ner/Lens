@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.560 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.560 — Fourier</h1><p class="lead">Broader Windows registry type recovery and runtime removal triage.</p><p>GitHub build pending. No local build or installation was performed.</p><ul>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.560 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.560 — Fourier</h1><p class="lead">Broader Windows registry type recovery and runtime removal triage.</p><p>GitHub Actions run <a href="https://github.com/ker0s3ner/Lens/actions/runs/46318863644">46318863644 passed unit, smoke, golden-analysis, and Apple Silicon packaging</a>. Publication was skipped because PR #26 is still a draft. No local build or installation was performed.</p><ul>
 <li>Type ANSI and wide-character <code>RegOpenKeyExA/W</code> calls for pseudocode and watched-call arguments.</li>
 <li>Type ANSI and wide-character <code>RegCreateKeyExA/W</code> calls, including returned key handles and disposition.</li>
 <li>Type ANSI <code>RegSetValueExA</code> and <code>RegQueryValueExA</code> buffers alongside the existing wide variants.</li>
@@ -24,4 +24,4 @@
 <li>Show a readable registry-removal sequence label in dynamic trace review.</li>
 <li>Capture bounded <code>RegSetKeyValueA/W</code> input data when watched-buffer capture is enabled.</li>
 <li>Keep correlation heuristic: the sequence does not prove the same key was affected or that either API succeeded.</li>
-</ul><p>GitHub build pending. No parity-score increment is claimed before the candidate build and review.</p></div></main></body></html>
+</ul><p>The source-based weighted estimate remains 50.2% for the previously audited 0.6.559 candidate; 0.6.560 has not been re-scored. This is feature coverage, not runtime equivalence. No local build or device installation was performed.</p></div></main></body></html>
