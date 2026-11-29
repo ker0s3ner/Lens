@@ -1749,8 +1749,36 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let field = if width == 32 { u64::from(u32::MAX) } else { ((1u64 << width) - 1) << lsb };
             set(dc, st, 0, bin("&", dst, Ex::Num((!(field as u32)) as i64)));
         }
+        // RISC-V defines integer division results for zero divisors and
+        // signed overflow. C '/' and '%' leave those cases undefined, so keep
+        // the architectural operation explicit in pseudocode.
+        (Fam::Rv, "div" | "divu" | "divw" | "divuw" | "rem" | "remu" | "remw" | "remuw") if ops.len() >= 3 => {
+            let word = matches!(base_mn, "divw" | "divuw" | "remw" | "remuw");
+            let unsigned = matches!(base_mn, "divu" | "divuw" | "remu" | "remuw");
+            let remainder = matches!(base_mn, "rem" | "remu" | "remw" | "remuw");
+            let input_type = if unsigned { "uint32_t" } else { "int32_t" };
+            let left = dc.g_val(st, o(1), None);
+            let right = dc.g_val(st, o(2), None);
+            let args = if word {
+                (Ex::Cast(input_type, Box::new(left)), Ex::Cast(input_type, Box::new(right)))
+            } else {
+                (left, right)
+            };
+            let helper = match (word, unsigned, remainder) {
+                (true, false, false) => "__riscv_divw",
+                (true, true, false) => "__riscv_divuw",
+                (true, false, true) => "__riscv_remw",
+                (true, true, true) => "__riscv_remuw",
+                (false, false, false) => "__riscv_div",
+                (false, true, false) => "__riscv_divu",
+                (false, false, true) => "__riscv_rem",
+                (false, true, true) => "__riscv_remu",
+            };
+            let result = Ex::Call(Box::new(var(helper)), vec![args.0, args.1]);
+            let result = if word { Ex::Cast("int32_t", Box::new(result)) } else { result };
+            set(dc, st, 0, result);
+        }
         (Fam::A64 | Fam::A32, "udiv")
-        | (Fam::Rv, "divu" | "divuw" | "remu" | "remuw")
         | (Fam::Ppc, "divwu" | "divdu" | "moduw" | "modud") if ops.len() >= 3 => {
             let width = if matches!(base_mn, "divuw" | "remuw" | "divwu" | "moduw") {
                 4
@@ -1766,17 +1794,9 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             set(dc, st, 0, value);
         }
         (Fam::A64 | Fam::A32, "sdiv")
-        | (Fam::Rv, "div" | "rem")
         | (Fam::Ppc, "divw" | "divd" | "modsw" | "modsd") => {
             let operator = if matches!(base_mn, "rem" | "remw" | "modsw" | "modsd") { "%" } else { "/" };
             arith(dc, st, operator, false)
-        }
-        (Fam::Rv, "divw" | "remw") if ops.len() >= 3 => {
-            let left = Ex::Cast("int32_t", Box::new(dc.g_val(st, o(1), None)));
-            let right = Ex::Cast("int32_t", Box::new(dc.g_val(st, o(2), None)));
-            let operator = if base_mn == "remw" { "%" } else { "/" };
-            let result = Ex::Cast("int32_t", Box::new(bin(operator, left, right)));
-            set(dc, st, 0, result);
         }
         (Fam::M68k, "divu" | "divs") => arith(dc, st, "/", true),
         (Fam::A64 | Fam::A32, "and") | (Fam::Rv | Fam::Mips, "and" | "andi") | (Fam::Ppc, "and" | "andi." | "andis.") | (Fam::M68k, "and") => arith(dc, st, "&", fm == Fam::M68k),
