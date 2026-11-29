@@ -1,6 +1,6 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.537 — Fourier** adds bounded dynamic evidence for network/file/process staging, file permission changes, and rename/replacement calls, plus static capability labels and API-aware result decoding. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, artifact upload, and release publication. Artifact SHA-256: `26b1504b78bd0ddbb719297b17a5746926b9c8d5f9d847a43a103021605b4a4c`. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.537 have not been re-audited and the 50% goal remains unmet.
+Candidate update: **Lens 0.6.538 — Fourier** deepens decompiler merge propagation and conditional pointer/function-pointer type recovery. The changes are pending GitHub CI and release publication. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; versions 0.6.530–0.6.538 have not been re-audited and the 50% goal remains unmet.
 
 ## Published release: 0.6.533 — Fourier
 
