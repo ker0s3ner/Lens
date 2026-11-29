@@ -565,7 +565,7 @@ fn linux_ptrace_child(tid: libc::pid_t) -> io::Result<libc::pid_t> {
             libc::PTRACE_GETEVENTMSG,
             tid,
             std::ptr::null_mut::<libc::c_void>(),
-            (&mut child as *mut libc::c_ulong).cast(),
+            (&mut child as *mut libc::c_ulong).cast::<libc::c_void>(),
         )
     };
     if result == -1 {
