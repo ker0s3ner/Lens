@@ -304,6 +304,7 @@ fn parse_reg(f: Fam, tok: &str) -> Option<R> {
             ABI.with(|abi| {
                 abi.borrow().as_ref().and_then(|a| a.names.iter().position(|n| n == t))
                     .or_else(|| MIPS.iter().position(|n| *n == t))
+                    .or_else(|| (t == "s8").then_some(30))
             }).map(|i| R { i: if i == 0 { ZERO } else { i as u8 }, w: native_width })
         }
         Fam::Ppc => num("r", 31).map(|i| R { i, w: native_width }),
