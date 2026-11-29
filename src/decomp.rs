@@ -1856,10 +1856,13 @@ fn propagate_diamond_constant(outs: &mut [BlockOut], f: &Function) -> bool {
     let reaching: Vec<HashMap<String, Ex>> = outs.iter().map(reaching_merge_values).collect();
     let mut changed_any = false;
     for (branch, block) in f.blocks.iter().enumerate() {
-        let Term::Cond { cond, taken, fall } = &outs[branch].term else { continue };
-        if !merge_safe_expression(cond) { continue; }
-        let (Some(&then_index), Some(&else_index)) = (index.get(taken), index.get(fall)) else { continue };
-        if then_index == else_index || *taken <= block.start || *fall <= block.start { continue; }
+        let (cond, taken, fall) = match outs[branch].term.clone() {
+            Term::Cond { cond, taken, fall } => (cond, taken, fall),
+            _ => continue,
+        };
+        if !merge_safe_expression(&cond) { continue; }
+        let (Some(&then_index), Some(&else_index)) = (index.get(&taken), index.get(&fall)) else { continue };
+        if then_index == else_index || taken <= block.start || fall <= block.start { continue; }
         let then_targets: HashSet<u64> = f.blocks[then_index].succs.iter().map(|(target, _)| *target).collect();
         let else_targets: HashSet<u64> = f.blocks[else_index].succs.iter().map(|(target, _)| *target).collect();
         for (target, target_block) in f.blocks.iter().enumerate() {
@@ -1872,7 +1875,7 @@ fn propagate_diamond_constant(outs: &mut [BlockOut], f: &Function) -> bool {
             // Re-evaluating the condition after both arms is safe only when
             // neither arm changes any variable used by that condition.
             let mut condition_vars = HashMap::new();
-            count_vars(cond, &mut condition_vars);
+            count_vars(&cond, &mut condition_vars);
             let condition_clobbered = [then_index, else_index].into_iter().any(|arm| {
                 condition_vars.keys().any(|name| {
                     outs[arm].stmts.iter().any(|(_, stmt)| writes_var(stmt, name))
