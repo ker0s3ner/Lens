@@ -1,5 +1,9 @@
 # Lens 0.6.529 — Fourier
 
+- Correlate observed `WriteFile`, `NtWriteFile`, `fwrite`, `write`, and positional/vector write APIs with a later process launch.
+- Correlate the same bounded write-API window with later `LoadLibrary`, `LdrLoadDll`, or `dlopen` calls.
+- Export ordered write/launch and write/code-loading sequences with trace steps, PCs, API names, and heuristic labels.
+- Bound write-to-execution matching to 32 observed calls and 256 trace steps; matches do not prove a file path, successful write, or causal relationship.
 - Lift RISC-V atomic swap, add, XOR, AND, and OR operations as explicit memory updates.
 - Lift RISC-V signed and unsigned atomic minimum/maximum operations with distinct semantic helpers.
 - Preserve the previous memory value as the destination register result for RISC-V atomic read/modify/write instructions.

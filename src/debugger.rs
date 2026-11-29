@@ -689,6 +689,11 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         ["urldownloadtofile", "urldownloadtocachefile", "internetreadfile", "winhttpreaddata", "urlsessiondownloadtask", "recv", "recvfrom", "recvmsg", "curl_easy_perform", "cfreadstreamread", "ssl_read", "ssl_read_ex", "ssl_write", "ssl_write_ex"]
             .iter().any(|api| has_api_variant(&name, api))
     };
+    let is_file_write = |name: &str| {
+        let name = api_basename(name);
+        ["writefile", "writefileex", "ntwritefile", "zwwritefile", "fwrite", "fwrite_unlocked", "write", "pwrite", "pwrite64", "writev", "pwritev", "pwritev2"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
     let execution_kind = |name: &str| {
         let name = api_basename(name);
         if matches!(name.as_str(), "execl" | "execle" | "execlp" | "execve" | "execveat" | "execv" | "execvp" | "execvpe" | "posix_spawn" | "posix_spawnp" | "system" | "popen")
@@ -778,6 +783,31 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         if sequences.len() >= 256 { break; }
         let Some(kind) = execution_kind(&execution.4) else { continue };
         let start = execution_index.saturating_sub(32);
+        if let Some(write_index) = calls[start..execution_index]
+            .iter()
+            .rposition(|call| is_file_write(&call.4))
+            .map(|offset| start + offset)
+        {
+            let write = &calls[write_index];
+            if execution.0.saturating_sub(write.0) <= 256 {
+                let file_kind = if kind.ends_with("process_execution") {
+                    "ordered_data_write_then_process_execution"
+                } else {
+                    "ordered_data_write_then_runtime_code_loading"
+                };
+                sequences.push(RuntimeBehaviorSequence {
+                    kind: file_kind,
+                    first_step: write.0,
+                    last_step: execution.0,
+                    first_pc: write.2,
+                    last_pc: execution.2,
+                    memory_write_api: String::new(),
+                    thread_control_api: String::new(),
+                    apis: vec![write.4.clone(), execution.4.clone()],
+                });
+                if sequences.len() >= 256 { break; }
+            }
+        }
         let Some(network_index) = calls[start..execution_index]
             .iter()
             .rposition(|call| is_network_activity(&call.4))

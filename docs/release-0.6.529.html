@@ -27,6 +27,8 @@
 <li>Correlate the same network activity with a later <code>LoadLibrary</code>, <code>LdrLoadDll</code>, or <code>dlopen</code> call.</li>
 <li>Bound behavior-sequence matching to 32 observed calls and 256 traced instructions, with at most 256 displayed/exported sequences.</li>
 <li>Export each matched API in order with first/last trace steps and call-site addresses, and include a cap/may-be-truncated indicator; label matches as heuristics, not proof of downloaded execution or API success.</li>
+<li>Correlate observed Windows, POSIX, and stdio write APIs with a later process launch or runtime code load within 32 calls and 256 trace steps.</li>
+<li>Export both ordered call sites, PCs, steps, and API names for write-to-execution sequences; generic descriptor writes may target sockets, and correlation does not prove a file path, success, or causation.</li>
 <li>Interpret <code>exec</code>-family returns as failure or an unexpected return, since a successful exec replaces the process.</li>
 <li>Interpret <code>posix_spawn</code> and <code>posix_spawnp</code> zero/nonzero return codes separately from <code>errno</code>-style APIs.</li>
 <li>Apply the documented <code>WinExec</code> success threshold (<code>&gt; 31</code>) to reported return values.</li>
