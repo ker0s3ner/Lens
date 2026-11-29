@@ -178,9 +178,7 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
             clean.push(c);
         }
     }
-    let (mut clean, pack_align) = apply_pack_pragmas(&clean)?;
-    let packed = clean.contains("__attribute__((packed))") || clean.contains("__attribute__ ((packed))") || clean.contains(" packed ") || pack_align.is_some_and(|n| n == 1);
-    clean = clean.replace("__attribute__((packed))", "").replace("__attribute__ ((packed))", "");
+    let (clean, pack_align) = apply_pack_pragmas(&clean)?;
     let Some(open) = clean.find('{') else {
         let decl = clean.trim().trim_end_matches(';').trim();
         let decl = decl.strip_prefix("typedef").ok_or("Expected a struct, union, enum or typedef declaration")?.trim();
@@ -218,7 +216,9 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
         return Ok(StructDef { name: alias_name.to_string(), fields: vec![], size: alias_size, is_union: false, is_enum: false, enum_values: vec![], alias_of: Some(aliased) });
     };
     let close = clean.rfind('}').ok_or("Missing closing brace")?;
-    let head = clean[..open].replace("typedef", "");
+    let packed_attr = |text: &str| text.contains("__attribute__((packed))") || text.contains("__attribute__ ((packed))");
+    let packed = packed_attr(&clean[..open]) || packed_attr(&clean[close + 1..]) || pack_align.is_some_and(|n| n == 1);
+    let head = clean[..open].replace("__attribute__((packed))", "").replace("__attribute__ ((packed))", "").replace("typedef", "");
     let is_union = head.split_whitespace().any(|w| w == "union");
     let is_enum = head.split_whitespace().any(|w| w == "enum");
     let mut name = head.split_whitespace().filter(|w| !matches!(*w, "struct" | "union" | "enum" | "typedef")).last().unwrap_or("").to_string();
@@ -254,7 +254,9 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
     let mut max_align = 1u32;
     let mut bit_unit: Option<(u32, u32, u32, String)> = None; // address, bytes, used bits, type
     for decl in clean[open + 1..close].split(';') {
-        let d = decl.trim();
+        let field_packed = packed_attr(decl);
+        let cleaned_decl = decl.replace("__attribute__((packed))", "").replace("__attribute__ ((packed))", "");
+        let d = cleaned_decl.trim();
         if d.is_empty() {
             continue;
         }
@@ -279,7 +281,7 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
                 None if type_words > 1 => return Err(format!("Zero-width bitfield must be unnamed in `{decl}`")),
                 None => return Err(format!("Unknown type `{ty}` in `{}`", decl.trim())),
             };
-            let field_align = if packed { 1 } else { pack_align.unwrap_or(al).min(al) };
+            let field_align = if packed || field_packed { 1 } else { pack_align.unwrap_or(al).min(al) };
             if is_union || !integer_bitfield_type(&ty, known) || !matches!(sz, 1 | 2 | 4 | 8) {
                 return Err(format!("Zero-width bitfield must use an integer storage type in `{decl}`"));
             }
@@ -316,7 +318,7 @@ pub fn parse_c(text: &str, ptr: u32, known: &[StructDef]) -> Result<StructDef, S
             (fname, ty, stars)
         };
         let (sz, al) = size_align(&ty, ptr, known).ok_or(format!("Unknown type `{ty}` in `{}`", decl.trim()))?;
-        let field_align = if packed { 1 } else { pack_align.unwrap_or(al).min(al) };
+        let field_align = if packed || field_packed { 1 } else { pack_align.unwrap_or(al).min(al) };
         if let Some(width) = bit_width {
             if stars != 0 || !integer_bitfield_type(&ty, known) || !matches!(sz, 1 | 2 | 4 | 8) || width as u32 > sz * 8 {
                 return Err(format!("Bitfield `{}` must fit an integer storage type of at most 64 bits", fname));
