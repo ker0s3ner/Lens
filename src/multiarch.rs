@@ -147,7 +147,11 @@ fn classify(arch: Arch, mn: &str, ops: &str) -> (Flow, u64) {
             "j" | "c.j" | "jal" if mn != "jal" || !(ops.contains("ra") || ops.split(',').count() == 1) => pick(Flow::Jump, Flow::IndirectJump),
             "jal" | "c.jal" => pick(Flow::Call, Flow::IndirectCall),
             "jr" | "c.jr" => if ops.trim() == "ra" { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) },
-            "jalr" | "c.jalr" => (Flow::IndirectCall, 0),
+            "jalr" => {
+                let destination = ops.split(',').next().unwrap_or("").trim();
+                if matches!(destination, "zero" | "x0") { (Flow::IndirectJump, 0) } else { (Flow::IndirectCall, 0) }
+            }
+            "c.jalr" => (Flow::IndirectCall, 0),
             "ebreak" | "c.ebreak" | "unimp" | "c.unimp" => (Flow::Stop, 0),
             _ if matches!(mn.trim_start_matches("c."), "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu" | "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" | "bgt" | "ble" | "bgtu" | "bleu") => pick(Flow::CondJump, Flow::Normal),
             _ => (Flow::Normal, 0),

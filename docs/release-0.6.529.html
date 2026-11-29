@@ -80,6 +80,7 @@
 <li>Infer function-level no-return status from reachable CFG exits and known terminal calls, preserving a normal return path when another branch aborts.</li>
 <li>Resolve x86/x64 indirect tail jumps through short register <code>MOV</code>/<code>LEA</code> chains in the same basic block and add verified function/import targets to call relationships and xrefs.</li>
 <li>Resolve ARM64 indirect tail jumps through bounded <code>ADR</code>/<code>ADRP</code> plus immediate <code>ADD</code>/<code>SUB</code> chains and add validated function/import targets to call relationships and xrefs.</li>
+<li>Classify RISC-V <code>JALR x0</code> as an indirect jump and resolve bounded <code>AUIPC</code>/<code>LUI</code> plus <code>ADDI</code> tail targets with signed offset and low-bit semantics.</li>
 <li>Render RISC-V signed/unsigned divide and remainder operations with their defined divide-by-zero and signed-overflow behavior; RV64 word forms explicitly sign-extend their 32-bit results.</li>
 <li>Preserve raw return values; labels describe documented return conventions and do not prove the resulting system effect.</li>
 <li>The last full weighted parity audit remains 41.8% at 0.6.514; 0.6.515–0.6.529 remain unscored and the 50% target is unverified.</li>

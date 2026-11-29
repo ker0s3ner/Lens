@@ -415,6 +415,56 @@ fn resolve_arm64_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64
     None
 }
 
+/// Resolve a RISC-V `jr`/`jalr x0` target formed by a bounded AUIPC/ADDI or
+/// LUI/ADDI sequence in the same basic block.
+fn resolve_riscv_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    if crate::multiarch::decode_info(bin, jump_addr)?.flow != Flow::IndirectJump { return None; }
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    let parts: Vec<&str> = jump.ops.split(',').map(str::trim).collect();
+    let (mut wanted, jump_offset) = match jump.mnemonic.as_str() {
+        "jr" | "c.jr" => (parts.first()?.to_string(), 0),
+        "jalr" if parts.len() >= 3 && matches!(parts[0], "zero" | "x0") => (parts[1].to_string(), parse_riscv_signed(parts[2])?),
+        "jalr" if parts.len() == 2 && matches!(parts[0], "zero" | "x0") => {
+            let (immediate, base) = parts[1].split_once('(')?;
+            (base.trim_end_matches(')').to_string(), parse_riscv_signed(immediate)?)
+        }
+        _ => return None,
+    };
+    if matches!(wanted.as_str(), "zero" | "x0" | "ra" | "x1") { return None; }
+    let mut offset = jump_offset;
+    let add_address = |base: u64, delta: i64| {
+        if bin.arch == Arch::RiscV32 {
+            Some((base as u32).wrapping_add(delta as i32 as u32) as u64)
+        } else {
+            base.checked_add_signed(delta)
+        }
+    };
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let ops: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        let Some(destination) = ops.first() else { continue };
+        if *destination != wanted.as_str() { continue; }
+        match instruction.mnemonic.as_str() {
+            "auipc" | "lui" => {
+                let bytes = bin.read(address, 4);
+                if bytes.len() != 4 { return None; }
+                let word = if bin.big_endian { u32::from_be_bytes(bytes.try_into().ok()?) } else { u32::from_le_bytes(bytes.try_into().ok()?) };
+                let upper = (word & 0xffff_f000) as i32 as i64;
+                let base = if instruction.mnemonic == "auipc" { add_address(address, upper)? } else if bin.arch == Arch::RiscV32 { upper as u32 as u64 } else { upper as u64 };
+                return add_address(base, offset).map(|target| target & !1);
+            }
+            "addi" if ops.len() >= 3 => {
+                offset = offset.checked_add(parse_riscv_signed(ops[2])?)?;
+                wanted = ops[1].to_string();
+            }
+            "mv" if ops.len() >= 2 => wanted = ops[1].to_string(),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn itanium_type_name(symbol: &str) -> Option<String> {
     let s = symbol.trim_start_matches('_');
     let mut rest = s.strip_prefix("ZTI")?;
@@ -2062,6 +2112,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 resolve_x86_indirect_tail_target(bin, block, &import_slot)
             } else if bin.arch == Arch::Arm64 {
                 resolve_arm64_indirect_tail_target(bin, block)
+            } else if matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) {
+                resolve_riscv_indirect_tail_target(bin, block)
             } else {
                 None
             };
