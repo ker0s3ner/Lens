@@ -2119,6 +2119,8 @@ struct St {
     dirty: BTreeSet<u8>,
     uses: BTreeSet<u8>,
     modified: BTreeSet<u8>,
+    /// Values placed in outgoing stack argument slots, keyed from current SP.
+    stack_writes: HashMap<i64, Ex>,
     stmts: Vec<(u64, Stmt)>,
     out_args_used: bool,
 }
@@ -2583,6 +2585,7 @@ impl<'a> Dc<'a> {
             dirty: BTreeSet::new(),
             uses: BTreeSet::new(),
             modified: BTreeSet::new(),
+            stack_writes: HashMap::new(),
             stmts: vec![],
             out_args_used: false,
         };
@@ -4034,8 +4037,13 @@ fn decompile_inner(
         ABI.with(|a| a.borrow().as_ref().map(|abi| {
             if abi.hard_float {
                 if let Some(proto) = &own_proto {
-                    return generic::typed_argument_registers(abi, &proto.params).into_iter()
-                        .map(|r| r.map(|i| if (64..96).contains(&i) { format!("f{}", i - 64) } else { abi.names[i as usize].clone() }).unwrap_or_default())
+                    return generic::typed_argument_locations(abi, &proto.params).into_iter()
+                        .map(|location| match location {
+                            Some(generic::TypedArgLocation::Register(i)) if (64..96).contains(&i) => format!("f{}", i - 64),
+                            Some(generic::TypedArgLocation::Register(i)) => abi.names[i as usize].clone(),
+                            Some(generic::TypedArgLocation::Stack(offset)) => format!("stack_arg_{offset:X}"),
+                            None => String::new(),
+                        })
                         .collect();
                 }
             }
@@ -4044,13 +4052,17 @@ fn decompile_inner(
     };
     let mut nparams = 0;
     for (k, r) in arg_regs.iter().enumerate() {
+        if r.starts_with("stack_arg_") {
+            rename.insert(r.to_string(), format!("a{}", k + 1));
+            continue;
+        }
         let i = reg_by_name(r.as_str()).unwrap_or(255);
         if live_in[0].contains(&i) {
             nparams = k + 1;
         }
     }
     for (k, r) in arg_regs.iter().enumerate().take(nparams) {
-        rename.insert(r.to_string(), format!("a{}", k + 1));
+        if !r.starts_with("stack_arg_") { rename.insert(r.to_string(), format!("a{}", k + 1)); }
     }
     let stack_max = dc.stack_args.iter().max().copied().unwrap_or(0);
     let total_params = nparams.max(stack_max).min(48);

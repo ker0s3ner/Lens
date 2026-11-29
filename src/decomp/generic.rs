@@ -51,20 +51,40 @@ pub(super) fn float_abi_supports_type(float_abi: u8, ty: &str) -> bool {
     width <= match float_abi & 0x6 { 0x2 => 32, 0x4 => 64, 0x6 => 128, _ => 0 }
 }
 
-pub(super) fn typed_argument_registers(abi: &Abi, params: &[(String, String)]) -> Vec<Option<u8>> {
+pub(super) enum TypedArgLocation {
+    Register(u8),
+    Stack(i64),
+}
+
+pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -> Vec<Option<TypedArgLocation>> {
     let (mut integer, mut float) = (0usize, 0usize);
+    let mut stack_offset = 0usize;
+    let word = usize::from(abi.word_bytes.max(1));
     params.iter().map(|(ty, _)| {
-        if abi.hard_float && float_abi_supports_type(abi.float_abi, ty) && float < abi.float_args.len() {
+        let base_ty = ty.trim_start_matches("const ").trim_start_matches("volatile ").trim();
+        if base_ty.starts_with("struct ") || base_ty.starts_with("union ") {
+            return None; // aggregate flattening requires the imported field layout
+        }
+        let float_width = float_abi_type_width(ty);
+        if abi.hard_float && matches!(float_width, Some(32 | 64)) && float_abi_supports_type(abi.float_abi, ty) && float < abi.float_args.len() {
             let reg = abi.float_args[float];
             float += 1;
-            Some(reg)
-        } else if integer < abi.args.len() {
+            return Some(TypedArgLocation::Register(reg));
+        }
+        // A value wider than XLEN can consume multiple integer registers on
+        // RV32 (or a register pair on RV64 for quad). This mapper deliberately
+        // declines it rather than assigning the whole value to one register.
+        if float_width.is_some_and(|width| width > u16::from(abi.word_bytes) * 8) {
+            return None;
+        }
+        if integer < abi.args.len() {
             let reg = abi.args[integer];
             integer += 1;
-            Some(reg)
-        } else {
-            None
+            return Some(TypedArgLocation::Register(reg));
         }
+        let offset = stack_offset;
+        stack_offset = stack_offset.saturating_add(word);
+        Some(TypedArgLocation::Stack(offset as i64))
     }).collect()
 }
 
@@ -601,7 +621,12 @@ fn frame_off(e: &Ex) -> Option<i64> {
     match e {
         Ex::Raw(r) if r == "frame" => Some(0),
         Ex::Bin("+", a, b) => match (&**a, &**b) {
-            (Ex::Raw(r), Ex::Num(k)) if r == "frame" => Some(*k),
+            (_, Ex::Num(k)) => frame_off(a)?.checked_add(*k),
+            (Ex::Num(k), _) => frame_off(b)?.checked_add(*k),
+            _ => None,
+        },
+        Ex::Bin("-", a, b) => match &**b {
+            Ex::Num(k) => frame_off(a)?.checked_sub(*k),
             _ => None,
         },
         _ => None,
@@ -696,6 +721,9 @@ impl<'a> Dc<'a> {
                 nregs + (off as usize / k.max(1)) + 1
             };
             self.stack_args.insert(k);
+            if fam(self.bin.arch) == Fam::Rv && ABI.with(|a| a.borrow().as_ref().is_some_and(|abi| abi.hard_float)) {
+                return Ex::Var(format!("stack_arg_{:X}", off));
+            }
             return Ex::Var(format!("a{k}"));
         }
         let name = format!("var_{:X}", -off);
@@ -762,6 +790,9 @@ impl<'a> Dc<'a> {
 
     fn g_store(&mut self, st: &mut St, val: Ex, src: Option<R>, m: &M, size: u8, addr: u64) {
         let pre = self.g_addr(st, m);
+        let outgoing_stack_offset = if m.base.i == abi_sp() {
+            frame_off(&pre).map(|off| off.saturating_sub(st.sp)).filter(|off| *off >= 0)
+        } else { None };
         if let (Some(off), Some(r)) = (frame_off(&pre), src) {
             let unmodified = matches!(&val, Ex::Var(v) if *v == reg_name(r.i)) && !st.env.contains_key(&r.i);
             if off < 0 && unmodified && self.g_is_spill_reg(r) {
@@ -771,7 +802,10 @@ impl<'a> Dc<'a> {
             }
         }
         let (lv, _slot) = self.g_mem(st, m, size);
-        self.store(st, addr, lv, val);
+        self.store(st, addr, lv, val.clone());
+        if let Some(offset) = outgoing_stack_offset {
+            st.stack_writes.insert(offset, val);
+        }
         self.g_writeback(st, m, addr);
     }
 
@@ -808,6 +842,7 @@ impl<'a> Dc<'a> {
         let proto = if hard_float {
             match &callee { Ex::Var(name) => crate::protos::find(name), _ => None }
         } else { None };
+        let mut call_args_incomplete = false;
         let ret = match (&abi, &proto) {
             (Some(abi), Some(proto)) if float_abi_supports_type(abi.float_abi, &proto.ret) => abi.float_args.first().copied().unwrap_or(abi.integer_ret),
             (Some(abi), _) => abi.integer_ret,
@@ -816,13 +851,17 @@ impl<'a> Dc<'a> {
         let mut args = vec![];
         if let Some(proto) = proto {
             if let Some(abi) = abi {
-                let locations = typed_argument_registers(&abi, &proto.params);
+                let locations = typed_argument_locations(&abi, &proto.params);
                 if locations.iter().all(Option::is_some) {
-                    let integer_params = locations.iter().flatten().filter(|r| abi.args.contains(r)).count();
-                    for reg in locations.into_iter().flatten() {
-                        args.push(match st.env.get(&reg) {
-                            Some(e) => e.clone(),
-                            None => { st.uses.insert(reg); Ex::Var(reg_name(reg)) }
+                    let integer_params = locations.iter().flatten().filter(|location| matches!(location, TypedArgLocation::Register(r) if abi.args.contains(r))).count();
+                    for location in locations.into_iter().flatten() {
+                        args.push(match location {
+                            TypedArgLocation::Register(reg) => match st.env.get(&reg) {
+                                Some(e) => e.clone(),
+                                None => { st.uses.insert(reg); Ex::Var(reg_name(reg)) }
+                            },
+                            TypedArgLocation::Stack(offset) => st.stack_writes.get(&offset).cloned()
+                                .unwrap_or_else(|| Ex::Var(format!("stack_arg_{offset:X}"))),
                         });
                     }
                     if proto.variadic {
@@ -838,16 +877,7 @@ impl<'a> Dc<'a> {
                         }
                     }
                 } else {
-                    let mut n_regs = 0;
-                    for (k, r) in arg_regs.iter().enumerate() {
-                        if st.dirty.contains(r) { n_regs = k + 1; }
-                    }
-                    for r in arg_regs.iter().take(n_regs) {
-                        args.push(match st.env.get(r) {
-                            Some(e) => e.clone(),
-                            None => { st.uses.insert(*r); Ex::Var(reg_name(*r)) }
-                        });
-                    }
+                    call_args_incomplete = true;
                 }
             }
         } else {
@@ -862,10 +892,14 @@ impl<'a> Dc<'a> {
                 });
             }
         }
+        st.stack_writes.clear();
         for d in &caller {
             st.env.remove(d);
         }
         self.freeze(st, addr, true, None);
+        if call_args_incomplete {
+            st.stmts.push((addr, Stmt::Comment("RISC-V call argument layout exceeds the modeled scalar ABI; arguments omitted".into())));
+        }
         let call = Ex::Call(Box::new(callee), args);
         if noret {
             st.stmts.push((addr, Stmt::Expr(call)));
@@ -922,6 +956,7 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
         dirty: BTreeSet::new(),
         uses: BTreeSet::new(),
         modified: BTreeSet::new(),
+        stack_writes: HashMap::new(),
         stmts: vec![],
         out_args_used: false,
     };
