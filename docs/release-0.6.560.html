@@ -1,0 +1,27 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.560 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.560 — Fourier</h1><p class="lead">Broader Windows registry type recovery and runtime removal triage.</p><p>GitHub build pending. No local build or installation was performed.</p><ul>
+<li>Type ANSI and wide-character <code>RegOpenKeyExA/W</code> calls for pseudocode and watched-call arguments.</li>
+<li>Type ANSI and wide-character <code>RegCreateKeyExA/W</code> calls, including returned key handles and disposition.</li>
+<li>Type ANSI <code>RegSetValueExA</code> and <code>RegQueryValueExA</code> buffers alongside the existing wide variants.</li>
+<li>Type ANSI <code>RegDeleteValueA</code> and <code>RegDeleteKeyA</code> calls.</li>
+<li>Type ANSI <code>RegDeleteTreeA</code> calls.</li>
+<li>Type ANSI and wide <code>RegDeleteKeyExA/W</code> access and reserved arguments.</li>
+<li>Type ANSI <code>RegEnumKeyExA</code> output buffers and lengths.</li>
+<li>Type ANSI <code>RegEnumValueA</code> names, data, and output lengths.</li>
+<li>Type ANSI <code>RegGetValueA</code> path, name, flags, type, and output buffer arguments.</li>
+<li>Type ANSI and wide <code>RegQueryInfoKeyA/W</code> metadata outputs.</li>
+<li>Type ANSI and wide <code>RegSetKeyValueA/W</code> paths, names, data, and byte counts.</li>
+<li>Type <code>RegOpenCurrentUser</code> access and output-handle arguments.</li>
+<li>Type ANSI and wide <code>RegConnectRegistryA/W</code> machine names and output handles.</li>
+<li>Type <code>RegFlushKey</code>.</li>
+<li>Type ANSI and wide <code>RegLoadKeyA/W</code> and <code>RegSaveKeyA/W</code> paths.</li>
+<li>Type native <code>NtDeleteKey</code> and <code>ZwDeleteKey</code> calls.</li>
+<li>Type native <code>NtDeleteValueKey</code> and <code>ZwDeleteValueKey</code> calls.</li>
+<li>Expand static registry capability evidence to cover native query, enumeration, load/save, and key-management imports.</li>
+<li>Include native key/value deletion APIs in configuration-removal clues.</li>
+<li>Correlate bounded key-open activity followed by observed registry value or key removal.</li>
+<li>Bound each registry correlation to 32 intervening calls and 256 trace steps.</li>
+<li>Retain ordered API names, trace steps, and call-site addresses in the sequence evidence.</li>
+<li>Show a readable registry-removal sequence label in dynamic trace review.</li>
+<li>Capture bounded <code>RegSetKeyValueA/W</code> input data when watched-buffer capture is enabled.</li>
+<li>Keep correlation heuristic: the sequence does not prove the same key was affected or that either API succeeded.</li>
+</ul><p>GitHub build pending. No parity-score increment is claimed before the candidate build and review.</p></div></main></body></html>

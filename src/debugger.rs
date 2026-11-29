@@ -704,6 +704,7 @@ fn buffer_argument_indices(api: &str) -> Option<(usize, usize)> {
         "ntwritevirtualmemory" | "zwwritevirtualmemory" => Some((2, 3)),
         "ntwritefile" | "zwwritefile" => Some((5, 6)),
         "regsetvalueexa" | "regsetvalueexw" | "regsetvalueex" => Some((5, 6)),
+        "regsetkeyvaluea" | "regsetkeyvaluew" => Some((4, 5)),
         "write" | "pwrite" | "pwrite64" | "send" | "sendto" | "ssl_write" | "bio_write" => Some((1, 2)),
         _ => None,
     }
@@ -985,6 +986,7 @@ fn runtime_behavior_sequence_label(kind: &str) -> &'static str {
         "ordered_image_unmap_replacement_context_resume" => "Image unmap, replacement, context update, then resume",
         "ordered_process_discovery_then_targeted_control" => "Process discovery followed by targeted process control",
         "ordered_registry_key_activity_then_value_write" => "Registry key activity followed by value write",
+        "ordered_registry_key_activity_then_configuration_removal" => "Registry key activity followed by value or key removal",
         "ordered_service_create_then_start" => "Service creation followed by start",
         "ordered_service_reconfigure_then_start" => "Service reconfiguration followed by start",
         _ => "Observed ordered API activity",
@@ -1108,7 +1110,12 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     };
     let is_registry_value_write = |name: &str| {
         let name = api_basename(name);
-        ["regsetvalue", "ntsetvaluekey"]
+        ["regsetvalue", "regsetkeyvalue", "ntsetvaluekey"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_registry_configuration_removal = |name: &str| {
+        let name = api_basename(name);
+        ["regdeletevalue", "regdeletekey", "regdeletetree", "ntdeletekey", "ntdeletevaluekey"]
             .iter().any(|api| has_api_variant(&name, api))
     };
     let execution_kind = |name: &str| {
@@ -1473,6 +1480,33 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![key_open.4.clone(), write_call.4.clone()],
+        });
+    }
+    // Key activity followed by a registry removal call is useful review
+    // context; the bounded trace does not prove the same key was affected or
+    // that either API succeeded.
+    for (delete_index, delete_call) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_registry_configuration_removal(&delete_call.4) { continue; }
+        let search_start = delete_index.saturating_sub(32);
+        let Some(key_index) = calls[search_start..delete_index]
+            .iter()
+            .rposition(|call| is_registry_key_open(&call.4))
+            .map(|offset| search_start + offset)
+        else { continue };
+        let key_open = &calls[key_index];
+        if delete_call.0.saturating_sub(key_open.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_registry_key_activity_then_configuration_removal",
+            first_step: key_open.0,
+            last_step: delete_call.0,
+            first_pc: key_open.2,
+            last_pc: delete_call.2,
+            first_call_site_pc: key_open.1,
+            last_call_site_pc: delete_call.1,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![key_open.4.clone(), delete_call.4.clone()],
         });
     }
     // This ordered API pattern is useful when triaging process hollowing, but
@@ -2486,7 +2520,7 @@ impl LensApp {
                     let status = if ui_state.hardware_breakpoints { "candidates · turn off hardware mode to arm" } else { "behavior call sites ready · local launch only" };
                     ui.label(RichText::new(format!("{} {status}", behavior_sites_count)).small().color(p.muted));
                     ui.checkbox(&mut ui_state.behavior_strings, "Preview string and selected buffer arguments")
-                        .on_hover_text("When stopped before a watched API, read at most four prototype-marked character pointers (96 bytes for narrow strings or 192 bytes for UTF-16), plus up to 64 bytes from WriteFile, WriteProcessMemory, Nt/ZwWrite*, RegSetValueEx*, WinINet/WinHTTP, POSIX write/pwrite/send/sendto, and OpenSSL SSL_write/BIO_write buffers. This records requested input bytes only; it does not prove that the API succeeded. Pointer contents are read only when this option is enabled.");
+                        .on_hover_text("When stopped before a watched API, read at most four prototype-marked character pointers (96 bytes for narrow strings or 192 bytes for UTF-16), plus up to 64 bytes from WriteFile, WriteProcessMemory, Nt/ZwWrite*, RegSetValueEx*, RegSetKeyValue*, WinINet/WinHTTP, POSIX write/pwrite/send/sendto, and OpenSSL SSL_write/BIO_write buffers. This records requested input bytes only; it does not prove that the API succeeded. Pointer contents are read only when this option is enabled.");
                 }
                 }
                 Some(d) => {

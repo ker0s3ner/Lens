@@ -1,3 +1,35 @@
+# Lens 0.6.560 — Fourier
+
+Windows registry analysis now covers more ANSI, Unicode, and native APIs. The built-in prototypes improve imported-call pseudocode and debugger argument previews, while dynamic trace review correlates registry key activity with observed value or key removal. These are bounded heuristics: the trace does not establish key identity or API success.
+
+- Type ANSI and wide-character `RegOpenKeyExA/W` calls.
+- Type ANSI and wide-character `RegCreateKeyExA/W` calls, including output handles and disposition.
+- Type ANSI `RegSetValueExA` and `RegQueryValueExA` buffers alongside the existing wide variants.
+- Type ANSI `RegDeleteValueA` and `RegDeleteKeyA` calls.
+- Type ANSI `RegDeleteTreeA` calls.
+- Type ANSI and wide `RegDeleteKeyExA/W` calls.
+- Type ANSI `RegEnumKeyExA` output buffers and lengths.
+- Type ANSI `RegEnumValueA` names, data, and output lengths.
+- Type ANSI `RegGetValueA` path, name, flags, type, and output buffer arguments.
+- Type ANSI and wide `RegQueryInfoKeyA/W` metadata outputs.
+- Type ANSI and wide `RegSetKeyValueA/W` paths, names, data, and byte counts.
+- Type `RegOpenCurrentUser` access and output-handle arguments.
+- Type ANSI and wide `RegConnectRegistryA/W` machine names and output handles.
+- Type `RegFlushKey`.
+- Type ANSI and wide `RegLoadKeyA/W` and `RegSaveKeyA/W` paths.
+- Type native `NtDeleteKey` and `ZwDeleteKey` calls.
+- Type native `NtDeleteValueKey` and `ZwDeleteValueKey` calls.
+- Expand static registry capability evidence to native query, enumeration, load/save, and key-management imports.
+- Include native key/value deletion APIs in configuration-removal clues.
+- Correlate bounded key-open activity followed by observed registry value or key removal.
+- Bound each registry correlation to 32 intervening calls and 256 trace steps.
+- Retain ordered API names, trace steps, and call-site addresses in sequence evidence.
+- Show a readable registry-removal sequence label in dynamic trace review.
+- Capture bounded `RegSetKeyValueA/W` input data when watched-buffer capture is enabled.
+- Keep correlation heuristic: the sequence does not prove the same key was affected or that either API succeeded.
+
+GitHub build pending. No local build or installation was performed. No parity-score increment is claimed before the candidate build and review.
+
 # Lens 0.6.559 — Fourier
 
 Static malware triage now measures entropy by file-backed section and gives analysts bounded, navigable evidence. Large sections are sampled evenly with a strict per-section byte cap; executable and writable flags remain visible so high-entropy data is not presented as a malware verdict.
