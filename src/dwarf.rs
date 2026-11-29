@@ -178,6 +178,57 @@ fn type_size<'a>(unit: &gimli::Unit<R<'a>>, off: Option<gimli::UnitOffset>, dept
     }
 }
 
+/// Recover fieldless Rust/Swift-style enums represented as DWARF variant parts.
+/// Payload variants need an explicit tagged-union layout and are intentionally
+/// left to the ordinary record importer until that representation is available.
+fn fieldless_variant_values<'a>(
+    c: &Ctx<'a>,
+    unit: &gimli::Unit<R<'a>>,
+    offset: gimli::UnitOffset,
+) -> gimli::Result<Option<Vec<crate::types::EnumValue>>> {
+    let mut tree = unit.entries_at_offset(offset)?;
+    tree.next_dfs()?;
+    let mut depth = 0isize;
+    let mut values = Vec::new();
+    let mut variants = 0usize;
+    let mut explicit_values = true;
+    while let Some((delta, child)) = tree.next_dfs()? {
+        depth += delta;
+        if depth < 1 { break; }
+        if depth != 1 || child.tag() != gimli::DW_TAG_variant { continue; }
+        variants += 1;
+        let name = child.attr_value(gimli::DW_AT_name)?
+            .and_then(|value| attr_string(c, unit, value));
+        let value = child.attr_value(gimli::DW_AT_discr_value)?
+            .and_then(|value| value.sdata_value().or_else(|| value.udata_value().and_then(|n| i64::try_from(n).ok())));
+        let (Some(name), Some(value)) = (name.filter(|name| !name.is_empty()), value) else {
+            explicit_values = false;
+            continue;
+        };
+        let mut variant_tree = unit.entries_at_offset(child.offset())?;
+        variant_tree.next_dfs()?;
+        let mut variant_depth = 0isize;
+        let mut has_payload = false;
+        while let Some((variant_delta, member)) = variant_tree.next_dfs()? {
+            variant_depth += variant_delta;
+            if variant_depth < 1 { break; }
+            if variant_depth == 1 && matches!(member.tag(), gimli::DW_TAG_member | gimli::DW_TAG_inheritance) {
+                has_payload = true;
+                break;
+            }
+        }
+        if has_payload {
+            return Ok(None);
+        }
+        values.push(crate::types::EnumValue { name, value });
+    }
+    if variants == 0 || !explicit_values || values.len() != variants {
+        Ok(None)
+    } else {
+        Ok(Some(values))
+    }
+}
+
 fn tidy(t: &str) -> String {
     let mut t = t.replace("* *", "**");
     while t.contains("* *") {
@@ -246,6 +297,9 @@ fn type_defs<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, out: &mut Vec<String>, 
         let mut fields = vec![];
         let mut enum_values = vec![];
         let mut layout_ok = true;
+        let mut variant_values = None;
+        let mut unsupported_variant_part = false;
+        let mut saw_variant_part = false;
         let record_size = e.attr_value(gimli::DW_AT_byte_size)?.and_then(|v| v.udata_value()).and_then(|n| u32::try_from(n).ok());
         let mut depth = 0isize;
         while let Some((d, child)) = tree.next_dfs()? {
@@ -257,6 +311,15 @@ fn type_defs<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, out: &mut Vec<String>, 
                 continue;
             }
             match child.tag() {
+                gimli::DW_TAG_variant_part => {
+                    if saw_variant_part {
+                        unsupported_variant_part = true;
+                    } else {
+                        saw_variant_part = true;
+                        variant_values = fieldless_variant_values(c, unit, child.offset())?;
+                        unsupported_variant_part = variant_values.is_none();
+                    }
+                }
                 gimli::DW_TAG_inheritance => {
                     let type_off = match child.attr_value(gimli::DW_AT_type)? {
                         Some(AttributeValue::UnitRef(o)) => Some(o),
@@ -344,7 +407,32 @@ fn type_defs<'a>(c: &Ctx<'a>, unit: &gimli::Unit<R<'a>>, out: &mut Vec<String>, 
                 _ => {}
             }
         }
+        if unsupported_variant_part {
+            continue;
+        }
+        if variant_values.is_some() && !body.is_empty() {
+            continue;
+        }
         if body.is_empty() {
+            if let (Some(enum_values), Some(size)) = (variant_values, record_size) {
+                if !enum_values.is_empty() && (1..=8).contains(&size) {
+                    let body = enum_values.iter().map(|value| format!("  {} = {},", value.name, value.value)).collect::<Vec<_>>().join("\n");
+                    out.push(format!("enum {name} {{\n{body}\n}};"));
+                    parsed.push(crate::types::StructDef {
+                        name,
+                        fields: vec![],
+                        size,
+                        alignment: size.min(8).max(1),
+                        long_size: c.long_size,
+                        wchar_size: c.wchar_size,
+                        is_union: false,
+                        is_enum: true,
+                        enum_values,
+                        alias_of: None,
+                    });
+                    continue;
+                }
+            }
             continue;
         }
         let kw = match tag { gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type => "struct", gimli::DW_TAG_union_type => "union", _ => "enum" };

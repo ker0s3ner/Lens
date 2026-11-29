@@ -4,6 +4,8 @@ Working-tree update for **0.6.529 — Fourier** extends PDB typedef recovery, tr
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
+DWARF variant parts with complete fieldless variants and explicit numeric discriminants now import as enum layouts. Payload-bearing, ranged, or incomplete variants remain outside the imported enum representation.
+
 Dynamic sequence matching now normalizes module-qualified and import-decorated API names and includes section map/unmap, thread-context, and resume operations in targeted-process-control highlighting. Matches remain heuristic and do not prove API success or shared process identity.
 
 ARM-state inline `add pc, pc, index, lsl #2` switch slots now resolve validated direct branch stubs to their real case destinations, reducing artificial trampoline blocks in the CFG.

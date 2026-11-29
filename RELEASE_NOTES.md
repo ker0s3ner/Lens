@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Import fieldless DWARF variant-part enums with explicit discriminant values; skip payload-bearing or incomplete variant layouts.
 - Import named DWARF typedefs, including fixed and multidimensional array aliases, into the Types database with their recovered storage sizes.
 - Resolve array typedef sizes and element alignment through alias chains when laying out user-defined records.
 - Add paused native macOS general-register snapshots for x86_64 and AArch64 local-child and attached sessions, using the matching Mach thread-state flavor.
