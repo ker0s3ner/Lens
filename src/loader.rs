@@ -884,13 +884,18 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         bin.debug_noreturn.extend(noreturn);
         bin.debug_noreturn.sort();
         bin.debug_noreturn.dedup();
-        for decl in enum_decls {
-            if let Ok(def) = crate::types::parse_c(&decl, (bin.bitness() / 8) as u32, &bin.debug_structs) {
+        for decl in enum_decls.iter().filter(|decl| !decl.starts_with("typedef ")) {
+            if let Ok(def) = crate::types::parse_c(decl, (bin.bitness() / 8) as u32, &bin.debug_structs) {
                 if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
             }
         }
         for def in pdb_structs {
             if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
+        }
+        for decl in enum_decls.iter().filter(|decl| decl.starts_with("typedef ")) {
+            if let Ok(def) = crate::types::parse_c(decl, (bin.bitness() / 8) as u32, &bin.debug_structs) {
+                if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
+            }
         }
         if added > 0 {
             bin.notes.push(format!("PDB symbols: {added} function name(s) imported from {}.", candidate.display()));

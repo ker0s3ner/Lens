@@ -1,6 +1,6 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Working-tree update for **0.6.529 — Fourier** extends PDB type recovery to preserve CodeView aliases alongside procedure pointers, pointer-to-array declarators, and nested callback parameters. This remains an unreleased candidate; the last weighted audit is 41.8% at 0.6.514, and 0.6.515 onward still needs a fresh scored audit before claiming the 50% goal.
+Working-tree update for **0.6.529 — Fourier** extends PDB type recovery to import CodeView aliases into the Types database and preserve them alongside procedure pointers, pointer-to-array declarators, and nested callback parameters. This remains an unreleased candidate; the last weighted audit is 41.8% at 0.6.514, and 0.6.515 onward still needs a fresh scored audit before claiming the 50% goal.
 
 Release update: **Lens 0.6.528 — Fourier** adds target-ABI scalar recovery, bounded memory-protection-call correlation in dynamic injection traces, zoom-adaptive call-graph curves, and streaming, range-validated ASAR extraction. GitHub Actions passed unit, smoke-corpus, golden-analysis, version, Apple Silicon packaging, and large-file gates. Its 104,865,792-byte synthetic ELF completed in 4.474 s at 212.74 MiB peak RSS; artifact SHA-256: `1a35ed2b6c9d8192a4e83580ab2718c40121ae0a35f7c2783d2174699d20ab85`. No local app build or installation was performed. The last full weighted score remains 41.8% at 0.6.514; builds 0.6.515–0.6.528 remain unscored and 50% remains unmet.
 

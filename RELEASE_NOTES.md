@@ -1,6 +1,6 @@
 # Lens 0.6.529 — Fourier
 
-- Preserve CodeView `LF_ALIAS` and legacy `LF_ALIAS_ST` typedef names in PDB type lookups, including the target type's known storage width.
+- Import CodeView `LF_ALIAS` and legacy `LF_ALIAS_ST` typedefs into the Types database, preserve alias names in PDB lookups, and inherit known target storage widths.
 - Render PDB pointers to procedures as C function-pointer declarators, preserving pointer-valued return types and recognizing those declarations as pointer-sized fields.
 - Render PDB pointers to fixed arrays as C pointer-to-array declarators instead of invalid `T[N] *` spellings; retain pointer-sized field layout.
 - Parse PDB procedure signatures by balanced outer parentheses so nested callback parameter signatures remain intact.

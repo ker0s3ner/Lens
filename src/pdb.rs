@@ -46,7 +46,7 @@ fn pdb_aliases(db: &mut pdb::PDB<std::fs::File>) -> Vec<(pdb::TypeIndex, pdb::Ty
     aliases
 }
 
-fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>) -> Vec<String> {
+fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex, String>) -> Vec<String> {
     let Ok(info) = db.type_information() else { return Vec::new() };
     let mut iter = info.iter();
     let mut lists: HashMap<pdb::TypeIndex, (Vec<(String, i64)>, Option<pdb::TypeIndex>)> = HashMap::new();
@@ -65,7 +65,7 @@ fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>) -> Vec<String> {
             _ => {}
         }
     }
-    enums.into_iter().filter_map(|(name, fields)| {
+    let mut declarations = enums.into_iter().filter_map(|(name, fields)| {
         let mut values = Vec::new();
         let mut current = Some(fields);
         let mut seen = std::collections::HashSet::new();
@@ -78,7 +78,12 @@ fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>) -> Vec<String> {
         if name.is_empty() || values.is_empty() { return None; }
         let body = values.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ");
         Some(format!("enum {name} {{ {body} }};"))
-    }).collect()
+    }).collect::<Vec<_>>();
+    declarations.extend(pdb_aliases(db).into_iter().filter_map(|(_, target, name)| {
+        let target_name = if target.0 < 0x1000 { type_name(target, types) } else { types.get(&target).cloned().unwrap_or_default() };
+        (!target_name.is_empty()).then(|| format!("typedef {target_name} {name};"))
+    }));
+    declarations
 }
 
 fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex, String>, type_sizes: &HashMap<pdb::TypeIndex, u32>, ptr: u32) -> Vec<crate::types::StructDef> {
@@ -405,7 +410,7 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, S
     let mut db = pdb::PDB::open(file).ok()?;
     let map = db.address_map().ok()?;
     let (types, type_sizes) = pdb_types(&mut db, ptr);
-    let enum_decls = pdb_enum_declarations(&mut db);
+    let enum_decls = pdb_enum_declarations(&mut db, &types);
     let structs = pdb_structs(&mut db, &types, &type_sizes, ptr);
     let mut out = Vec::new();
     let mut data_out = Vec::new();
