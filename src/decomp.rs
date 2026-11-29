@@ -3781,6 +3781,29 @@ fn function_return_summary_key(name: &str) -> String {
     format!("\u{1f}lens_function_return:{name}")
 }
 
+fn mips_float_register_types(bin: &Binary, function: &Function) -> HashMap<String, String> {
+    if !matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64) {
+        return HashMap::new();
+    }
+    let mut types = HashMap::<String, Option<&'static str>>::new();
+    for block in &function.blocks {
+        for addr in &block.insns {
+            let Some(ins) = crate::multiarch::one(bin, *addr) else { continue };
+            let ty = if ins.mnemonic.ends_with(".s") { "float" }
+                else if ins.mnemonic.ends_with(".d") { "double" }
+                else { continue };
+            for operand in ins.ops.split(',') {
+                let token = operand.trim().trim_start_matches('$');
+                let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) else { continue };
+                types.entry(format!("f{index}"))
+                    .and_modify(|current| if *current != Some(ty) { *current = None })
+                    .or_insert(Some(ty));
+            }
+        }
+    }
+    types.into_iter().filter_map(|(name, ty)| ty.map(|ty| (name, ty.to_string()))).collect()
+}
+
 fn decompile_inner(
     bin: &Binary,
     an: &Analysis,
@@ -4152,6 +4175,10 @@ fn decompile_inner(
             type_seeds.insert(argument_variable(index, &arg_regs), ty.trim().to_string());
         }
     }
+    let mips_fp_types = mips_float_register_types(bin, f);
+    for (register, ty) in &mips_fp_types {
+        type_seeds.entry(register.clone()).or_insert_with(|| ty.clone());
+    }
     // PDB globals are expressions in the lifted body too. Seeding their
     // recovered types lets assignments and dereferences inherit the pointee
     // or record layout instead of falling back to an untyped integer.
@@ -4439,21 +4466,7 @@ fn decompile_inner(
             }
         }
     }
-    if matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64) {
-        for block in &f.blocks {
-            for addr in &block.insns {
-                let Some(ins) = crate::multiarch::one(bin, *addr) else { continue };
-                let ty = if ins.mnemonic.ends_with(".s") { "float" }
-                    else if ins.mnemonic.ends_with(".d") { "double" }
-                    else { continue };
-                for operand in ins.ops.split(',') {
-                    let token = operand.trim().trim_start_matches('$');
-                    let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) else { continue };
-                    sse_types.insert(format!("f{index}"), ty.into());
-                }
-            }
-        }
-    }
+    sse_types.extend(mips_fp_types);
     decl_regs.retain(|name| {
         if let Some(ty) = sse_types.get(name) {
             typed.push((ty.clone(), name.clone()));
