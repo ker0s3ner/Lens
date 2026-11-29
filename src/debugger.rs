@@ -409,6 +409,20 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
         .or_else(|| value.parse::<i64>().ok().map(|value| value as u64))?;
     let signed = if numeric <= u32::MAX as u64 { (numeric as u32 as i32) as i64 } else { numeric as i64 };
     let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
+    if name == "isdebuggerpresent" {
+        return Some(if numeric == 0 {
+            "reported no debugger detected by this check"
+        } else {
+            "reported a debugger detected"
+        }.into());
+    }
+    if name == "checkremotedebuggerpresent" {
+        return Some(if numeric == 0 {
+            "reported API failure; debugger-present output is not a valid result"
+        } else {
+            "reported API success; inspect the debugger-present output parameter"
+        }.into());
+    }
     if matches!(name.as_str(), "writefile" | "writefilea" | "writefilew" | "writefileex" | "writefileexa" | "writefileexw") {
         return Some(if numeric == 0 {
             "reported write submission failure (BOOL false); inspect GetLastError"
