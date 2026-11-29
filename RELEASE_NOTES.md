@@ -1,3 +1,31 @@
+# Lens 0.6.547 — Fourier
+
+Mach-O analysis now recognizes common Objective-C runtime and dyld APIs with typed prototypes, and runtime traces classify reflective class, method, and selector activity separately. This improves call-site context for Objective-C programs while keeping behavior labels descriptive rather than treating reflection as malicious.
+
+- Add typed Objective-C metaclass lookup alongside existing class lookup.
+- Add Objective-C protocol lookup and class-pair allocation prototypes.
+- Add class-pair registration and disposal prototypes.
+- Add superclass and class-name lookup prototypes.
+- Add instance and class method lookup prototypes.
+- Add method-list and ivar-list enumeration prototypes.
+- Add instance-variable lookup prototypes.
+- Add method selector and type-encoding lookup prototypes.
+- Add method return-type copy and buffer-query prototypes.
+- Add selector name and UID lookup prototypes alongside existing selector registration.
+- Add autorelease and autorelease-pool push/pop prototypes.
+- Add strong-slot storage and autoreleased-return-value helper prototypes.
+- Add retain-autorelease, retain-autorelease-return, and block-retain helper prototypes.
+- Add associated-object get and set prototypes.
+- Add dyld image count, image name, and image header prototypes.
+- Add dyld image VM slide lookup.
+- Add dyld image add/remove callback registration prototypes.
+- Add `dlopen_preflight` prototype with its boolean result.
+- Classify Objective-C class, method, selector, and ownership calls as `runtime-reflection` in behavior review.
+- Keep runtime-reflection as its own filterable event category in debugger trace review.
+- Classify dyld image callbacks and preflight checks with runtime-code-loading evidence.
+- Preserve opaque Objective-C and dyld objects as pointers instead of inventing record layouts.
+- Keep runtime categories heuristic and descriptive; they are not a malware verdict.
+
 # Lens 0.6.546 — Fourier
 
 Dense call graphs now use a smaller edge budget and cached edge geometry, reducing the work required to open and repaint the view. When the graph is truncated, relationships to the selected function are kept ahead of surrounding links.

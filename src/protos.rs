@@ -456,6 +456,20 @@ int task_suspend(unsigned task); int task_resume(unsigned task); int task_termin
 int thread_suspend(unsigned thread); int thread_resume(unsigned thread); int thread_terminate(unsigned thread);
 int thread_create_running(unsigned target_task, unsigned *thread, int flavor, const void *state, unsigned count);
 int thread_set_state(unsigned thread, int flavor, const void *state, unsigned count);
+// ---- Objective-C runtime and dyld
+void *objc_getMetaClass(const char *name); void *objc_getProtocol(const char *name);
+void *objc_allocateClassPair(void *superclass, const char *name, size_t extra_bytes); void objc_registerClassPair(void *cls); void objc_disposeClassPair(void *cls);
+void *class_getSuperclass(void *cls); const char *class_getName(void *cls); void *class_getInstanceMethod(void *cls, void *selector); void *class_getClassMethod(void *cls, void *selector);
+void *class_copyMethodList(void *cls, unsigned int *count); void *class_getInstanceVariable(void *cls, const char *name); void *class_copyIvarList(void *cls, unsigned int *count);
+void *method_getName(void *method); const char *method_getTypeEncoding(void *method); char *method_copyReturnType(void *method); void method_getReturnType(void *method, char *buffer, size_t size);
+const char *sel_getName(void *selector); void *sel_getUid(const char *name);
+void *objc_autorelease(void *object); void *objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void *pool);
+void objc_storeStrong(void **slot, void *value); void *objc_retainAutoreleasedReturnValue(void *object); void *objc_unsafeClaimAutoreleasedReturnValue(void *object);
+void *objc_retainAutorelease(void *object); void *objc_retainAutoreleaseReturnValue(void *object); void *objc_retainBlock(void *block);
+void *objc_getAssociatedObject(void *object, const void *key); void objc_setAssociatedObject(void *object, const void *key, void *value, uintptr_t policy);
+int dyld_image_count(void); const char *dyld_get_image_name(unsigned int image); const void *dyld_get_image_header(unsigned int image); intptr_t dyld_get_image_vmaddr_slide(unsigned int image);
+void dyld_register_func_for_add_image(void (*callback)(const void *, intptr_t)); void dyld_register_func_for_remove_image(void (*callback)(const void *, intptr_t));
+bool dlopen_preflight(const char *path);
 "#;
 
 /// Replaces whole-word occurrences of `from` in `text`.
