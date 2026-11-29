@@ -1,3 +1,20 @@
+# Lens 0.6.542 — Fourier
+
+Lens now validates complete file-backed ranges before accepting loader sections and metadata. Truncated or overflowing ranges are skipped with bounded diagnostics instead of being silently clipped into partial segments.
+
+- Reject ELF section ranges that overflow or extend beyond the input file.
+- Reject ELF load-segment ranges that are incomplete instead of decoding truncated bytes.
+- Preserve valid ELF zero-fill sections without requiring file-backed bytes.
+- Reject incomplete PE raw-section data instead of silently shortening the section.
+- Keep zero-length PE raw sections valid as virtual-only sections.
+- Check universal Mach-O slice offsets before slicing the source file.
+- Skip out-of-range Mach-O fileset entries with an analysis note.
+- Ignore malformed Mach-O data-in-code tables rather than reading partial records.
+- Ignore malformed Mach-O function-start tables rather than deriving partial function hints.
+- Bound repeated invalid-range notes so corrupt section tables cannot flood analysis output.
+- Convert 64-bit file offsets and lengths to host indexes with checked conversions.
+- Use checked range-end arithmetic for all newly validated loader paths.
+
 # Lens 0.6.541 — Fourier
 
 Pseudocode now recovers typed array subscripts from flattened pointer arithmetic with scaled indexes and constant byte displacements. Recovery supports byte arrays, large known element sizes, and both ascending and descending index expressions while retaining conservative fallbacks for ambiguous offsets.
