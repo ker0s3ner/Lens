@@ -156,6 +156,8 @@ pub struct Binary {
     pub big_endian: bool,
     /// RISC-V ELF EF_RISCV_FLOAT_ABI bits (0=soft, 2=single, 4=double, 6=quad).
     pub riscv_float_abi: u8,
+    /// AArch32 ELF hard-float ABI flag; zero keeps base AAPCS core-register passing.
+    pub arm_float_abi: u8,
     /// Name of the part opened from a universal file ("" otherwise).
     pub slice: String,
     /// Where this program starts inside its file (non-zero for one part of a universal Mach-O).
@@ -405,6 +407,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         slices: vec![],
         big_endian: false,
         riscv_float_abi: 0,
+        arm_float_abi: 0,
         slice: String::new(),
         file_base: 0,
         func_hints: vec![],
@@ -481,6 +484,8 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
     // ELF psABI EF_RISCV_FLOAT_ABI mask: 0 is soft-float, nonzero is a
     // floating-point register calling convention (single/double/quad).
     bin.riscv_float_abi = if elf.header.e_machine == EM_RISCV { (elf.header.e_flags & 0x6) as u8 } else { 0 };
+    // EF_ARM_ABI_FLOAT_HARD selects the VFP variant of AAPCS32.
+    bin.arm_float_abi = if elf.header.e_machine == EM_ARM && elf.header.e_flags & 0x400 != 0 { 1 } else { 0 };
     bin.format = format!(
         "ELF{} {}",
         if elf.is_64 { "64" } else { "32" },
@@ -1617,6 +1622,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         slices: vec![],
         big_endian: spec.big,
         riscv_float_abi: 0,
+        arm_float_abi: 0,
         slice: String::new(),
         file_base: 0,
         func_hints: vec![],

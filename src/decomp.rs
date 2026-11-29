@@ -4500,6 +4500,20 @@ fn decompile_inner(
             }
         });
     }
+    if matches!(bin.arch, crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb) {
+        ABI.with(|slot| {
+            if let Some(abi) = slot.borrow_mut().as_mut() {
+                // EF_ARM_ABI_FLOAT_HARD indicates the VFP variant. Model the
+                // scalar single/double subset; HFA and variadic rules remain
+                // outside the current prototype mapper.
+                abi.float_abi = if bin.arm_float_abi != 0 { 0x4 } else { 0 };
+                abi.hard_float = bin.arm_float_abi != 0;
+                if abi.hard_float && own_proto.as_ref().is_some_and(|proto| generic::float_abi_supports_type(abi.float_abi, &proto.ret)) {
+                    abi.ret = abi.float_args[0]; // s0 / d0
+                }
+            }
+        });
+    }
     if f.blocks.is_empty() {
         return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }], return_type: None };
     }

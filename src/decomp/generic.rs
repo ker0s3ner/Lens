@@ -80,6 +80,7 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
     let mut stack_offset = 0usize;
     let word = usize::from(abi.word_bytes.max(1));
     let aarch64 = abi.names.get(32).is_some_and(|name| name == "v0");
+    let aarch32 = abi.names.get(16).is_some_and(|name| name == "s0");
     params.iter().map(|(ty, _)| {
         let base_ty = ty.trim_start_matches("const ").trim_start_matches("volatile ").trim();
         if base_ty.starts_with("struct ") || base_ty.starts_with("union ") {
@@ -87,6 +88,24 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
         }
         let float_width = float_abi_type_width(ty);
         if abi.hard_float && matches!(float_width, Some(16 | 32 | 64 | 128)) && float_abi_supports_type(abi.float_abi, ty) {
+            if aarch32 && matches!(float_width, Some(16 | 32 | 64)) {
+                let slots = if float_width == Some(64) { 2 } else { 1 };
+                if slots == 2 { float = (float + 1) & !1; }
+                if float.saturating_add(slots) <= abi.float_args.len() {
+                    let reg = abi.float_args[float];
+                    float += slots;
+                    return Some(TypedArgLocation::Register(reg));
+                }
+                // AAPCS32 VFP allocation closes once a candidate cannot be
+                // placed; later scalar FP arguments use the shared stack area.
+                float = abi.float_args.len();
+                let width = usize::from(float_width.unwrap_or(32) / 8).max(4);
+                let align = if width >= 8 { 8 } else { 4 };
+                stack_offset = stack_offset.saturating_add(align - 1) & !(align - 1);
+                let offset = stack_offset;
+                stack_offset = stack_offset.saturating_add(width);
+                return Some(TypedArgLocation::Stack(offset as i64));
+            }
             if float < abi.float_args.len() {
                 let reg = abi.float_args[float];
                 float += 1;
@@ -349,7 +368,9 @@ pub fn abi_for(arch: Arch) -> Abi {
         Fam::A32 => {
             let mut n: Vec<String> = (0..11).map(|i| format!("r{i}")).collect();
             n.extend(["fp", "ip", "sp", "lr", "pc"].map(String::from));
-            (n, 0, 13, (0..4).collect(), vec![0, 1, 2, 3, 12], (4..=11).chain([14]).collect())
+            n.extend((0..32).map(|i| format!("s{i}")));
+            n.extend((16..32).map(|i| format!("d{i}")));
+            (n, 0, 13, (0..4).collect(), (vec![0, 1, 2, 3, 12]).into_iter().chain(16..32).chain(48..64).collect(), (4..=11).chain([14]).chain(32..48).collect())
         }
         Fam::Rv => {
             let mut names = RV.map(String::from).to_vec();
@@ -379,7 +400,8 @@ pub fn abi_for(arch: Arch) -> Abi {
         }
     };
     let aarch64 = arch == Arch::Arm64;
-    let float_args = if aarch64 { (32..40).collect() } else { vec![] };
+    let aarch32 = matches!(arch, Arch::Arm32 | Arch::Thumb);
+    let float_args = if aarch64 { (32..40).collect() } else if aarch32 { (16..32).collect() } else { vec![] };
     Abi {
         names,
         word_bytes: (arch.bits() / 8) as u8,
@@ -438,7 +460,9 @@ fn parse_reg(f: Fam, tok: &str) -> Option<R> {
             "ip" => Some(R { i: 12, w: 4 }),
             "sl" => Some(R { i: 10, w: 4 }),
             "sb" => Some(R { i: 9, w: 4 }),
-            _ => num("r", 15).map(|i| R { i, w: 4 }),
+            _ => num("r", 15).map(|i| R { i, w: 4 })
+                .or_else(|| num("s", 31).map(|i| R { i: 16 + i, w: 4 }))
+                .or_else(|| num("d", 31).map(|i| if i < 16 { R { i: 16 + i * 2, w: 8 } } else { R { i: 48 + i - 16, w: 8 } })),
         },
         Fam::Rv => RV.iter().position(|n| *n == t).map(|i| R { i: if i == 0 { ZERO } else { i as u8 }, w: native_width })
             .or_else(|| rv_float_register_index(t).map(|i| R { i: 64 + i, w: 8 }))
@@ -960,7 +984,13 @@ impl<'a> Dc<'a> {
         let mut args = vec![];
         if let Some(proto) = proto {
             if let Some(abi) = abi {
-                let locations = typed_argument_locations(&abi, &proto.params);
+                let mut call_abi = abi.clone();
+                if proto.variadic && matches!(self.bin.arch, Arch::Arm32 | Arch::Thumb) {
+                    // AAPCS32 variadic procedures use the base standard for
+                    // every argument; VFP candidate registers are not used.
+                    call_abi.hard_float = false;
+                }
+                let locations = typed_argument_locations(&call_abi, &proto.params);
                 if locations.iter().all(Option::is_some) {
                     let integer_params = locations.iter().flatten().filter(|location| matches!(location, TypedArgLocation::Register(r) if abi.args.contains(r))).count();
                     for location in locations.into_iter().flatten() {

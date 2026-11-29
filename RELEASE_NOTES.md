@@ -2,6 +2,8 @@
 
 Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. Pseudocode also names 20 common Linux helper IDs, uses their typed argument lists, and models endian conversion and 32/64-bit min/max instructions. LLDB can set aligned read, write, or read/write data watchpoints at 1, 2, 4, or 8 bytes from the debugger's memory view. CO-RE relocation and kernel runtime verification remain outside this release.
 
+Hard-float ARM32 ELF files now use prototype-backed scalar VFP argument locations: doubles consume aligned register pairs, exhausted VFP slots spill to the shared stack argument area, and known floating-point returns use `s0`/`d0`. Soft-float files retain base AAPCS core-register placement. Homogeneous aggregates, variadic VFP placement, and full single/double register alias tracking are not claimed.
+
 - Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
 - Add eBPF to the architecture selector and CLI raw-architecture list.
 - Decode eBPF instructions through Capstone's extended BPF mode.
