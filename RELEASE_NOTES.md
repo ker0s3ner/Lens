@@ -16,6 +16,7 @@
 - Correlate observed process enumeration with later targeted process-control APIs within bounded trace windows, highlight both call sites, and export the sequence as heuristic evidence.
 - Symbolize common Linux <code>ptrace</code> requests and avoid treating every nonzero return as failure; PTRACE_PEEK results are data and a -1 result needs errno context.
 - On debugger-helper shutdown, wait for running Linux tracees and fork/clone children to stop before detaching, avoiding a stop/detach race that could leave the target paused.
+- Cancel queued LLDB target commands, pending step-over results, and active trace stepping after the target exits or launch/resume fails, preventing stale stop-context reads against a dead process.
 - Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.
 - Follow ARM-state inline `add pc, pc, index, lsl #2` branch-table stubs to validated case destinations instead of exposing each branch instruction as a separate switch case.
 - Reuse explicit or inferred return types from already-decompiled direct callees when typing calls in the current function; unknown architecture-width fallbacks are not propagated, and cached callers refresh when a new summary appears.

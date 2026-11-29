@@ -13,6 +13,7 @@
 <li>Correct MIPS and PowerPC stack-parameter numbering so ABI home/linkage areas are not counted twice in generic decompiler output.</li>
 <li>Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.</li>
 <li>Wait for running Linux tracees and clone children to stop before detaching when the debugger helper shuts down.</li>
+<li>Discard queued LLDB target work and pending step-over/trace state after target exit or launch/resume failure.</li>
 <li>Symbolize common Linux <code>ptrace</code> requests and report request-dependent results; PTRACE_PEEK returns data, so a value of -1 needs errno context.</li>
 <li>Correlate observed process enumeration with later targeted process-control APIs in bounded trace windows; highlight and export both sites as heuristic evidence.</li>
 <li>Lay out function flow graphs with a linear topological pass after classifying cycle edges across disconnected components; cull offscreen edges and avoid a duplicate point-buffer allocation while rendering large functions.</li>

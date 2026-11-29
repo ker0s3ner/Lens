@@ -1309,6 +1309,15 @@ impl Dbg {
         }
     }
 
+    fn mark_target_exited(&mut self) {
+        self.state = RunState::Exited;
+        self.pc = None;
+        self.queue.clear();
+        self.pending_api_return = None;
+        self.trace_active = false;
+        self.trace_remaining = 0;
+    }
+
     fn retain_dynamic_event(&mut self, message: String) {
         let id = self.next_event_id;
         self.next_event_id = self.next_event_id.wrapping_add(1);
@@ -1362,12 +1371,9 @@ impl Dbg {
         }
         if let Ok(Some(status)) = self.child.try_wait() {
             if self.state != RunState::Exited {
-                self.state = RunState::Exited;
+                self.mark_target_exited();
                 self.ready = false;
-                self.queue.clear();
                 self.inflight = None;
-                self.trace_active = false;
-                self.trace_remaining = 0;
                 self.console.push(format!("lldb exited{}.", status.code().map(|code| format!(" with status {code}")).unwrap_or_default()));
             }
         }
@@ -1399,11 +1405,10 @@ impl Dbg {
                     self.retain_dynamic_event(reason.clone());
                 }
                 if joined.contains("exited with status") || (joined.contains("Process") && joined.contains("exited")) {
-                    self.state = RunState::Exited;
-                    self.pc = None;
+                    self.mark_target_exited();
                     self.retain_dynamic_event(lines.iter().find(|line| line.contains("exited")).cloned().unwrap_or_else(|| "process exited".into()));
                 } else if joined.contains("error:") && !joined.contains("stop reason") {
-                    self.state = RunState::Exited;
+                    self.mark_target_exited();
                 } else {
                     self.state = RunState::Stopped;
                     if kind == Kind::TraceStep && self.trace_active {
