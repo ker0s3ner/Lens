@@ -51,6 +51,8 @@ pub struct DynamicEvent {
     pub string_arguments: Vec<(String, String)>,
     /// Bounded bytes read from buffers passed to selected watched APIs.
     pub buffer_arguments: Vec<(String, String)>,
+    /// Bounded output bytes read after an explicitly stepped-over API call.
+    pub output_arguments: Vec<(String, String)>,
     pub api_stepped_over: bool,
     /// Return-register value captured after the analyst steps over a watched API call.
     pub return_value: Option<String>,
@@ -75,7 +77,7 @@ impl DynamicEvent {
         } else {
             ("stop", "info")
         };
-        Self { id, category: category.into(), severity: severity.into(), address: None, trace_step: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), buffer_arguments: Vec::new(), api_stepped_over: false, return_value: None, return_outcome: None }
+        Self { id, category: category.into(), severity: severity.into(), address: None, trace_step: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), buffer_arguments: Vec::new(), output_arguments: Vec::new(), api_stepped_over: false, return_value: None, return_outcome: None }
     }
 }
 
@@ -91,6 +93,7 @@ enum Kind {
     Memory,
     StringArgument { event_id: u64, name: String, wide: bool },
     BufferArgument { event_id: u64, name: String, requested: usize, captured: usize },
+    OutputArgument { event_id: u64, name: String, captured: usize },
     Bt,
     Pc,
     Bp(u64),
@@ -153,7 +156,7 @@ pub struct Dbg {
     next_event_id: u64,
     behavior_site_apis: HashMap<u64, String>,
     behavior_site_returns: HashMap<u64, u64>,
-    pending_api_return: Option<(u64, u64, Option<&'static str>, String)>,
+    pending_api_return: Option<(u64, u64, Option<&'static str>, String, Option<(String, u64, usize)>)>,
     argument_registers: Vec<String>,
     capture_string_arguments: bool,
     pub trace_enabled: bool,
@@ -494,6 +497,15 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
             "reported request-specific result; PTRACE_PEEK* returns data while other requests use request-specific status"
         }.into());
     }
+    if matches!(name.as_str(), "ntqueryinformationprocess" | "zwqueryinformationprocess") {
+        return Some(if numeric == 0x103 {
+            "reported STATUS_PENDING; output data was not captured"
+        } else if numeric & (1u64 << 31) == 0 {
+            "reported NT success status; supported process-debug output is shown below when readable"
+        } else {
+            "reported NT failure status; output data was not read"
+        }.into());
+    }
     if matches!(name.as_str(), "queryfullprocessimagenamea" | "queryfullprocessimagenamew") {
         return Some(if numeric == 0 { "reported image-path query failure; inspect GetLastError" } else { "reported image-path query success; inspect the output buffer and character count" }.into());
     }
@@ -623,6 +635,14 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
     Some(outcome.to_string())
 }
 
+fn ntstatus_succeeded(raw_value: &str) -> bool {
+    let value = raw_value.trim().trim_start_matches('$');
+    let numeric = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .or_else(|| value.parse::<u64>().ok());
+    numeric.is_some_and(|status| status != 0x103 && status & (1u64 << 31) == 0)
+}
+
 fn narrow_string_pointer(ty: &str) -> bool {
     let compact = ty.split_whitespace().filter(|word| !matches!(*word, "const" | "volatile" | "restrict"))
         .collect::<Vec<_>>().join("").to_ascii_lowercase();
@@ -733,6 +753,43 @@ fn runtime_event_arguments(
     out
 }
 
+fn process_information_output(
+    api: &str,
+    arch: crate::loader::Arch,
+    argument_registers: &[String],
+    registers: &[(String, String)],
+    stack: &[String],
+) -> Option<(String, u64, usize)> {
+    let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
+    if !matches!(name.as_str(), "ntqueryinformationprocess" | "zwqueryinformationprocess") { return None; }
+    let pointer_width = match arch {
+        crate::loader::Arch::X86 => 4,
+        crate::loader::Arch::X64 => 8,
+        _ => return None,
+    };
+    let prototype = crate::protos::find(api)?;
+    let stack_words = parse_stack_words(stack);
+    let argument = |index: usize| -> Option<u64> {
+        if let Some(register) = argument_registers.get(index) {
+            return registers.iter().find(|(name, _)| name.eq_ignore_ascii_case(register))
+                .and_then(|(_, value)| parse_register_pointer(value));
+        }
+        let (offset, width) = stack_argument_location(arch, argument_registers.len(), index, &prototype.params)?;
+        read_stack_argument(&stack_words, offset, width)
+    };
+    let info_class = argument(1)?;
+    let (label, width) = match info_class {
+        7 => ("ProcessDebugPort", pointer_width),
+        30 => ("ProcessDebugObjectHandle", pointer_width),
+        31 => ("ProcessDebugFlags", 4),
+        _ => return None,
+    };
+    let output = argument(2)?;
+    let supplied = usize::try_from(argument(3)?).ok()?;
+    if output == 0 || supplied < width { return None; }
+    Some((label.to_string(), output, width))
+}
+
 fn symbolic_runtime_value(format: &str, api: &str, index: usize, value: &str) -> Option<String> {
     let raw = u64::from_str_radix(value.trim().strip_prefix("0x")?, 16).ok()?;
     crate::consts::symbolize(crate::consts::os_of(format), api, index, raw as i64)
@@ -769,6 +826,7 @@ fn runtime_event_json(
         "captured_stack_words": event.stack_words,
         "captured_string_arguments": event.string_arguments,
         "captured_buffer_arguments": event.buffer_arguments,
+        "captured_output_arguments": event.output_arguments,
     })
 }
 
@@ -1605,7 +1663,8 @@ impl Dbg {
                 let register = crate::protos::find(api).filter(|prototype| prototype.ret.trim() != "void")
                     .and_then(|_| abi_return_register(self.stack_arch));
                 let event = self.dynamic_events.iter().rev().find(|event| event.address == Some(address))?;
-                Some((event.id, return_address, register, api.clone()))
+                let output = process_information_output(api, self.stack_arch, &self.argument_registers, &self.regs, &self.stack);
+                Some((event.id, return_address, register, api.clone(), output))
             })
         } else {
             None
@@ -1862,7 +1921,7 @@ impl Dbg {
                 if let Some(pc) = lines.iter().find_map(|l| parse_hex_after(l, "= ")) {
                     self.pc = Some(pc.wrapping_sub(self.slide));
                     let trace_tracking = self.trace_enabled || self.trace_active;
-                    if self.pending_api_return.as_ref().is_some_and(|(_, expected, _, _)| self.pc != Some(*expected)) {
+                    if self.pending_api_return.as_ref().is_some_and(|(_, expected, _, _, _)| self.pc != Some(*expected)) {
                         self.pending_api_return = None;
                     }
                     if let Some(event) = self.dynamic_events.iter_mut().rev().find(|event| event.address.is_none()) {
@@ -1912,16 +1971,24 @@ impl Dbg {
                     event.registers = self.regs.clone();
                     event.id
                 });
-                if let Some((pending_event_id, expected_pc, register, api)) = self.pending_api_return.take() {
+                if let Some((pending_event_id, expected_pc, register, api, output)) = self.pending_api_return.take() {
                     if self.pc == Some(expected_pc) {
+                        let mut call_succeeded = false;
                         if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == pending_event_id) {
                             event.api_stepped_over = true;
                             if let Some(register) = register {
                                 let value = self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register)).map(|(_, value)| value.clone());
                                 if let Some(value) = value {
                                     event.return_outcome = api_return_outcome(&api, &value);
+                                    call_succeeded = ntstatus_succeeded(&value);
                                     event.return_value = Some(value);
                                 }
+                            }
+                        }
+                        if call_succeeded {
+                            if let Some((name, address, captured)) = output {
+                            let command = format!("memory read -f x -s 1 -c {captured} 0x{address:x}");
+                            self.push(Kind::OutputArgument { event_id: pending_event_id, name, captured }, &command);
                             }
                         }
                     }
@@ -1968,6 +2035,13 @@ impl Dbg {
                         } else {
                             event.buffer_arguments.push((name, format!("requested {requested} bytes; {preview}")));
                         }
+                    }
+                }
+            }
+            Kind::OutputArgument { event_id, name, captured } => {
+                if let Some(value) = parse_buffer_preview(&lines, captured) {
+                    if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == event_id) {
+                        event.output_arguments.push((name, value));
                     }
                 }
             }
@@ -2557,9 +2631,9 @@ impl LensApp {
                             let rows = d.dynamic_events.iter().rev().map(|event| {
                                 let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                                 let arguments = format_runtime_arguments(&runtime_event_arguments(event, annotation, event_arch, &event_format));
-                                format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", event.id, annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), event.trace_step.map(|step| step.saturating_add(1).to_string()).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.return_outcome.as_deref().unwrap_or(""), event.buffer_arguments.iter().map(|(name, preview)| format!("{name}: {preview}")).collect::<Vec<_>>().join("; "), event.message)
+                                format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", event.id, annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), event.trace_step.map(|step| step.saturating_add(1).to_string()).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.return_outcome.as_deref().unwrap_or(""), event.buffer_arguments.iter().map(|(name, preview)| format!("{name}: {preview}")).collect::<Vec<_>>().join("; "), event.message, event.output_arguments.iter().map(|(name, preview)| format!("{name}: {preview}")).collect::<Vec<_>>().join("; "))
                             }).collect::<Vec<_>>().join("\n");
-                            ui.ctx().copy_text(format!("event_id\tseverity\tcategory\taddress\ttrace_step\tfunction\tapi\theuristic_signals\targuments\treturn_value\treturn_outcome\tbuffer_preview\tmessage\n{rows}"));
+                            ui.ctx().copy_text(format!("event_id\tseverity\tcategory\taddress\ttrace_step\tfunction\tapi\theuristic_signals\targuments\treturn_value\treturn_outcome\tbuffer_preview\tmessage\toutput_preview\n{rows}"));
                         }
                         if ui.small_button("Copy events JSON").clicked() {
                             let value = d.dynamic_events.iter().map(|event| {
@@ -2594,7 +2668,7 @@ impl LensApp {
                             if !arguments.is_empty() {
                                 ui.label(RichText::new(format!("   Args: {}", format_runtime_arguments(&arguments))).small().monospace().color(p.muted));
                             }
-                            if !event.registers.is_empty() || !event.stack_words.is_empty() || !event.string_arguments.is_empty() || !event.buffer_arguments.is_empty() {
+                            if !event.registers.is_empty() || !event.stack_words.is_empty() || !event.string_arguments.is_empty() || !event.buffer_arguments.is_empty() || !event.output_arguments.is_empty() {
                                 egui::CollapsingHeader::new("Captured call state")
                                     .id_salt(("runtime_event_state", event.id))
                                     .show(ui, |ui| {
@@ -2610,6 +2684,9 @@ impl LensApp {
                                         }
                                         for (parameter, preview) in &event.buffer_arguments {
                                             ui.label(RichText::new(format!("{parameter} bytes: {preview}")).small().monospace().color(p.muted));
+                                        }
+                                        for (parameter, preview) in &event.output_arguments {
+                                            ui.label(RichText::new(format!("{parameter} after call: {preview}")).small().monospace().color(p.muted));
                                         }
                                     });
                             }

@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.556 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.556 — Fourier</h1><p class="lead">Responsive annotation re-analysis and post-call anti-debug output evidence.</p><p>Candidate checks are tracked in <a href="https://github.com/ker0s3ner/Lens/pull/26">draft PR #26</a>. GitHub Actions will build the candidate; no local build or installation was performed.</p><ul>
+<li>Move D/A/U data-definition re-analysis to a worker thread.</li>
+<li>Move pointer-table promotion re-analysis to a worker thread.</li>
+<li>Move array-definition re-analysis to a worker thread.</li>
+<li>Move manual function-creation re-analysis to a worker thread.</li>
+<li>Keep the previous listing and analysis navigable until replacement analysis finishes.</li>
+<li>Coalesce edits made during an active pass into one follow-up analysis.</li>
+<li>Use the latest saved function and data annotations for the follow-up pass.</li>
+<li>Show the function-discovery count while analysis runs.</li>
+<li>Show elapsed re-analysis time without blocking the UI.</li>
+<li>Keep UI frames refreshing during the background pass.</li>
+<li>Convert worker panics to a visible re-analysis error.</li>
+<li>Retain the previous analysis when a worker reports an error.</li>
+<li>Report completion time and final analysis statistics.</li>
+<li>Capture ProcessDebugPort output after an explicitly stepped-over successful NT query.</li>
+<li>Capture ProcessDebugObjectHandle output after an explicitly stepped-over successful NT query.</li>
+<li>Capture ProcessDebugFlags output after an explicitly stepped-over successful NT query.</li>
+<li>Read only the supported scalar width for each class, up to eight bytes.</li>
+<li>Require NT-success status before reading output memory.</li>
+<li>Skip reads for pending, failed, malformed, or unsupported query results.</li>
+<li>Keep captured output bytes linked to the originating runtime event.</li>
+<li>Show post-call output evidence in debugger event details.</li>
+<li>Include output evidence in copied event JSON.</li>
+<li>Add an output-preview column to copied event TSV.</li>
+</ul><p>The last scored candidate, 0.6.555, was estimated at 49.7% weighted IDA Pro capability (approximate uncertainty range 46.2–53.2%). Candidate 0.6.556 has not yet been scored or validated; 50% remains unverified.</p></div></main></body></html>

@@ -164,6 +164,16 @@ pub struct Loaded {
     pub name_index: HashMap<String, u64>,
     pub pseudo: HashMap<u64, Arc<crate::decomp::Decompiled>>,
     pub dbg_pc: Option<u64>,
+    /// A fresh analysis can take seconds on a large program. Keep the old view usable
+    /// while the replacement is computed away from the egui thread.
+    pub(crate) analysis_job: Option<AnalysisJob>,
+    analysis_again: bool,
+}
+
+pub(crate) struct AnalysisJob {
+    rx: Receiver<Result<Analysis, String>>,
+    pub(crate) progress: Arc<AtomicU32>,
+    pub(crate) started: Instant,
 }
 
 /// Runs analysis so that a bug in Lens becomes an error message instead of a frozen "Opening…" screen.
@@ -178,6 +188,19 @@ fn guard<F: FnOnce() -> LoadResult>(f: F) -> LoadResult {
 }
 
 pub type LoadResult = Result<(Binary, Analysis, Annotations, Detection), String>;
+
+fn analyze_guarded(bin: Arc<Binary>, settings: analysis::Settings, progress: Arc<AtomicU32>) -> Receiver<Result<Analysis, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| analysis::analyze(&bin, &settings, progress)))
+            .map_err(|e| {
+                let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+                format!("Lens hit an internal error while re-analysing this file and stopped ({msg}).")
+            });
+        let _ = tx.send(result);
+    });
+    rx
+}
 
 pub enum State {
     Empty,
@@ -534,7 +557,10 @@ impl LensApp {
                 done = Some((r, started.elapsed().as_secs_f32(), path.clone()));
             }
         }
-        let Some((r, secs, path)) = done else { return };
+        let Some((r, secs, path)) = done else {
+            self.poll_analysis();
+            return;
+        };
         match r {
             Ok((bin, an, ann, det)) => {
                 let mut msgs = vec![format!("Loaded {} — {} · {}", bin.file_name, bin.format, bin.arch_name)];
@@ -572,6 +598,8 @@ impl LensApp {
                     name_index: HashMap::new(),
                     pseudo: HashMap::new(),
                     dbg_pc: None,
+                    analysis_job: None,
+                    analysis_again: false,
                 };
                 l.refresh();
                 let start = pick_start(&l, entry);
@@ -598,6 +626,37 @@ impl LensApp {
                 self.modal = Some(Modal::Message { title: "Couldn't open the file".into(), text: e });
             }
         }
+    }
+
+    fn poll_analysis(&mut self) {
+        let result = match &self.state {
+            State::Ready(l) => l.analysis_job.as_ref().and_then(|job| match job.rx.try_recv() {
+                Ok(result) => Some((result, job.started.elapsed().as_secs_f32())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((Err("The background analysis worker stopped unexpectedly.".to_string()), job.started.elapsed().as_secs_f32())),
+            }),
+            _ => None,
+        };
+        let Some((result, secs)) = result else { return };
+        let mut message = None;
+        if let State::Ready(l) = &mut self.state {
+            l.analysis_job = None;
+            if l.analysis_again {
+                l.analysis_again = false;
+                l.schedule_analysis(self.prefs.min_string_len);
+                message = Some("Applying the latest edits; analysis continues in the background…".to_string());
+            } else {
+                match result {
+                    Ok(an) => {
+                        l.an = an;
+                        l.refresh();
+                        message = Some(format!("Re-analysis finished in {secs:.2}s: {}", l.an.stats));
+                    }
+                    Err(error) => message = Some(format!("Re-analysis failed: {error}")),
+                }
+            }
+        }
+        if let Some(message) = message { self.logm(message); }
     }
 
     pub fn loaded(&self) -> Option<&Loaded> {
@@ -971,13 +1030,8 @@ impl LensApp {
         };
         l.ann.data_defs.insert(addr, code);
         store::save_annotations(&l.bin.path, l.bin.file_size, &l.ann);
-        l.an = analysis::analyze(
-            &l.bin,
-            &analysis::Settings { min_string_len: min, extra_functions: l.ann.functions.clone(), data_defs: l.ann.data_defs.clone() },
-            Arc::new(AtomicU32::new(0)),
-        );
-        l.refresh();
-        self.logm(format!("{addr:X} is now {what}."));
+        l.schedule_analysis(min);
+        self.logm(format!("{addr:X} is now {what}. Re-analysis is running in the background."));
         self.goto(addr, false);
     }
 
@@ -999,13 +1053,8 @@ impl LensApp {
             }
         }
         store::save_annotations(&l.bin.path, l.bin.file_size, &l.ann);
-        l.an = analysis::analyze(
-            &l.bin,
-            &analysis::Settings { min_string_len: min, extra_functions: l.ann.functions.clone(), data_defs: l.ann.data_defs.clone() },
-            Arc::new(AtomicU32::new(0)),
-        );
-        l.refresh();
-        self.logm(format!("Defined {} native pointers at {addr:X}.", entries.len()));
+        l.schedule_analysis(min);
+        self.logm(format!("Defined {} native pointers at {addr:X}; re-analysis is running in the background.", entries.len()));
         self.goto(addr, false);
     }
 
@@ -1036,13 +1085,8 @@ impl LensApp {
             l.ann.data_defs.insert(addr + index as u64 * width, seed);
         }
         store::save_annotations(&l.bin.path, l.bin.file_size, &l.ann);
-        l.an = analysis::analyze(
-            &l.bin,
-            &analysis::Settings { min_string_len: min, extra_functions: l.ann.functions.clone(), data_defs: l.ann.data_defs.clone() },
-            Arc::new(AtomicU32::new(0)),
-        );
-        l.refresh();
-        self.logm(format!("Defined {count}-element array at {addr:X}."));
+        l.schedule_analysis(min);
+        self.logm(format!("Defined {count}-element array at {addr:X}; re-analysis is running in the background."));
         self.goto(addr, false);
     }
 
@@ -1058,14 +1102,8 @@ impl LensApp {
         }
         l.ann.functions.push(addr);
         store::save_annotations(&l.bin.path, l.bin.file_size, &l.ann);
-        l.an = analysis::analyze(
-            &l.bin,
-            &analysis::Settings { min_string_len: min, extra_functions: l.ann.functions.clone(), data_defs: l.ann.data_defs.clone() },
-            Arc::new(AtomicU32::new(0)),
-        );
-        l.refresh();
-        let msg = format!("Created a function at {addr:X}. {}", l.an.stats);
-        self.logm(msg);
+        l.schedule_analysis(min);
+        self.logm(format!("Created a function at {addr:X}; re-analysis is running in the background."));
         self.goto(addr, false);
     }
 
@@ -1319,6 +1357,26 @@ fn pick_start(l: &Loaded, entry: Option<u64>) -> Option<u64> {
 }
 
 impl Loaded {
+    fn schedule_analysis(&mut self, min_string_len: usize) {
+        if self.analysis_job.is_some() {
+            // Several annotation edits during one run collapse into one run with the
+            // newest settings, avoiding a queue of redundant whole-file analyses.
+            self.analysis_again = true;
+            return;
+        }
+        let settings = analysis::Settings {
+            min_string_len,
+            extra_functions: self.ann.functions.clone(),
+            data_defs: self.ann.data_defs.clone(),
+        };
+        let progress = Arc::new(AtomicU32::new(0));
+        self.analysis_job = Some(AnalysisJob {
+            rx: analyze_guarded(self.bin.clone(), settings, progress.clone()),
+            progress,
+            started: Instant::now(),
+        });
+    }
+
     pub fn refresh(&mut self) {
         crate::protos::set_user(&format!("{}\n{}", self.bin.debug_protos, self.ann.protos));
         // Applied pointer members provide precise data-reference edges, including

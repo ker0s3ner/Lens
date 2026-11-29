@@ -1,3 +1,33 @@
+# Lens 0.6.556 — Fourier
+
+Lens now keeps manual code/data re-analysis off the interface thread and retains the current listing while the new analysis runs. When a watched `NtQueryInformationProcess` or `ZwQueryInformationProcess` call is explicitly stepped over, Lens can also capture the bounded output value for `ProcessDebugPort`, `ProcessDebugObjectHandle`, or `ProcessDebugFlags` after an NT-success result. These output bytes stay linked to their event in the debugger and exports; failed and pending calls do not trigger output reads.
+
+- Run D/A/U data-definition re-analysis on a worker thread.
+- Run pointer-table promotion re-analysis on a worker thread.
+- Run array-definition re-analysis on a worker thread.
+- Run manual function-creation re-analysis on a worker thread.
+- Keep the previous listing and analysis available until replacement analysis completes.
+- Coalesce repeated edits during analysis into one follow-up analysis.
+- Build that follow-up from the latest saved function and data annotations.
+- Show the background function-discovery count in the status bar.
+- Show elapsed re-analysis time without blocking navigation.
+- Request regular UI frames while background re-analysis is active.
+- Catch analysis-worker panics and report them in the message log.
+- Report re-analysis failures while retaining the last usable analysis.
+- Report completion time and the resulting analysis statistics.
+- Capture `ProcessDebugPort` output after an explicit step-over of a watched NT query.
+- Capture `ProcessDebugObjectHandle` output after an explicit step-over of a watched NT query.
+- Capture `ProcessDebugFlags` output after an explicit step-over of a watched NT query.
+- Read only the documented scalar width for each supported information class, capped at eight bytes.
+- Require a successful NT status before reading post-call output memory.
+- Skip output reads when the call is pending, failed, malformed, or uses an unsupported information class.
+- Keep captured output bytes attached to the originating dynamic event.
+- Show post-call output bytes in the debugger event details.
+- Include captured output bytes in copied event JSON.
+- Add an `output_preview` column to copied event TSV.
+
+GitHub Actions candidate checks are pending. No local build or installation was performed. The last scored candidate, 0.6.555, was estimated at 49.7% weighted IDA Pro capability (approximate 46.2–53.2% range); this candidate has not yet been scored and 50% remains unverified.
+
 # Lens 0.6.555 — Fourier
 
 Static control-flow analysis now resolves additional optimized forwarding paths. MIPS32 and MIPS64 `jr`/no-link `jalr` tails can follow bounded `lui`/`addiu`, `lui`/`ori`, and register-copy sequences to validated function or import targets. Address arithmetic respects 32-bit wrapping, MIPS64 sign extension, and signed immediate widths; unsupported mixtures and unresolved targets remain unknown. Tail edges feed caller/xref and no-return analysis.
