@@ -31,6 +31,8 @@ This release adds explainable static filesystem-permission and replacement clues
 
 The 50% parity target remains unmet. A source review of 0.6.539 estimates 45.6% weighted capability coverage, with a 42–49% uncertainty range. Further gains should come from substantial decompiler/type-recovery work, broader processor semantics, debugger coverage, and real-binary validation rather than release count.
 
+Work in progress for 0.6.540: C integer promotions for unary operations; signed and unsigned 128-bit expression recovery; enum arithmetic classes selected from declared value ranges; and fixed-width Windows/POSIX aliases carried through decompiler arithmetic, prototypes, record layouts, and integer bitfields. The latest published release remains 0.6.539 until GitHub CI publishes this candidate.
+
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
 DWARF variant parts with complete fieldless variants and explicit numeric discriminants now import as enum layouts. Payload-bearing, ranged, or incomplete variants remain outside the imported enum representation.
@@ -926,7 +928,7 @@ The score rises from the 0.6.529 review because 0.6.530–0.6.539 add concrete p
 6. **Formats and CPUs:** add firmware/raw-dump workflows and additional processors (AVR, 6502, Z80, SuperH, SPARC, s390x, TriCore, eBPF) with real semantic lifting.
 7. **Projects and interchange:** promote per-file annotations into user-managed multi-file project databases; document Rhai/plugin compatibility; improve IDC/Ghidra database import beyond the current JSON interchange.
 
-Current work: 0.6.539 adds conservative pointer-difference typing and faster CFG merge-value discovery. The source audit estimates 45.6% weighted parity; the next implementation queue remains open.
+Current published work: 0.6.539 adds conservative pointer-difference typing and faster CFG merge-value discovery. Candidate 0.6.540 extends integer and enum type recovery plus platform scalar coverage. The latest published source audit remains 45.6% weighted parity through 0.6.539; the 50% target is still open.
 
 0.6.529: type inspection now labels bitfield value positions with the target's bit order, making big-endian offsets explicit. Further compiler ABI validation remains in the type-system queue.
 

@@ -1,3 +1,24 @@
+# Lens 0.6.540 — Fourier
+
+Decompiler type recovery now follows C integer promotions for unary expressions, handles extended integer and enum ranges, and recognizes common Windows and POSIX scalar aliases throughout annotations, prototypes, layouts, and bitfields.
+
+- Recover signed `__int128` values in arithmetic and nested expressions.
+- Recover unsigned `__uint128` values and preserve their signedness in common arithmetic results.
+- Carry 128-bit expression types into return and local type inference.
+- Recognize 128-bit integer pointees in compatible pointer-difference recovery.
+- Apply integer promotions to narrow signed operands used with unary `+`.
+- Apply integer promotions to narrow signed operands used with unary `-`.
+- Apply integer promotions to narrow signed operands used with bitwise complement.
+- Preserve floating types for unary plus and minus.
+- Leave floating bitwise complement unresolved instead of assigning it a numeric type.
+- Infer signed 32-bit enum arithmetic when every declared value fits `int`.
+- Infer unsigned 32-bit enum arithmetic when values exceed `INT_MAX` but fit `uint32_t`.
+- Use a conservative 64-bit signed class for enum ranges that exceed 32-bit integer types.
+- Add fixed-width Windows and POSIX scalar names to decompiler arithmetic recovery.
+- Parse these scalar names in user prototypes and type annotations.
+- Apply the correct byte size and alignment to the added scalar aliases in record layouts.
+- Accept supported Windows scalar aliases as integer bitfield storage types.
+
 # Lens 0.6.539 — Fourier
 
 Pointer-difference expressions now recover their signed result type when both operands point to a compatible, known complete object type. CFG merge-value discovery also uses a single reverse block scan for reaching definitions.
