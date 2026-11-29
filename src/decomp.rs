@@ -918,6 +918,16 @@ impl Fmt<'_> {
         let pointer_type = self.expression_type(pointer)?;
         let element = self.pointer_target(&pointer_type)?;
         let qualified = unqualified_type(&element);
+        if let Some((scalar, dimensions)) = fixed_array_shape(qualified) {
+            let count = dimensions.iter().try_fold(1_i64, |count, dimension| count.checked_mul(*dimension))?;
+            let element_size = self.type_size(&scalar)?;
+            return element_size.checked_mul(count);
+        }
+        self.type_size(qualified)
+    }
+
+    fn type_size(&self, ty: &str) -> Option<i64> {
+        let qualified = unqualified_type(ty);
         let name = qualified.strip_prefix("struct ").or_else(|| qualified.strip_prefix("union ")).or_else(|| qualified.strip_prefix("enum ")).unwrap_or(qualified).trim();
         if let Some(definition) = self.structs.iter().find(|definition| definition.name == name) {
             return (definition.size > 0).then_some(definition.size as i64);
@@ -1081,6 +1091,68 @@ impl Fmt<'_> {
         }
         let base_slot = base_slot?;
         let base = &terms[base_slot].0;
+
+        let pointer_type = self.expression_type(base)?;
+        let target_type = self.pointer_target(&pointer_type)?;
+        if let Some((scalar_type, dimensions)) = fixed_array_shape(&target_type) {
+            let element_size = self.type_size(&scalar_type)?;
+            let array_size = dimensions.iter().try_fold(element_size, |size, dimension| size.checked_mul(*dimension))?;
+            if element_size > 0 && array_size > 0 && displacement % element_size == 0 {
+                let mut indices = Vec::with_capacity(dimensions.len() + 1);
+                let mut expected_strides = vec![array_size];
+                for axis in 0..dimensions.len() {
+                    expected_strides.push(dimensions[axis + 1..].iter()
+                        .try_fold(element_size, |stride, dimension| stride.checked_mul(*dimension))?);
+                }
+                let mut used = vec![false; expected_strides.len()];
+                let mut collected = vec![None::<Ex>; expected_strides.len()];
+                for (slot, (term, sign)) in terms.iter().enumerate() {
+                    if slot == base_slot { continue; }
+                    let (index, stride) = match term {
+                        Ex::Bin("*", left, right) => match (&**left, &**right) {
+                            (index, Ex::Num(stride)) => (index, *stride),
+                            (Ex::Num(stride), index) => (index, *stride),
+                            _ => return None,
+                        },
+                        Ex::Bin("<<", index, shift) => {
+                            let Ex::Num(shift) = **shift else { return None };
+                            if !(0..=31).contains(&shift) { return None; }
+                            (&**index, 1_i64 << shift as u32)
+                        }
+                        _ => return None,
+                    };
+                    let axis = expected_strides.iter().enumerate()
+                        .find_map(|(axis, expected)| (*expected == stride && !used[axis]).then_some(axis))?;
+                    if (*sign != 1 && *sign != -1)
+                        || self.expression_type(index).is_some_and(|ty| crate::types::is_pointer_type(&ty, self.structs))
+                    { return None; }
+                    used[axis] = true;
+                    let index = if *sign < 0 {
+                        Ex::Un("-", Box::new((*index).clone()))
+                    } else {
+                        (*index).clone()
+                    };
+                    collected[axis] = Some(index);
+                }
+                let mut remaining = displacement / element_size * element_size;
+                for (axis, stride) in expected_strides.iter().enumerate() {
+                    let bias = remaining / *stride;
+                    remaining %= *stride;
+                    let mut index = collected[axis].take().unwrap_or(Ex::Num(0));
+                    if bias != 0 {
+                        index = Ex::Bin("+", Box::new(index), Box::new(Ex::Num(bias)));
+                    }
+                    indices.push(index);
+                }
+                if remaining != 0 { return None; }
+                let mut rendered_base = self.at(base, 3);
+                for index in &indices[..indices.len().saturating_sub(1)] {
+                    rendered_base.push_str(&format!("[{}]", self.at(index, 99)));
+                }
+                return Some((rendered_base, self.at(indices.last()?, 99)));
+            }
+        }
+
         let mut index = None;
         for (slot, (term, sign)) in terms.iter().enumerate() {
             if slot == base_slot { continue; }
