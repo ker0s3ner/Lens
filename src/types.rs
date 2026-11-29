@@ -96,13 +96,19 @@ fn resolve_array_typedef(ty: &str, structs: &[StructDef]) -> Option<(String, Vec
 pub fn is_pointer_type(ty: &str, structs: &[StructDef]) -> bool {
     let mut current = ty.trim();
     for _ in 0..=structs.len() {
-        if current.ends_with('*') { return true; }
+        if current.ends_with('*') || is_pointer_to_array_declarator(current) { return true; }
         let name = current.trim_start_matches("struct ").trim_start_matches("union ").trim();
         let Some(def) = structs.iter().find(|d| d.name == name) else { return false };
         let Some(alias) = &def.alias_of else { return false };
         current = alias.trim();
     }
     false
+}
+
+fn is_pointer_to_array_declarator(ty: &str) -> bool {
+    ty.split_once("(*")
+        .and_then(|(_, tail)| tail.split_once(')'))
+        .is_some_and(|(_, suffix)| suffix.trim_start().starts_with('['))
 }
 
 fn scalar(ty: &str, ptr: u32, long_size: u32, wchar_size: u32) -> Option<(u32, u32)> {
