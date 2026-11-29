@@ -56,6 +56,7 @@ struct NativeSession {
     input_error: Arc<Mutex<Option<String>>>,
     stop_reason: Option<String>,
     stop_signal: Option<libc::c_int>,
+    native_registers: Vec<(String, u64)>,
     step_remaining: u32,
     step_target: u32,
     step_completed: u32,
@@ -66,6 +67,7 @@ struct NativeSession {
 #[derive(Debug)]
 enum AttachEvent {
     Stopped(libc::c_int),
+    Registers(Vec<(String, u64)>),
     Exited(i32),
     Detached,
     Error(String),
@@ -127,6 +129,10 @@ fn trace_detach(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 
 fn parse_attach_event(line: &str) -> Option<AttachEvent> {
     let line = line.trim_end_matches(['\r', '\n']);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(registers) = parse_native_registers(line) {
+        return Some(AttachEvent::Registers(registers));
+    }
     if let Some(signal) = line.strip_prefix("STOP ") {
         return signal.parse().ok().map(AttachEvent::Stopped);
     }
@@ -185,6 +191,8 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
         if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
             return 1;
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let _ = send_native_registers(pid, &mut output);
     } else {
         let _ = send(&mut output, &format!("EXIT {status}"));
         return 0;
@@ -326,6 +334,8 @@ pub(crate) fn run_attach_helper(pid: libc::pid_t) -> i32 {
                     if send(&mut output, &format!("STOP {}", libc::WSTOPSIG(status))).is_err() {
                         return 1;
                     }
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    let _ = send_native_registers(pid, &mut output);
                 } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                     let _ = send(&mut output, &format!("EXIT {status}"));
                     return 0;
@@ -476,6 +486,73 @@ fn trace_step(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_native_registers(pid: libc::pid_t) -> io::Result<Vec<(String, u64)>> {
+    // SAFETY: user_regs_struct is a plain kernel ABI record written by PTRACE_GETREGS.
+    let mut registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    // SAFETY: pid is a traced, stopped process and the output buffer is writable.
+    let result = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGS,
+            pid,
+            std::ptr::null_mut::<libc::c_void>(),
+            (&mut registers as *mut libc::user_regs_struct).cast::<libc::c_void>(),
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(vec![
+        ("rax".into(), registers.rax),
+        ("rbx".into(), registers.rbx),
+        ("rcx".into(), registers.rcx),
+        ("rdx".into(), registers.rdx),
+        ("rsi".into(), registers.rsi),
+        ("rdi".into(), registers.rdi),
+        ("rbp".into(), registers.rbp),
+        ("rsp".into(), registers.rsp),
+        ("rip".into(), registers.rip),
+        ("r8".into(), registers.r8),
+        ("r9".into(), registers.r9),
+        ("r10".into(), registers.r10),
+        ("r11".into(), registers.r11),
+        ("r12".into(), registers.r12),
+        ("r13".into(), registers.r13),
+        ("r14".into(), registers.r14),
+        ("r15".into(), registers.r15),
+        ("eflags".into(), registers.eflags),
+    ])
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn send_native_registers(pid: libc::pid_t, output: &mut impl Write) -> io::Result<()> {
+    let registers = read_native_registers(pid)?;
+    write!(output, "REGS")?;
+    for (name, value) in registers {
+        write!(output, " {name}={value:016x}")?;
+    }
+    writeln!(output)?;
+    output.flush()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn parse_native_registers(line: &str) -> Option<Vec<(String, u64)>> {
+    let payload = line.trim().strip_prefix("REGS ")?;
+    let mut registers = Vec::new();
+    for field in payload.split_whitespace() {
+        let (name, value) = field.split_once('=')?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return None;
+        }
+        registers.push((name.to_string(), u64::from_str_radix(value, 16).ok()?));
+    }
+    (!registers.is_empty()).then_some(registers)
+}
+
 #[cfg(target_os = "macos")]
 fn trace_step(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: address 1 means step the stopped traced child from its current instruction.
@@ -515,6 +592,11 @@ impl NativeSession {
     fn record_stop(&mut self, signal: libc::c_int) {
         self.state = State::Paused;
         self.stop_signal = Some(signal);
+        self.native_registers.clear();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if !self.attached {
+            self.native_registers = read_native_registers(self.pid).unwrap_or_default();
+        }
         let name = match signal {
             libc::SIGHUP => "SIGHUP",
             libc::SIGINT => "SIGINT",
@@ -618,6 +700,7 @@ impl NativeSession {
             input_error,
             stop_reason: None,
             stop_signal: None,
+            native_registers: Vec::new(),
             step_remaining: 0,
             step_target: 0,
             step_completed: 0,
@@ -687,6 +770,14 @@ impl NativeSession {
             .unwrap_or_else(|_| PathBuf::from(format!("<attached process {pid}>")));
         let (state, stop_signal) = match initial {
             AttachEvent::Stopped(signal) => (State::Paused, Some(signal)),
+            AttachEvent::Registers(_) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "attach helper returned registers before its initial stop",
+                ));
+            }
             AttachEvent::Exited(status) => (State::Exited(ExitStatus::from_raw(status)), None),
             AttachEvent::Error(error) => {
                 let _ = helper.kill();
@@ -753,6 +844,7 @@ impl NativeSession {
             input_error: Arc::new(Mutex::new(None)),
             stop_reason: None,
             stop_signal,
+            native_registers: Vec::new(),
             step_remaining: 0,
             step_target: 0,
             step_completed: 0,
@@ -782,7 +874,10 @@ impl NativeSession {
         }
         if self.attach_commands.is_some() {
             self.detach_pending = true;
-            let signal = self.stop_signal.filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP)).unwrap_or(0);
+            let signal = self
+                .stop_signal
+                .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
+                .unwrap_or(0);
             self.send_attach_command(&format!("DETACH {signal}"))?;
             self.record_event(
                 "Detach requested; waiting for the tracer helper to release the target".into(),
@@ -905,10 +1000,12 @@ impl NativeSession {
             let mut exited = None;
             let mut detached = false;
             let mut helper_error = None;
+            let mut registers = None;
             if let Some(events) = &self.attach_events {
                 loop {
                     match events.try_recv() {
                         Ok(AttachEvent::Stopped(signal)) => stopped = Some(signal),
+                        Ok(AttachEvent::Registers(snapshot)) => registers = Some(snapshot),
                         Ok(AttachEvent::Exited(status)) => exited = Some(status),
                         Ok(AttachEvent::Detached) => detached = true,
                         Ok(AttachEvent::Error(error)) => helper_error = Some(error),
@@ -959,9 +1056,14 @@ impl NativeSession {
                     self.step_completed = 0;
                 }
                 self.record_stop(signal);
+                if let Some(snapshot) = registers {
+                    self.native_registers = snapshot;
+                }
                 if self.detach_pending {
                     self.send_attach_command("DETACH")?;
                 }
+            } else if let Some(snapshot) = registers {
+                self.native_registers = snapshot;
             }
             return Ok(());
         }
@@ -1045,6 +1147,7 @@ impl NativeSession {
                 .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
                 .unwrap_or(0);
             self.send_attach_command(&format!("CONTINUE {signal}"))?;
+            self.native_registers.clear();
             self.stop_signal = None;
             self.state = State::Running;
             return Ok(());
@@ -1055,6 +1158,7 @@ impl NativeSession {
                 .filter(|signal| !matches!(*signal, libc::SIGSTOP | libc::SIGTRAP))
                 .unwrap_or(0);
             trace_continue(self.pid, signal)?;
+            self.native_registers.clear();
             self.stop_signal = None;
             self.state = State::Running;
             Ok(())
@@ -1378,6 +1482,37 @@ impl LensApp {
                 ui.ctx().copy_text(session.pid.to_string());
             }
         });
+        if !session.native_registers.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("General registers · Linux x86_64");
+                if ui.small_button("Copy registers").clicked() {
+                    ui.ctx().copy_text(
+                        session
+                            .native_registers
+                            .iter()
+                            .map(|(name, value)| format!("{name} = 0x{value:016x}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+            });
+            egui::Grid::new("native-register-snapshot")
+                .num_columns(6)
+                .striped(true)
+                .show(ui, |ui| {
+                    for row in session.native_registers.chunks(3) {
+                        for (name, value) in row {
+                            ui.monospace(name);
+                            ui.monospace(format!("0x{value:016x}"));
+                        }
+                        for _ in row.len()..3 {
+                            ui.label("");
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
         if session.live() && !session.attached {
             ui.horizontal(|ui| {
                 ui.label("Child input");

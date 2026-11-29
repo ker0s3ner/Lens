@@ -16,7 +16,7 @@ Release 0.6.527 passed GitHub unit, analysis-regression, golden-analysis, Linux 
 
 Release 0.6.528 passed GitHub unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and large-file gates. The 104,865,792-byte synthetic ELF completed in 4.474 seconds at 212.74 MiB peak RSS. Artifact SHA-256: `1a35ed2b6c9d8192a4e83580ab2718c40121ae0a35f7c2783d2174699d20ab85`. No local app build or installation was performed.
 
-Unreleased source batch for **0.6.529 — Fourier** broadens runtime API argument capture to ARM32/Thumb, RISC-V, MIPS, and PowerPC; adds network-to-process and network-to-code-loading trace correlation; and improves typed network, TLS, loader, and process-status events. This is a working-tree candidate, not a published GitHub build.
+Unreleased source batch for **0.6.529 — Fourier** broadens runtime API argument capture to ARM32/Thumb, RISC-V, MIPS, and PowerPC; adds network-to-process and network-to-code-loading trace correlation; improves typed network, TLS, loader, and process-status events; and adds a copyable Linux x86_64 register view to native debugging. This is a working-tree candidate, not a published GitHub build.
 
 ## IDA Pro parity status
 

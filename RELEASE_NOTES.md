@@ -4,6 +4,9 @@
 - Capture watched API argument registers for RISC-V 32/64 (`a0`–`a7`).
 - Capture watched API argument registers for MIPS32 (`a0`–`a3`) and MIPS64 (`a0`–`a7`).
 - Capture watched API argument registers for PowerPC 32/64 (`r3`–`r10`).
+- Show stopped Linux x86_64 general-purpose registers in the native debugger for local traced children and attached targets.
+- Copy the native register snapshot as stable name/value text for analysis handoffs.
+- Keep attached-target register reads inside the isolated helper and label the register view's Linux x86_64 scope.
 - Keep argument labels tied to the imported API prototype and preserve raw register values in event exports.
 - Group curl, CFNetwork, NSURLSession, and NSURLConnection calls under the network behavior category.
 - Add prototypes for libcurl easy APIs, OpenSSL `SSL_read`/`SSL_write` families, and `WaitFor*Ex` APIs so watched calls expose typed arguments.
