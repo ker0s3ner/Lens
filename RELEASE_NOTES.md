@@ -13,7 +13,7 @@
 - Deduplicate a shared inherited `vbptr` at the same offset while preserving distinct virtual-base pointers.
 - Keep virtual base object placement dynamic; imported layouts do not invent a fixed base-subobject offset.
 
-GitHub Actions validation and Apple Silicon packaging are pending. No local app build or installation was performed. The 44.2% provisional IDA Pro estimate is from the 0.6.529 source review and has not been re-audited for this release; the 50% goal remains unmet.
+GitHub Actions passed unit tests, the analysis smoke corpus, deterministic golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Apple Silicon artifact SHA-256: `6fa2a43713ae2972fe3abaae7087ee87f9389531317ec1b767bbdac4254de396`. No local app build or installation was performed. The 44.2% provisional IDA Pro estimate is from the 0.6.529 source review and has not been re-audited for this release; the 50% goal remains unmet.
 
 
 # Lens 0.6.531 — Fourier
