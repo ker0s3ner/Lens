@@ -1,3 +1,25 @@
+# Lens 0.6.538 — Fourier
+
+Decompiler dataflow and pointer typing now retain more valid information across control-flow merges while rejecting stale or qualifier-unsafe values.
+
+- Propagate convergent copies when unrelated statements follow the reaching assignment in each predecessor.
+- Find the last assignment to a merged temporary instead of requiring it to be the predecessor's final statement.
+- Reject propagation when a later predecessor statement overwrites any source variable used by the reaching value.
+- Keep copy propagation conservative for self-references, loads, calls, and opaque expressions.
+- Carry matching safe expressions through every incoming edge into the merge block.
+- Carry equal constants through merge edges even when unrelated predecessor statements follow them.
+- Continue propagation through dependent CFG merges using the existing fixed-point pass.
+- Merge conditional object pointers when their recovered pointee types match.
+- Recognize the C conditional pointer conversion between `void *` and a similarly qualified object pointer.
+- Preserve `const`, `volatile`, and `restrict` distinctions when comparing pointer targets.
+- Keep incompatible pointer targets unresolved instead of guessing a common pointee.
+- Merge conditional function pointers only when return type, parameter types, and variadic status match.
+- Infer pointee types from the shared expression type resolver, including typed variables and indirect calls.
+- Recover typed dereferences through conditional pointer expressions.
+- Recover return types for calls through conditional function-pointer expressions when both signatures agree.
+
+This release is being validated by GitHub Actions. No local app build or installation is performed.
+
 # Lens 0.6.537 — Fourier
 
 Cross-platform dynamic triage now connects observed network transfer, file staging, file-permission changes or renames, and later process execution. Static analysis also labels these filesystem capabilities and keeps their correlation language at the API-capability level.

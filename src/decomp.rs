@@ -333,11 +333,50 @@ fn merge_conditional_type(
 ) -> Option<String> {
     if yes == no { return yes; }
     if let (Some(yes_type), Some(no_type)) = (&yes, &no) {
-        if unqualified_type(yes_type) == unqualified_type(no_type) {
-            return yes;
-        }
         if let Some(common) = common_scalar_type(yes_type, no_type, structs) {
             return Some(common);
+        }
+        if let (Some(yes_proto), Some(no_proto)) = (
+            function_pointer_proto_with_aliases(yes_type, structs),
+            function_pointer_proto_with_aliases(no_type, structs),
+        ) {
+            let same_signature = yes_proto.ret.trim() == no_proto.ret.trim()
+                && yes_proto.variadic == no_proto.variadic
+                && yes_proto.params.len() == no_proto.params.len()
+                && yes_proto.params.iter().zip(&no_proto.params).all(|(yes, no)| {
+                    yes.0.trim() == no.0.trim()
+                });
+            if same_signature {
+                return yes;
+            }
+        }
+        // C's conditional operator can combine an object pointer with void *.
+        // Preserve the qualified void target instead of dropping the type of
+        // the whole conditional expression. Function pointers are excluded:
+        // their compatibility rules differ and must stay conservative here.
+        let object_pointer_target = |ty: &str| {
+            if function_pointer_proto_with_aliases(ty, structs).is_some() {
+                return None;
+            }
+            pointer_target_type(ty, structs)
+        };
+        if let (Some(yes_target), Some(no_target)) = (
+            object_pointer_target(yes_type),
+            object_pointer_target(no_type),
+        ) {
+            if yes_target.trim() == no_target.trim() {
+                return yes;
+            }
+            if unqualified_type(&yes_target) == "void"
+                && type_qualifiers(&yes_target) == type_qualifiers(&no_target)
+            {
+                return Some(yes_type.clone());
+            }
+            if unqualified_type(&no_target) == "void"
+                && type_qualifiers(&yes_target) == type_qualifiers(&no_target)
+            {
+                return Some(no_type.clone());
+            }
         }
     }
     if constant_value(yes_expr) == Some(Ex::Num(0)) {
@@ -347,6 +386,12 @@ fn merge_conditional_type(
         if let Some(ty) = yes.filter(|ty| is_pointer_type(ty, structs)) { return Some(ty); }
     }
     None
+}
+
+fn type_qualifiers(ty: &str) -> BTreeSet<&str> {
+    ty.split_whitespace()
+        .filter(|word| matches!(*word, "const" | "volatile" | "restrict"))
+        .collect()
 }
 
 fn arithmetic_scalar_type(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> bool {
@@ -480,6 +525,17 @@ fn call_return_type_with_types(callee: &Ex, types: &HashMap<String, String>, str
         Ex::CastOwned(ty, _) => function_pointer_proto_with_aliases(ty, structs).map(|proto| proto.ret),
         Ex::Deref(inner, _) => call_return_type_with_types(inner, types, structs),
         Ex::Bin("+" | "-", base, _) => call_return_type_with_types(base, types, structs),
+        Ex::Tern(_, yes, no) => {
+            let yes_return = call_return_type_with_types(yes, types, structs)?;
+            let no_return = call_return_type_with_types(no, types, structs)?;
+            merge_conditional_type(
+                Some(yes_return),
+                Some(no_return),
+                yes,
+                no,
+                structs,
+            )
+        }
         _ => None,
     }).filter(|ret| ret != "void")
 }
@@ -846,22 +902,8 @@ impl Fmt<'_> {
     }
 
     fn pointee_type(&self, e: &Ex, size: u8) -> String {
-        let ty = match e {
-            Ex::Cast(t, _) => Some((*t).to_string()),
-            Ex::CastOwned(t, _) => Some(t.clone()),
-            Ex::Call(f, _) => match &**f {
-                Ex::Var(n) => crate::protos::find(n).map(|p| p.ret),
-                _ => None,
-            },
-            Ex::Tern(_, _, _) => call_return_type(e),
-            Ex::Bin(op, base, _) if *op == "+" || *op == "-" => call_return_type(base),
-            _ => None,
-        };
-        let ty = ty.or_else(|| match e {
-            Ex::Var(v) => self.types.get(v).cloned(),
-            _ => None,
-        });
-        ty.and_then(|t| self.pointer_target(&t))
+        self.expression_type(e)
+            .and_then(|ty| self.pointer_target(&ty))
             .unwrap_or_else(|| int_type(size).to_string())
     }
 
@@ -1485,6 +1527,23 @@ fn merge_safe_expression(e: &Ex) -> bool {
     visit(e, &mut 256)
 }
 
+/// Find a predecessor assignment that still reaches its outgoing edge. Later
+/// statements may use unrelated temporaries, but cannot redefine the merged
+/// destination or any variable used by its value.
+fn reaching_merge_value(out: &BlockOut, dst: &str) -> Option<Ex> {
+    let position = out.stmts.iter().rposition(|(_, stmt)| writes_var(stmt, dst))?;
+    let Stmt::Assign(Ex::Var(assigned), value) = &out.stmts[position].1 else { return None };
+    if assigned != dst || mentions(value, &Ex::Var(dst.to_string())) || !merge_safe_expression(value) {
+        return None;
+    }
+    let mut value_vars = HashMap::new();
+    count_vars(value, &mut value_vars);
+    if out.stmts[position + 1..].iter().any(|(_, stmt)| value_vars.keys().any(|name| writes_var(stmt, name))) {
+        return None;
+    }
+    Some(value.clone())
+}
+
 /// Fold a value through a merge block when every incoming edge assigns the
 /// same temporary from the same side-effect-free expression. This extends
 /// copy/constant propagation without requiring a complete SSA graph.
@@ -1503,17 +1562,18 @@ fn propagate_convergent_copy(outs: &mut [BlockOut], f: &Function) -> bool {
         let preds = &incoming[target];
         if preds.len() < 2 { continue; }
         if preds.iter().any(|&p| f.blocks[p].start >= f.blocks[target].start) { continue; }
-        let Some((dst, value)) = preds.iter().map(|&p| outs[p].stmts.last().and_then(|(_, stmt)| match stmt {
-            Stmt::Assign(Ex::Var(dst), value)
-                if (dst.starts_with('v') || dst.starts_with('t'))
-                    && !mentions(value, &Ex::Var(dst.clone()))
-                    && merge_safe_expression(value) => Some((dst.clone(), value.clone())),
-            _ => None,
-        })).try_fold(None, |same: Option<(String, Ex)>, copy| match (same, copy) {
-            (Some(a), Some(b)) if a == b => Some(Some(a)),
-            (None, Some(b)) => Some(Some(b)),
-            _ => None,
-        }).flatten() else { continue };
+        let mut candidate_names = HashSet::new();
+        let mut candidate = None;
+        for (_, stmt) in &outs[preds[0]].stmts {
+            let Stmt::Assign(Ex::Var(dst), _) = stmt else { continue };
+            if !(dst.starts_with('v') || dst.starts_with('t')) || !candidate_names.insert(dst.clone()) { continue; }
+            let Some(value) = reaching_merge_value(&outs[preds[0]], dst) else { continue };
+            if preds.iter().skip(1).all(|&pred| reaching_merge_value(&outs[pred], dst).as_ref() == Some(&value)) {
+                candidate = Some((dst.clone(), value));
+                break;
+            }
+        }
+        let Some((dst, value)) = candidate else { continue };
         let mut value_vars = HashMap::new();
         count_vars(&value, &mut value_vars);
         let mut stopped = false;
@@ -1567,16 +1627,20 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
         let preds = &incoming[target];
         if preds.len() < 2 { continue; }
         if preds.iter().any(|&p| f.blocks[p].start >= f.blocks[target].start) { continue; }
-        let Some((dst, value)) = preds.iter().map(|&p| outs[p].stmts.last().and_then(|(_, stmt)| match stmt {
-            Stmt::Assign(Ex::Var(dst), value)
-                if (dst.starts_with('v') || dst.starts_with('t'))
-                    && constant_value(value).is_some() => Some((dst.clone(), constant_value(value).unwrap())),
-            _ => None,
-        })).try_fold(None, |same: Option<(String, Ex)>, item| match (same, item) {
-            (Some(a), Some(b)) if a == b => Some(Some(a)),
-            (None, Some(b)) => Some(Some(b)),
-            _ => None,
-        }).flatten() else { continue };
+        let mut candidate_names = HashSet::new();
+        let mut candidate = None;
+        for (_, stmt) in &outs[preds[0]].stmts {
+            let Stmt::Assign(Ex::Var(dst), _) = stmt else { continue };
+            if !(dst.starts_with('v') || dst.starts_with('t')) || !candidate_names.insert(dst.clone()) { continue; }
+            let Some(value) = reaching_merge_value(&outs[preds[0]], dst).and_then(|value| constant_value(&value)) else { continue };
+            if preds.iter().skip(1).all(|&pred| {
+                reaching_merge_value(&outs[pred], dst).and_then(|value| constant_value(&value)).as_ref() == Some(&value)
+            }) {
+                candidate = Some((dst.clone(), value));
+                break;
+            }
+        }
+        let Some((dst, value)) = candidate else { continue };
         let mut stopped = false;
         let mut changed = false;
         for (_, stmt) in &mut outs[target].stmts {
@@ -4618,9 +4682,10 @@ fn render_pointee_type(
             }
         }
         Ex::Tern(_, yes, no) => {
-            let yes = render_pointee_type(yes, types, structs, abi);
-            let no = render_pointee_type(no, types, structs, abi);
-            (yes == no).then_some(yes).flatten()
+            let yes_type = render_expression_type(yes, types, structs, abi);
+            let no_type = render_expression_type(no, types, structs, abi);
+            merge_conditional_type(yes_type, no_type, yes, no, structs)
+                .and_then(|ty| pointer_target_type(&ty, structs))
         }
         _ => None,
     }
