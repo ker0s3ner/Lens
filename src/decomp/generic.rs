@@ -1603,7 +1603,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             } else {
                 dc.g_rd(st, R { i: abi_sp(), w: reg(0).map(|r| r.w).unwrap_or(8) })
             };
-            let amount = dc.g_val(st, ops.len() - 1, None);
+            let amount = dc.g_val(st, o(ops.len() - 1), None);
             set(dc, st, 0, bin("+", stack, amount));
         }
         (Fam::Rv, "subw" | "c.subw") if ops.len() >= 2 => {
@@ -2200,7 +2200,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let signed_type = if width == 4 { "int32_t" } else { "int64_t" };
             let (value_index, amount_index) = if ops.len() >= 3 { (1, 2) } else { (0, 1) };
             let value = Ex::Cast(signed_type, Box::new(dc.g_val(st, o(value_index), None)));
-            let amount = dc.g_val(st, amount_index, None);
+            let amount = dc.g_val(st, o(amount_index), None);
             let amount = bin("&", amount, Ex::Num(i64::from(width * 8 - 1)));
             set(dc, st, 0, bin(">>", value, amount));
         }
