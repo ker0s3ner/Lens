@@ -21,7 +21,7 @@
 - Seed recovered RISC-V floating register types from the instruction precision and register aliases.
 - Retain existing MIPS floating-register type recovery while sharing the cross-architecture type-seeding path.
 
-Hard-float ABI parameter placement and full prototype recovery remain roadmap work. GitHub Actions release gates must pass before publication. No local app build or installation was performed.
+Hard-float ABI parameter placement and full prototype recovery remain roadmap work. GitHub Actions passed unit tests, smoke corpus, golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `2891bb4c2967b52878827a1752ce08815179163324d289fd14e51684ae4fb337`. No local app build or installation was performed.
 
 
 # Lens 0.6.532 — Fourier

@@ -1,10 +1,10 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.532 — Fourier**. This release improves CodeView/PDB type recovery: it reconstructs all dimensions in cumulative array extents, honors strided arrays, rejects malformed extents and undersized strides, preserves unsigned enum values through u64, and imports statically located virtual-base pointers without inventing the runtime-adjusted base offset. GitHub Actions passed unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release-upload gates. Artifact SHA-256: `6fa2a43713ae2972fe3abaae7087ee87f9389531317ec1b767bbdac4254de396`. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; later versions have not been re-audited and the 50% goal remains unmet.
+Published update: **Lens 0.6.533 — Fourier** expands RISC-V scalar floating-point decompilation across F/D registers and aliases, arithmetic, fused operations, comparisons, memory access, conversions, moves, classification, and selected Zfa instructions. GitHub Actions passed unit tests, smoke corpus, golden analysis, tag/version validation, Apple Silicon packaging, and release upload. Artifact SHA-256: `2891bb4c2967b52878827a1752ce08815179163324d289fd14e51684ae4fb337`. The 44.2% provisional parity estimate remains based on the 0.6.529 source review; later versions have not been re-audited, hard-float ABI argument/return placement remains incomplete, and the 50% goal remains unmet.
 
-## Active work: RISC-V floating-point decompiler coverage
+## Published release: 0.6.533 — Fourier
 
-The current candidate adds register tracking and scalar floating-point lifting across the base F/D families and selected Zfa operations. Remaining work includes hard-float argument/return ABI placement, full rounding/NaN helper semantics, and verification against compiler-generated RISC-V binaries. Candidate work is not a published release or a new device build.
+RISC-V FPR tracking and aliases now flow through scalar arithmetic, fused operations, comparisons, loads/stores, conversions, classification, bit moves, and selected Zfa operations. MIPS float register typing remains supported. Hard-float prototype argument placement, full helper semantics, and validation against compiler-generated RISC-V samples remain open roadmap items. No local app build or installation was performed.
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 
