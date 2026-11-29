@@ -736,6 +736,72 @@ fn arm64_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
 fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u64) -> Vec<u64> {
     let Some(raw) = crate::multiarch::one(bin, at) else { return vec![] };
     let raw_ops = raw.ops.to_ascii_lowercase();
+    // Thumb-2 also dispatches through a register-indexed `ldr pc` table whose
+    // base was materialized by ADR/ADD/SUB or loaded through a literal pool.
+    if raw.mnemonic.starts_with("ldr") && raw_ops.starts_with("pc,") && raw_ops.contains("lsl #2") && !raw_ops.contains("[pc,") {
+        let parse = |s: &str| -> Option<u64> {
+            let s = s.trim().trim_start_matches('#');
+            s.strip_prefix("0x").and_then(|h| u64::from_str_radix(h, 16).ok()).or_else(|| s.parse().ok())
+        };
+        let mut bound = None;
+        for (&addr, _) in insns.range(..at).rev().take(24) {
+            let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
+            if prev.mnemonic == "cmp" {
+                bound = prev.ops.rsplit(',').next().and_then(parse).map(|value| value.saturating_add(1));
+                break;
+            }
+        }
+        let count = bound.unwrap_or(256).clamp(2, 1024) as usize;
+        let base_register = raw_ops.split('[').nth(1).and_then(|s| s.split(',').next()).unwrap_or("").trim();
+        let mut table = None;
+        for (&addr, _) in insns.range(..at).rev().take(24) {
+            let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
+            let operands = prev.ops.to_ascii_lowercase().split(", ").map(str::to_owned).collect::<Vec<_>>();
+            if operands.first().is_none_or(|dst| dst.trim() != base_register) { continue; }
+            if matches!(prev.mnemonic.as_str(), "adr" | "adr.w") && operands.len() >= 2 {
+                table = operands[1].trim().trim_start_matches('#').strip_prefix("0x").and_then(|v| u64::from_str_radix(v, 16).ok()).or_else(|| operands[1].trim().trim_start_matches('#').parse().ok());
+            } else if matches!(prev.mnemonic.as_str(), "add" | "sub") && operands.len() >= 3 && operands[1].trim() == "pc" {
+                if let Some(immediate) = parse(&operands[2]) {
+                    let pc = addr.saturating_add(4) & !3;
+                    table = Some(if prev.mnemonic == "sub" { pc.saturating_sub(immediate) } else { pc.saturating_add(immediate) });
+                }
+            } else if prev.mnemonic.starts_with("ldr") && operands.len() >= 2 && prev.ops.to_ascii_lowercase().contains("[pc") {
+                if let Some(offset) = prev.ops.split('#').nth(1).map(|s| s.trim_end_matches(']')).and_then(parse) {
+                    let literal = (addr.saturating_add(4) & !3).saturating_add(offset);
+                    let bytes = bin.read(literal, 4);
+                    if bytes.len() == 4 {
+                        table = Some(if bin.big_endian { u32::from_be_bytes(bytes.try_into().unwrap()) as u64 } else { u32::from_le_bytes(bytes.try_into().unwrap()) as u64 });
+                    }
+                }
+            }
+            break;
+        }
+        let Some(table) = table else { return vec![] };
+        let bound = bound.unwrap_or(256).clamp(2, 1024) as usize;
+        let valid = |target: u64| {
+            let target = target & !1;
+            bin.is_exec(target) && target.abs_diff(fstart) < 0x40_0000 && decode_info(bin, target).is_some()
+        };
+        let mut entries = Vec::new();
+        for index in 0..bound {
+            let Some(entry) = switch_entry_addr(table, index, 4) else { break };
+            let bytes = bin.read(entry, 4);
+            if bytes.len() != 4 { break; }
+            entries.push(if bin.big_endian { u32::from_be_bytes(bytes.try_into().unwrap()) } else { u32::from_le_bytes(bytes.try_into().unwrap()) });
+        }
+        let absolute = entries.iter().copied().map(|target| target as u64 & !1).take_while(|target| valid(*target)).collect::<Vec<_>>();
+        let targets = if absolute.len() >= 2 { absolute } else {
+            entries.into_iter().map(|entry| {
+                let offset = entry as i32 as i64;
+                let from_table = table.wrapping_add_signed(offset) & !1;
+                if valid(from_table) { Some(from_table) } else {
+                    let from_function = fstart.wrapping_add_signed(offset) & !1;
+                    valid(from_function).then_some(from_function)
+                }
+            }).collect::<Option<Vec<_>>>().unwrap_or_default()
+        };
+        return if targets.iter().collect::<HashSet<_>>().len() >= 2 { targets } else { vec![] };
+    }
     if raw.mnemonic.starts_with("ldr") && raw_ops.starts_with("pc,") && raw_ops.contains("lsl #2") {
         let mut bound = None;
         for (&addr, _) in insns.range(..at).rev().take(20) {
