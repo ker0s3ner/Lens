@@ -324,6 +324,16 @@ fn promote_integer_type(ty: &str, structs: &[crate::types::StructDef]) -> Option
     }
 }
 
+/// Apply C's integer promotion to unary arithmetic while retaining floating
+/// operand types. Unary `+`, `-`, and `~` operate on promoted integer values,
+/// so byte/word temporaries produce `int` results in pseudocode and inference.
+fn unary_arithmetic_result_type(ty: &str, structs: &[crate::types::StructDef]) -> Option<String> {
+    match scalar_class(ty, structs, 0)? {
+        ScalarClass::Integer { .. } => promote_integer_type(ty, structs),
+        ScalarClass::Float { .. } => Some(ty.to_string()),
+    }
+}
+
 fn merge_conditional_type(
     yes: Option<String>,
     no: Option<String>,
@@ -752,7 +762,7 @@ impl Fmt<'_> {
             Ex::Un("!", _) => Some("int".into()),
             Ex::Un("+" | "-" | "~", inner) => self
                 .expression_type(inner)
-                .filter(|ty| arithmetic_scalar_type(ty, self.structs, 0)),
+                .and_then(|ty| unary_arithmetic_result_type(&ty, self.structs)),
             _ => None,
         }
     }
@@ -4754,7 +4764,7 @@ fn render_expression_type(
         ),
         Ex::Un("!", _) => Some("int".into()),
         Ex::Un("+" | "-" | "~", inner) => render_expression_type(inner, types, structs, abi)
-            .filter(|ty| arithmetic_scalar_type(ty, structs, 0)),
+            .and_then(|ty| unary_arithmetic_result_type(&ty, structs)),
         Ex::Tern(_, yes, no) => {
             let yes_ty = render_expression_type(yes, types, structs, abi);
             let no_ty = render_expression_type(no, types, structs, abi);
