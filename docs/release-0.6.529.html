@@ -31,6 +31,9 @@
 <li>Correct <code>URLDownloadToCacheFileA/W</code> to return HRESULT and add the missing ANSI URL download prototypes.</li>
 <li>Give dynamic library and symbol resolution calls a dedicated runtime-code-loading event category and filter.</li>
 <li>Classify Linux <code>process_vm_writev</code>, macOS <code>mach_vm_*</code>/<code>task_*_for_pid</code>, and native remote-thread APIs under process-injection triage; keep cross-process read APIs under memory inspection.</li>
+<li>Add typed macOS <code>mach_vm_read</code>/<code>mach_vm_read_overwrite</code>, write, allocate, map, protect, and region APIs plus task/thread status and lifecycle calls.</li>
+<li>Keep Mach VM region reads under memory triage, thread-state changes under process-injection triage, and task/thread lifecycle calls under process events.</li>
+<li>Interpret watched Mach VM/task/thread results as reported <code>KERN_SUCCESS</code> or Mach status errors, preserving raw return values.</li>
 <li>Classify <code>LoadLibrary</code>, <code>LdrLoadDll</code>, <code>dlopen</code>, <code>dlsym</code>, and <code>GetProcAddress</code> call sites for runtime code-loading review.</li>
 <li>Correlate observed URL, HTTP, socket receive, curl, and CFNetwork activity followed by a process-launch API.</li>
 <li>Correlate the same network activity with a later <code>LoadLibrary</code>, <code>LdrLoadDll</code>, or <code>dlopen</code> call.</li>

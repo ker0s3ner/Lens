@@ -1,5 +1,8 @@
 # Lens 0.6.529 — Fourier
 
+- Add typed Mach VM read/overwrite, write, allocation, mapping, protection, region, task, and thread APIs for macOS call review.
+- Categorize Mach VM region inspection as memory activity, thread-state updates with process-injection primitives, and task/thread lifecycle calls as process activity.
+- Interpret Mach VM, task, and thread control return values as reported `KERN_SUCCESS` or Mach status errors while retaining the raw result.
 - Carry enum identity through final CFG-edge register definitions when all inferred assignments agree.
 - Infer a common C scalar return type when return paths produce compatible but differently signed or sized scalars; preserve conservative fallback for enum, pointer, and incompatible results.
 - Carry identical constants through convergent control-flow merges into target-block register definitions, stopping at target-block reassignment barriers.

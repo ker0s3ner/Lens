@@ -433,9 +433,18 @@ int SSL_read(void *ssl, void *buffer, int size); int SSL_write(void *ssl, const 
 int SSL_read_ex(void *ssl, void *buffer, size_t size, size_t *read_bytes); int SSL_write_ex(void *ssl, const void *buffer, size_t size, size_t *written_bytes);
 int SSL_get_error(const void *ssl, int result); int SSL_set_fd(void *ssl, int fd);
 int WSAStartup(WORD ver, void *data); int closesocket(int s);
-int task_for_pid(unsigned target_task, int pid, unsigned *task); int mach_vm_write(unsigned target_task, uint64_t address, uint64_t data, uint32_t size);
-int mach_vm_allocate(unsigned target_task, uint64_t *address, uint64_t size, int flags); int mach_vm_map(unsigned target_task, uint64_t *address, uint64_t size, uint64_t mask, int flags, unsigned object, uint64_t offset, int copy, int cur_protection, int max_protection, int inheritance);
-int mach_vm_protect(unsigned target_task, uint64_t address, uint64_t size, int set_maximum, int new_protection); int thread_create_running(unsigned target_task, unsigned *thread, int flavor, const void *state, unsigned count);
+int task_for_pid(unsigned target_task, int pid, unsigned *task);
+int mach_vm_read(unsigned target_task, uint64_t address, uint64_t size, uint64_t *data, unsigned *data_count);
+int mach_vm_read_overwrite(unsigned target_task, uint64_t address, uint64_t size, uint64_t data, uint64_t *data_size);
+int mach_vm_write(unsigned target_task, uint64_t address, const void *data, uint32_t data_count);
+int mach_vm_allocate(unsigned target_task, uint64_t *address, uint64_t size, int flags);
+int mach_vm_map(unsigned target_task, uint64_t *address, uint64_t size, uint64_t mask, int flags, unsigned object, uint64_t offset, int copy, int cur_protection, int max_protection, int inheritance);
+int mach_vm_protect(unsigned target_task, uint64_t address, uint64_t size, int set_maximum, int new_protection);
+int mach_vm_region(unsigned target_task, uint64_t *address, uint64_t *size, int flavor, void *info, unsigned *info_count, unsigned *object_name);
+int task_info(unsigned task, int flavor, void *info, unsigned *info_count);
+int task_suspend(unsigned task); int task_resume(unsigned task); int task_terminate(unsigned task);
+int thread_suspend(unsigned thread); int thread_resume(unsigned thread); int thread_terminate(unsigned thread);
+int thread_create_running(unsigned target_task, unsigned *thread, int flavor, const void *state, unsigned count);
 int thread_set_state(unsigned thread, int flavor, const void *state, unsigned count);
 "#;
 

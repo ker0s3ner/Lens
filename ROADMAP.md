@@ -293,6 +293,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - Generate and ship broader versioned signature/type libraries from system libraries (libSystem, libc, MSVC CRT and platform frameworks); the current built-in prototype set is not a complete type library.
 
 ## Phase 5 - Debugger
+- 0.6.529 candidate: typed Mach VM read/write/allocate/map/protect/region calls, task/thread status and lifecycle APIs, and reported Mach return-status summaries extend macOS runtime call review.
 - A native tracer handles local launches on macOS/Linux and has shipped macOS process attach and Linux single-PID/TID attach in 0.6.527, subject to host ptrace policy. The 0.6.529 candidate adds Linux x86_64 register snapshots and bounded paused-target memory reads; Linux thread-group attach, remote sessions, other native-host register/memory views, and Windows debug API support remain open.
 - Improve target/session management, platform coverage, reconnect/error recovery, and debugger UI synchronization.
 - Debugger startup now rejects zero/overflowing process IDs and malformed host/port endpoints before launching LLDB; bracketed IPv6 and nonzero 16-bit ports are accepted.
