@@ -503,7 +503,8 @@ fn integer_bitfield_type(ty: &str, known: &[StructDef]) -> bool {
         | "int8_t" | "uint8_t" | "int16_t" | "uint16_t" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t"
         | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "BYTE" | "BOOLEAN" | "UCHAR" | "CHAR"
         | "WORD" | "USHORT" | "WCHAR" | "ATOM" | "DWORD" | "DWORD32" | "LONG32" | "INT32" | "UINT32" | "QWORD"
-        | "LONGLONG" | "LONG64" | "ULONGLONG" | "DWORD64" | "ULONG64" | "ACCESS_MASK" | "REGSAM")
+        | "BOOL" | "BOOLEAN" | "HRESULT" | "LSTATUS" | "NTSTATUS" | "INT" | "UINT" | "LONG" | "ULONG" | "ULONG32"
+        | "ACCESS_MASK" | "REGSAM" | "LONGLONG" | "ULONGLONG" | "LONG64" | "DWORD64" | "ULONG64" | "INT64" | "UINT64")
         || known.iter().any(|d| d.is_enum && d.name == t)
 }
 
