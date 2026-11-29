@@ -1,3 +1,25 @@
+# Lens 0.6.539 — Fourier
+
+Pointer-difference expressions now recover their signed result type when both operands point to a compatible, known complete object type. CFG merge-value discovery also uses a single reverse block scan for reaching definitions.
+
+- Infer `ptrdiff_t` for compatible pointer subtraction over supported scalar targets.
+- Infer pointer differences for complete enum targets.
+- Infer pointer differences for complete struct and union targets with known layouts.
+- Follow pointer typedef aliases before comparing the target types.
+- Ignore target `const`, `volatile`, and `restrict` qualifiers when checking compatible pointees.
+- Normalize `ptrdiff_t` to the binary's target pointer width in typed pseudocode.
+- Carry recovered pointer-difference types into typed local declarations and return inference.
+- Keep `void *` subtraction unresolved.
+- Keep function-pointer subtraction unresolved.
+- Keep incomplete records and unknown pointee layouts unresolved.
+- Keep differences between incompatible target types unresolved.
+- Scan predecessor statements once in reverse to collect the latest reaching assignments.
+- Reuse the reaching-value map for both convergent copy and constant propagation.
+- Allow unrelated trailing assignments while rejecting values whose source variables are overwritten later.
+- Preserve side-effect, self-reference, and expression-size guards during merge propagation.
+
+GitHub Actions validation and release publication are pending. No local app build or installation is performed.
+
 # Lens 0.6.538 — Fourier
 
 Decompiler dataflow and pointer typing now retain more valid information across control-flow merges while rejecting stale or qualifier-unsafe values.
