@@ -256,17 +256,80 @@ pub fn is_noreturn_name(name: &str) -> bool {
         || short.starts_with("unreachable")
 }
 
-fn propagate_noreturn(functions: &mut BTreeMap<u64, Function>) {
-    loop {
-        let mut changed = false;
-        let known: HashSet<u64> = functions.values().filter(|f| f.noreturn).map(|f| f.start).collect();
-        for f in functions.values_mut() {
-            if !f.noreturn && f.calls.iter().any(|target| known.contains(target)) {
-                f.noreturn = true;
-                changed = true;
+fn function_may_return(
+    function: &Function,
+    insns: &BTreeMap<u64, Insn>,
+    known_noreturn: &HashSet<u64>,
+) -> bool {
+    let block_index: HashMap<u64, usize> = function.blocks.iter().enumerate().map(|(i, block)| (block.start, i)).collect();
+    let Some(&entry) = block_index.get(&function.start) else { return true };
+    let mut pending = vec![entry];
+    let mut visited = HashSet::new();
+    while let Some(index) = pending.pop() {
+        if !visited.insert(index) { continue; }
+        let block = &function.blocks[index];
+        let has_terminal_call = block.insns.iter().filter_map(|address| insns.get(address)).any(|insn| {
+            match insn.flow {
+                Flow::Call => known_noreturn.contains(&insn.target),
+                Flow::IndirectCall => known_noreturn.contains(&insn.mem),
+                _ => false,
+            }
+        });
+        if has_terminal_call { continue; }
+        let last = block.insns.last().and_then(|address| insns.get(address));
+        match last.map(|insn| insn.flow) {
+            Some(Flow::Ret) => return true,
+            Some(Flow::Stop) => continue,
+            Some(Flow::Call) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.target).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            Some(Flow::IndirectCall) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.mem).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            Some(Flow::Jump) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.target).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            Some(Flow::IndirectJump) if block.succs.is_empty() => {
+                let target = last.map(|insn| insn.mem).unwrap_or(0);
+                if !known_noreturn.contains(&target) { return true; }
+            }
+            _ if block.succs.is_empty() => return true,
+            _ => {
+                for (target, _) in &block.succs {
+                    if let Some(&successor) = block_index.get(target) { pending.push(successor); }
+                    else { return true; }
+                }
             }
         }
-        if !changed { break; }
+    }
+    false
+}
+
+fn propagate_noreturn(functions: &mut BTreeMap<u64, Function>, insns: &BTreeMap<u64, Insn>, external_noreturn: &HashSet<u64>) {
+    let mut callers: HashMap<u64, Vec<u64>> = HashMap::new();
+    for function in functions.values() {
+        for &target in &function.calls {
+            callers.entry(target).or_default().push(function.start);
+        }
+    }
+    let mut known = external_noreturn.clone();
+    known.extend(functions.values().filter(|function| function.noreturn).map(|function| function.start));
+    let mut pending: VecDeque<u64> = functions.keys().copied().collect();
+    let mut queued: HashSet<u64> = pending.iter().copied().collect();
+    while let Some(address) = pending.pop_front() {
+        queued.remove(&address);
+        let Some(function) = functions.get(&address) else { continue };
+        if function.noreturn || function_may_return(function, insns, &known) { continue; }
+        if let Some(function) = functions.get_mut(&address) { function.noreturn = true; }
+        known.insert(address);
+        if let Some(parents) = callers.get(&address) {
+            for &parent in parents {
+                if queued.insert(parent) { pending.push_back(parent); }
+            }
+        }
     }
 }
 
@@ -1408,7 +1471,6 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let mut local: BTreeSet<u64> = BTreeSet::new();
             let mut work = vec![fstart];
             let mut calls = vec![];
-            let mut local_noreturn = false;
             let mut leaders: BTreeSet<u64> = BTreeSet::new();
             leaders.insert(fstart);
             while let Some(mut a) = work.pop() {
@@ -1514,7 +1576,6 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                                 callee_name(t, &dec_only).map(|n| is_noreturn_name(&n) || bin.debug_noreturn.iter().any(|p| p == &n)).unwrap_or(false)
                             });
                             if nr {
-                                local_noreturn = true;
                                 break;
                             }
                             a = next;
@@ -1524,7 +1585,6 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                                 if let Some(ix) = import_slot.get(&info.mem) {
                                     calls.push(bin.imports[*ix].slot);
                                     if is_noreturn_name(&bin.imports[*ix].name) {
-                                        local_noreturn = true;
                                         break;
                                     }
                                 }
@@ -1610,12 +1670,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 FuncKind::Normal
             };
             let end = addrs.iter().map(|a| a.saturating_add(insns[a].len as u64)).max().unwrap_or(fstart);
-            // A function whose final decoded instruction is an architectural
-            // stop/trap cannot return to its caller, even when it is stripped
-            // and has no recognizable symbol or prototype.
-            let terminates = addrs.iter().filter_map(|a| insns.get(a).map(|i| (a, i))).max_by_key(|(a, _)| *a)
-                .map(|(_, i)| i.flow == Flow::Stop).unwrap_or(false);
-            let noreturn = terminates || local_noreturn || callee_name(fstart, &dec_only).map(|n| is_noreturn_name(&n) || bin.debug_noreturn.iter().any(|p| p == &n)).unwrap_or(false);
+            let noreturn = callee_name(fstart, &dec_only).map(|n| is_noreturn_name(&n) || bin.debug_noreturn.iter().any(|p| p == &n)).unwrap_or(false);
             calls.sort();
             calls.dedup();
             functions.insert(
@@ -1692,7 +1747,12 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
 
     // ---- cross references ----
     let mut xrefs_to: HashMap<u64, Vec<Xref>> = HashMap::new();
-    propagate_noreturn(&mut functions);
+    let mut external_noreturn: HashSet<u64> = sym_at.iter()
+        .filter_map(|(&address, name)| (is_noreturn_name(name) || bin.debug_noreturn.iter().any(|known| known.as_str() == *name)).then_some(address))
+        .collect();
+    external_noreturn.extend(bin.imports.iter().filter_map(|import|
+        (is_noreturn_name(&import.name) || bin.debug_noreturn.iter().any(|known| known == &import.name)).then_some(import.slot)));
+    propagate_noreturn(&mut functions, &insns, &external_noreturn);
     let mut data_size: HashMap<u64, u8> = HashMap::new();
     let pointer_width = (bin.bitness() / 8) as u8;
     for (address, ty) in &bin.debug_data_types {
@@ -1999,7 +2059,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         v.sort_by_key(|x| x.from);
         v.dedup_by(|a, b| a.from == b.from && a.kind == b.kind);
     }
-    propagate_noreturn(&mut functions);
+    propagate_noreturn(&mut functions, &insns, &external_noreturn);
 
     // ---- names ----
     let mut names: HashMap<u64, (String, NameKind)> = HashMap::new();
@@ -2445,10 +2505,14 @@ mod tests {
     fn propagates_noreturn_through_wrapper_calls() {
         let mut functions = BTreeMap::from([
             (0x1000, Function { start: 0x1000, end: 0x1001, blocks: vec![], insn_count: 1, kind: FuncKind::Normal, noreturn: true, calls: vec![], has_symbol: true, thunk_target: None }),
-            (0x2000, Function { start: 0x2000, end: 0x2001, blocks: vec![], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x1000], has_symbol: true, thunk_target: None }),
-            (0x3000, Function { start: 0x3000, end: 0x3001, blocks: vec![], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x2000], has_symbol: true, thunk_target: None }),
+            (0x2000, Function { start: 0x2000, end: 0x2001, blocks: vec![Block { start: 0x2000, end: 0x2001, insns: vec![0x2000], succs: vec![] }], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x1000], has_symbol: true, thunk_target: None }),
+            (0x3000, Function { start: 0x3000, end: 0x3001, blocks: vec![Block { start: 0x3000, end: 0x3001, insns: vec![0x3000], succs: vec![] }], insn_count: 1, kind: FuncKind::Normal, noreturn: false, calls: vec![0x2000], has_symbol: true, thunk_target: None }),
         ]);
-        propagate_noreturn(&mut functions);
+        let insns = BTreeMap::from([
+            (0x2000, Insn { len: 1, flow: Flow::Call, target: 0x1000, mem: 0, mem_size: 0, imm: 0, is_lea: false, is_write: false }),
+            (0x3000, Insn { len: 1, flow: Flow::Call, target: 0x2000, mem: 0, mem_size: 0, imm: 0, is_lea: false, is_write: false }),
+        ]);
+        propagate_noreturn(&mut functions, &insns, &HashSet::new());
         assert!(functions[&0x2000].noreturn);
         assert!(functions[&0x3000].noreturn);
     }

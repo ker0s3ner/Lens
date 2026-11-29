@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Infer function-level no-return status from reachable CFG exits and known terminal calls, so a conditional abort does not erase a separate normal return path.
 - Render RISC-V signed/unsigned division and remainder as architecture-specific operations, preserving defined divide-by-zero and signed-overflow results instead of inheriting C undefined behavior; RV64 word forms explicitly sign-extend their 32-bit result.
 - Structure jump-table switches whose cases fall through to the next adjacent case block, preserving the original fallthrough behavior.
 - Symbolize `QueryFullProcessImageName` flags as Win32 or native device-path requests in dynamic call arguments.

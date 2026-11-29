@@ -77,6 +77,7 @@
 <li>Treat OpenSSL read/write results as plaintext byte counts or nonpositive results requiring <code>SSL_get_error</code> context; <code>_ex</code> calls retain their BOOL result and note that byte counts use an output parameter.</li>
 <li>Report <code>LoadLibrary</code>/<code>dlopen</code> module handles separately from <code>dlsym</code>/<code>GetProcAddress</code> symbol addresses.</li>
 <li>Interpret <code>LdrLoadDll</code> and <code>LdrGetProcedureAddress</code> returns using NTSTATUS conventions.</li>
+<li>Infer function-level no-return status from reachable CFG exits and known terminal calls, preserving a normal return path when another branch aborts.</li>
 <li>Render RISC-V signed/unsigned divide and remainder operations with their defined divide-by-zero and signed-overflow behavior; RV64 word forms explicitly sign-extend their 32-bit results.</li>
 <li>Preserve raw return values; labels describe documented return conventions and do not prove the resulting system effect.</li>
 <li>The last full weighted parity audit remains 41.8% at 0.6.514; 0.6.515–0.6.529 remain unscored and the 50% target is unverified.</li>
