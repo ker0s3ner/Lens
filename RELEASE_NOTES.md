@@ -59,7 +59,9 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Link import-based malware triage signals to bounded direct-call and import-slot callsites, labeled with their containing function.
 - Navigate from a signal to its disassembly callsite; normalize module-qualified, Mach-O underscore, PE import-thunk, and stdcall-decorated API names.
 - Build the callsite index during background analysis, cap per-import and per-signal results, and explain when no static import callsite resolves.
-- Provisional IDA Pro parity estimate is 49.2% weighted capability coverage; the 50% target remains unmet.
+- Use the AArch64 AAPCS64 v0–v7 register bank for prototype-backed floating-point parameters and returns, with overflow floating-point arguments on the stack. Keep x0–x7 for integer and pointer values.
+- Use v0 for prototype-backed AArch64 floating-point returns and invalidate SIMD registers conservatively across calls because the lifter tracks whole vectors, not preserved low lanes.
+- Provisional IDA Pro parity estimate is 49.3% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 
 # Lens 0.6.553 — Fourier

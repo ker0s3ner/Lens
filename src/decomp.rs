@@ -4491,6 +4491,15 @@ fn decompile_inner(
             }
         });
     }
+    if bin.arch == crate::loader::Arch::Arm64 {
+        ABI.with(|slot| {
+            if let Some(abi) = slot.borrow_mut().as_mut() {
+                if own_proto.as_ref().is_some_and(|proto| generic::float_abi_supports_type(abi.float_abi, &proto.ret)) {
+                    abi.ret = abi.float_args[0];
+                }
+            }
+        });
+    }
     if f.blocks.is_empty() {
         return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }], return_type: None };
     }

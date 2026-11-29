@@ -39,6 +39,7 @@ fn float_abi_type_width(ty: &str) -> Option<u16> {
     let ty = ty.split_whitespace().filter(|part| !matches!(*part, "const" | "volatile" | "restrict")).collect::<Vec<_>>().join(" ");
     if ty.contains('*') { return None; }
     match ty.as_str() {
+        "_Float16" | "__fp16" => Some(16),
         "float" | "_Float32" => Some(32),
         "double" | "_Float64" => Some(64),
         "long double" | "_Float128" => Some(128),
@@ -78,16 +79,28 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
     let (mut integer, mut float) = (0usize, 0usize);
     let mut stack_offset = 0usize;
     let word = usize::from(abi.word_bytes.max(1));
+    let aarch64 = abi.names.get(32).is_some_and(|name| name == "v0");
     params.iter().map(|(ty, _)| {
         let base_ty = ty.trim_start_matches("const ").trim_start_matches("volatile ").trim();
         if base_ty.starts_with("struct ") || base_ty.starts_with("union ") {
             return None; // aggregate flattening requires the imported field layout
         }
         let float_width = float_abi_type_width(ty);
-        if abi.hard_float && matches!(float_width, Some(32 | 64)) && float_abi_supports_type(abi.float_abi, ty) && float < abi.float_args.len() {
-            let reg = abi.float_args[float];
-            float += 1;
-            return Some(TypedArgLocation::Register(reg));
+        if abi.hard_float && matches!(float_width, Some(16 | 32 | 64 | 128)) && float_abi_supports_type(abi.float_abi, ty) {
+            if float < abi.float_args.len() {
+                let reg = abi.float_args[float];
+                float += 1;
+                return Some(TypedArgLocation::Register(reg));
+            }
+            if aarch64 {
+                let width = usize::from(float_width.unwrap_or(64) / 8);
+                let size = width.max(8);
+                let align = if width >= 16 { 16 } else { 8 };
+                stack_offset = stack_offset.saturating_add(align - 1) & !(align - 1);
+                let offset = stack_offset;
+                stack_offset = stack_offset.saturating_add(size);
+                return Some(TypedArgLocation::Stack(offset as i64));
+            }
         }
         // A value wider than XLEN can consume multiple integer registers on
         // RV32 (or a register pair on RV64 for quad). This mapper deliberately
@@ -329,7 +342,9 @@ pub fn abi_for(arch: Arch) -> Abi {
             let mut n: Vec<String> = (0..29).map(|i| format!("x{i}")).collect();
             n.extend(["fp".into(), "lr".into(), "sp".into()]);
             n.extend((0..32).map(|i| format!("v{i}")));
-            (n, 0, 31, (0..8).collect(), (0..=17).collect(), (19..=30).collect())
+            // Vector lanes are invalidated conservatively: Lens tracks whole
+            // registers, while AAPCS64 preserves only the low 64 bits of v8–v15.
+            (n, 0, 31, (0..8).collect(), (0..=17).chain(32..64).collect(), (19..=30).collect())
         }
         Fam::A32 => {
             let mut n: Vec<String> = (0..11).map(|i| format!("r{i}")).collect();
@@ -363,7 +378,22 @@ pub fn abi_for(arch: Arch) -> Abi {
             (n, 0, 15, vec![], vec![0, 1, 8, 9], (2..=7).chain(10..15).collect())
         }
     };
-    Abi { names, word_bytes: (arch.bits() / 8) as u8, ret, integer_ret: ret, sp, args, float_args: vec![], hard_float: false, float_abi: 0, caller_saved: caller, callee_saved: callee, x86: false }
+    let aarch64 = arch == Arch::Arm64;
+    let float_args = if aarch64 { (32..40).collect() } else { vec![] };
+    Abi {
+        names,
+        word_bytes: (arch.bits() / 8) as u8,
+        ret,
+        integer_ret: ret,
+        sp,
+        args,
+        float_args,
+        hard_float: aarch64,
+        float_abi: if aarch64 { 0x6 } else { 0 },
+        caller_saved: caller,
+        callee_saved: callee,
+        x86: false,
+    }
 }
 
 fn parse_imm(s: &str) -> Option<i64> {
