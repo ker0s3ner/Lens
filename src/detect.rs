@@ -4,7 +4,7 @@
 
 use crate::analysis::{Analysis, Flow, FuncKind};
 use crate::loader::{Arch, Binary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallConv {
@@ -72,6 +72,14 @@ pub struct ThreatSignal {
 }
 
 #[derive(Clone, Debug)]
+pub struct BehaviorCallSite {
+    pub signal: String,
+    pub address: u64,
+    pub api: String,
+    pub function: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct Detection {
     /// "Windows GUI program", "macOS app", "Linux program", …
     pub kind: String,
@@ -104,6 +112,57 @@ pub struct Detection {
     pub crypto: Vec<(u64, String, String)>,
     /// Heuristic behavior signals; these are triage hints, not a malware verdict.
     pub threat_signals: Vec<ThreatSignal>,
+    /// Bounded static import callsites that directly support import-based triage signals.
+    pub behavior_call_sites: Vec<BehaviorCallSite>,
+}
+
+fn normalized_api_name(name: &str) -> String {
+    name.rsplit(|character| character == '!' || character == ':')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches("__imp_")
+        .trim_start_matches('_')
+        .split('@')
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+fn behavior_call_sites(an: &Analysis, signals: &[ThreatSignal]) -> Vec<BehaviorCallSite> {
+    let mut sites_by_api = HashMap::<String, Vec<(u64, String, String)>>::new();
+    for (address, instruction) in &an.insns {
+        let target = match instruction.flow {
+            crate::analysis::Flow::Call => instruction.target,
+            crate::analysis::Flow::IndirectCall => instruction.mem,
+            _ => continue,
+        };
+        let Some((api, kind)) = an.names.get(&target) else { continue };
+        if *kind != crate::analysis::NameKind::Import { continue; }
+        let Some(function) = an.function_containing(*address) else { continue };
+        let function_name = an.names.get(&function.start).map(|(name, _)| name.clone())
+            .unwrap_or_else(|| format!("sub_{:X}", function.start));
+        let api = api.trim_start_matches("__imp_").trim_start_matches('_').to_string();
+        let sites = sites_by_api.entry(normalized_api_name(&api)).or_default();
+        if sites.len() < 64 { sites.push((*address, api, function_name)); }
+    }
+
+    let mut result = Vec::new();
+    for signal in signals {
+        let Some(imports) = signal.evidence.strip_prefix("imports:")
+            .and_then(|evidence| evidence.split(';').next()) else { continue };
+        let mut matches = Vec::new();
+        for api in imports.split(',').map(str::trim).filter(|api| !api.is_empty()) {
+            if let Some(sites) = sites_by_api.get(&normalized_api_name(api)) {
+                matches.extend(sites.iter().cloned());
+            }
+        }
+        matches.sort_by_key(|site| site.0);
+        matches.dedup_by_key(|site| site.0);
+        result.extend(matches.into_iter().take(32).map(|(address, api, function)| BehaviorCallSite {
+            signal: signal.name.clone(), address, api, function,
+        }));
+    }
+    result
 }
 
 impl Detection {
@@ -1030,9 +1089,11 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
         unsupported_note,
         crypto,
         threat_signals: vec![],
+        behavior_call_sites: vec![],
         asar: crate::source::find_asar(&bin.path).and_then(|p| crate::source::asar_info(&p)),
     };
     det.threat_signals = threat_signals(&det.capabilities, &det.packers, &det.protections, det.overall_entropy);
+    det.behavior_call_sites = behavior_call_sites(an, &det.threat_signals);
     det.main = find_main(bin, an, &det);
     det.plan = plan(bin, &det);
     det

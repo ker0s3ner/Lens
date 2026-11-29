@@ -56,6 +56,9 @@ Lens now recognizes eBPF ELF objects and brings their instruction flow into the 
 - Validate hexadecimal addresses, alignment, size, and paused-target state before issuing a watchpoint command.
 - Surface target watchpoint-slot and resource errors in the debugger console and stop-event flow.
 - Structure header-tested loops when the preheader ends in a trailing sequence of safe constant induction-variable initializers; earlier setup stays before the loop.
+- Link import-based malware triage signals to bounded direct-call and import-slot callsites, labeled with their containing function.
+- Navigate from a signal to its disassembly callsite; normalize module-qualified, Mach-O underscore, PE import-thunk, and stdcall-decorated API names.
+- Build the callsite index during background analysis, cap per-import and per-signal results, and explain when no static import callsite resolves.
 - Provisional IDA Pro parity estimate is 49.2% weighted capability coverage; the 50% target remains unmet.
 - GitHub Actions builds the release artifact; no local app build or installation is performed.
 

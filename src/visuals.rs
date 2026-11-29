@@ -527,6 +527,26 @@ impl LensApp {
                                         pill(ui, &format!("{label}  {}", signal.name), color, p.panel_alt);
                                         ui.label(RichText::new(&signal.evidence).small().color(p.muted));
                                     });
+                                    let signal_sites = det.behavior_call_sites.iter().filter(|site| site.signal == signal.name).collect::<Vec<_>>();
+                                    if !signal_sites.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("Static call sites:").small().color(p.faint));
+                                            for site in signal_sites.iter().take(3) {
+                                                if ui.small_button(format!("{} · {} · {:X}", site.api, site.function, site.address))
+                                                    .on_hover_text("Open this statically resolved imported API call in disassembly")
+                                                    .clicked()
+                                                {
+                                                    acts.push(Action::Goto(site.address));
+                                                    acts.push(Action::SetView(View::Text));
+                                                }
+                                            }
+                                            if signal_sites.len() > 3 {
+                                                ui.label(RichText::new("More callsites omitted (bounded list)").small().color(p.muted));
+                                            }
+                                        });
+                                    } else if signal.evidence.starts_with("imports:") {
+                                        ui.label(RichText::new("No statically resolved import callsite; dynamically resolved APIs may not appear here.").small().color(p.faint));
+                                    }
                                 }
                             });
                         }
