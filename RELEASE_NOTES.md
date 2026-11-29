@@ -1,6 +1,6 @@
 # Lens 0.6.529 — Fourier
 
-- Recover Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables with PC-relative ADR/ADD/SUB or literal-pool bases; validate absolute and signed-relative entries and normalize the Thumb mode bit before code checks.
+- Recover Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables with PC-relative ADR/ADD/SUB, literal-pool, or `movw`/`movt` bases; validate absolute and signed-relative entries and normalize the Thumb mode bit before code checks.
 - The native Linux debugger now captures AArch64 general registers and reads up to 128 bytes from paused targets for both local-child tracing and isolated process attach; x86_64 retains the same register and memory views.
 - Preserve RISC-V `fmin`/`fmax` and Zfa `fminm`/`fmaxm` as explicit pseudocode calls, retaining their distinct NaN behavior and the architectural `-0.0 < +0.0` rule instead of approximating them with comparison ternaries.
 - Preserve single- and double-precision PowerPC and RISC-V `fmadd`, `fmsub`, `fnmadd`, and `fnmsub` instructions as fused `fmaf()`/`fma()` expressions in pseudocode, including addend and result negation, instead of implying a separately rounded multiply and add/subtract.

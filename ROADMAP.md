@@ -273,7 +273,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - 0.6.529 candidate: PDB prototype extraction now balances nested callback signatures instead of splitting at an inner function-type arrow.
 - 0.6.529 candidate: Thumb TBB/TBH recovery now resolves table bases loaded into registers by ADR and PC-relative ADD/SUB instructions.
 - 0.6.529 candidate: Thumb TBB/TBH table bases loaded from PC-relative literal pools are resolved with target-endian reads.
-- 0.6.529 candidate: Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables now resolve absolute or signed-relative entries with PC-derived ADR/ADD/SUB and literal-pool bases; loaded Thumb mode bits are cleared before validating code addresses.
+- 0.6.529 candidate: Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables now resolve absolute or signed-relative entries with PC-derived ADR/ADD/SUB, literal-pool, and `movw`/`movt` bases; loaded Thumb mode bits are cleared before validating code addresses.
 - 0.6.529 candidate: x86/x64 indirect jump tables now resolve scaled-index memory forms with RIP-relative LEA or immediate-MOV base setup.
 - 0.6.529 candidate: x86/x64 indirect tail jumps now resolve targets built by bounded register MOV/LEA chains within the terminal basic block and add those known function/import edges to caller and xref data.
 - 0.6.529 candidate: ARM64 indirect tail jumps now resolve bounded ADR/ADRP plus immediate ADD/SUB chains, validating targets against known functions, executable symbols, and import slots.

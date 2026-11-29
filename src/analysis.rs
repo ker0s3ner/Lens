@@ -754,12 +754,18 @@ fn arm_thumb_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, 
         let count = bound.unwrap_or(256).clamp(2, 1024) as usize;
         let base_register = raw_ops.split('[').nth(1).and_then(|s| s.split(',').next()).unwrap_or("").trim();
         let mut table = None;
+        let mut movt_high = None;
         for (&addr, _) in insns.range(..at).rev().take(24) {
             let Some(prev) = crate::multiarch::one(bin, addr) else { continue };
             let operands = prev.ops.to_ascii_lowercase().split(", ").map(str::to_owned).collect::<Vec<_>>();
             if operands.first().is_none_or(|dst| dst.trim() != base_register) { continue; }
             if matches!(prev.mnemonic.as_str(), "adr" | "adr.w") && operands.len() >= 2 {
                 table = operands[1].trim().trim_start_matches('#').strip_prefix("0x").and_then(|v| u64::from_str_radix(v, 16).ok()).or_else(|| operands[1].trim().trim_start_matches('#').parse().ok());
+            } else if prev.mnemonic == "movt" && operands.len() >= 2 {
+                movt_high = parse(&operands[1]).map(|value| (value & 0xffff) << 16);
+                continue;
+            } else if prev.mnemonic == "movw" && operands.len() >= 2 {
+                table = parse(&operands[1]).map(|value| movt_high.unwrap_or(0) | (value & 0xffff));
             } else if matches!(prev.mnemonic.as_str(), "add" | "sub") && operands.len() >= 3 && operands[1].trim() == "pc" {
                 if let Some(immediate) = parse(&operands[2]) {
                     let pc = addr.saturating_add(4) & !3;
