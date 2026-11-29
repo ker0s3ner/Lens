@@ -1530,6 +1530,24 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let v = dc.g_val(st, o(1), None);
             set(dc, st, 0, Ex::Un("~", Box::new(v)));
         }
+        (Fam::Rv, "c.not" | "c.neg") if !ops.is_empty() => {
+            let value = dc.g_val(st, o(0), None);
+            let result = if base_mn == "c.not" { Ex::Un("~", Box::new(value)) } else { bin("-", Ex::Num(0), value) };
+            set(dc, st, 0, result);
+        }
+        (Fam::Rv, "c.zext.b" | "c.zext.h" | "c.zext.w" | "c.sext.b" | "c.sext.h" | "c.sext.w") if !ops.is_empty() => {
+            let value = dc.g_val(st, o(0), None);
+            let result = match base_mn {
+                "c.zext.b" => bin("&", value, Ex::Num(0xff)),
+                "c.zext.h" => bin("&", value, Ex::Num(0xffff)),
+                "c.zext.w" => bin("&", value, Ex::Num(0xffff_ffff)),
+                "c.sext.b" => Ex::Cast("int8_t", Box::new(value)),
+                "c.sext.h" => Ex::Cast("int16_t", Box::new(value)),
+                "c.sext.w" => Ex::Cast("int32_t", Box::new(value)),
+                _ => unreachable!("compressed extension mnemonics were matched above"),
+            };
+            set(dc, st, 0, result);
+        }
         (Fam::A32, "rbit") if ops.len() >= 2 => {
             let value = dc.g_val(st, o(1), None);
             set(dc, st, 0, Ex::Call(Box::new(var("bit_reverse")), vec![value]));
@@ -1688,6 +1706,14 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let right = dc.g_val(st, o(2), None);
             let result = rv_word_arithmetic("*", left, right);
             set(dc, st, 0, result);
+        }
+        (Fam::Rv, "c.mul") if ops.len() >= 2 => {
+            let (left, right) = if ops.len() >= 3 {
+                (dc.g_val(st, o(1), None), dc.g_val(st, o(2), None))
+            } else {
+                (dc.g_val(st, o(0), None), dc.g_val(st, o(1), None))
+            };
+            set(dc, st, 0, bin("*", left, right));
         }
         (Fam::A64 | Fam::A32 | Fam::Mips | Fam::Rv, "mul" | "dmul") | (Fam::Ppc, "mullw" | "mulld" | "mulli") | (Fam::M68k, "mulu" | "muls") => arith(dc, st, "*", fm == Fam::M68k),
         (Fam::Rv, "mulh" | "mulhu" | "mulhsu") if ops.len() >= 3 => {

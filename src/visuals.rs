@@ -17,6 +17,7 @@ const CALL_GRAPH_MAX_NEIGHBORS: usize = 24;
 const CALL_GRAPH_MAX_EDGES: usize = 2048;
 const CALL_GRAPH_MAX_CALLEE_TARGETS: usize = CALL_GRAPH_MAX_NEIGHBORS * 8;
 const CALL_GRAPH_MAX_SWITCH_TABLES_PER_FUNCTION: usize = 128;
+const CALL_GRAPH_MAX_SYMBOL_BYTES: usize = 4096;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -842,12 +843,6 @@ impl LensApp {
         }
         if !vis.cg_pan.x.is_finite() || !vis.cg_pan.y.is_finite() { vis.cg_pan = Vec2::ZERO; }
         let z = vis.cg_zoom;
-        // Dense call graphs are commonly zoomed out to inspect their shape;
-        // reduce curve tessellation both with zoom and edge count so a graph
-        // at the edge cap does not multiply thousands of edges into many line
-        // segments on every frame.
-        let curve_steps = if edges.len() > 1024 { 2 } else if edges.len() > 512 { 3 }
-            else if z < 0.55 { 2 } else if z < 0.9 { 4 } else { 6 };
         let origin = area.center() + vis.cg_pan;
         let (nw, nh) = (214.0f32, 40.0f32);
         let rect_of = |n: &CNode| Rect::from_min_size(origin + vec2(n.layer as f32 * 280.0 - nw / 2.0, n.y - nh / 2.0) * z, vec2(nw, nh) * z);
@@ -874,26 +869,16 @@ impl LensApp {
             let bounds = Rect::from_two_pos(s, e).union(Rect::from_two_pos(c1, c2));
             if !bounds.intersects(edge_view) { continue; }
             let edge_stroke = Stroke::new(if hot { 2.0 } else { 1.2 }, col);
-            let mut previous = s;
-            for i in 1..=curve_steps {
-                let t = i as f32 / curve_steps as f32;
-                let u = 1.0 - t;
-                let point = pos2(
-                    u * u * u * s.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * e.x,
-                    u * u * u * s.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * e.y,
-                );
-                painter.line_segment([previous, point], edge_stroke);
-                previous = point;
-            }
+            painter.add(egui::Shape::CubicBezier(egui::epaint::CubicBezierShape::from_points_stroke(
+                [s, c1, c2, e], false, Color32::TRANSPARENT, edge_stroke,
+            )));
             let tangent = e - c2;
             let dir = if tangent.length_sq() > f32::EPSILON { tangent.normalized() } else { vec2(1.0, 0.0) };
             let sz = 7.0 * z.max(0.6);
             let nrm = vec2(-dir.y, dir.x);
             let tip_a = e - dir * sz + nrm * sz * 0.5;
             let tip_b = e - dir * sz - nrm * sz * 0.5;
-            painter.line_segment([e, tip_a], edge_stroke);
-            painter.line_segment([tip_a, tip_b], edge_stroke);
-            painter.line_segment([tip_b, e], edge_stroke);
+            painter.add(egui::Shape::convex_polygon(vec![e, tip_a, tip_b], col, Stroke::NONE));
         }
         // nodes
         let mut goto = None;
@@ -905,11 +890,15 @@ impl LensApp {
             let is_import = n.import;
             let border = if n.layer == 0 { p.accent } else if is_import { p.import_name } else { p.block_border };
             painter.rect(r, 8.0 * z, if n.layer == 0 { p.accent_soft } else { p.block_bg }, Stroke::new(if n.layer == 0 || hovered == Some(i) { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
-            let fcol = if is_import { p.import_name } else { p.func_name };
-            let name = trunc(&n.name, 27);
-            painter.text(r.left_top() + vec2(9.0, 6.0) * z, Align2::LEFT_TOP, name, FontId::monospace(12.5 * z), fcol);
-            painter.text(r.left_bottom() + vec2(9.0, -5.0) * z, Align2::LEFT_BOTTOM, &n.sub, FontId::proportional(10.5 * z), p.muted);
-            if n.noreturn {
+            if z >= 0.5 {
+                let fcol = if is_import { p.import_name } else { p.func_name };
+                let name = trunc(&n.name, 27);
+                painter.text(r.left_top() + vec2(9.0, 6.0) * z, Align2::LEFT_TOP, name, FontId::monospace(12.5 * z), fcol);
+            }
+            if z >= 0.75 {
+                painter.text(r.left_bottom() + vec2(9.0, -5.0) * z, Align2::LEFT_BOTTOM, &n.sub, FontId::proportional(10.5 * z), p.muted);
+            }
+            if z >= 0.75 && n.noreturn {
                 painter.text(r.right_top() + vec2(-8.0, 6.0) * z, Align2::RIGHT_TOP, "no return", FontId::proportional(9.5 * z), p.edge_not);
             }
         }
@@ -1079,11 +1068,13 @@ impl LensApp {
 // ------------------------------------------------------------------ helpers
 
 fn trunc(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>())
+    let mut chars = s.chars();
+    let mut prefix: String = chars.by_ref().take(n).collect();
+    if chars.next().is_some() {
+        prefix.pop();
+        prefix.push('…');
     }
+    prefix
 }
 
 fn format_unix(t: u64) -> String {
@@ -1192,6 +1183,18 @@ pub struct CNode {
     pub noreturn: bool,
 }
 
+fn callgraph_symbol(l: &Loaded, address: u64) -> String {
+    l.name(address).map(|name| {
+        // Demanglers and UI text layout should not process unbounded symbol
+        // payloads from malformed or adversarial binaries.
+        if name.len() > CALL_GRAPH_MAX_SYMBOL_BYTES {
+            trunc(name, 96)
+        } else {
+            trunc(&display_symbol(name), 96)
+        }
+    }).unwrap_or_else(|| format!("{address:X}"))
+}
+
 fn callees_of(l: &Loaded, f: u64) -> (Vec<u64>, bool) {
     let Some(func) = l.an.functions.get(&f) else { return (vec![], false) };
     if func.kind == FuncKind::Import {
@@ -1248,7 +1251,7 @@ pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Ve
     let mut callers_cache: HashMap<u64, (Vec<u64>, bool)> = HashMap::with_capacity(CALL_GRAPH_MAX_NODES);
     let mk = |addr: u64, layer: i32| -> CNode {
         let f = l.an.functions.get(&addr);
-        let name = l.name(addr).map(display_symbol).unwrap_or_else(|| format!("{addr:X}"));
+        let name = callgraph_symbol(l, addr);
         let import = f.map(|f| f.kind == FuncKind::Import).unwrap_or(true);
         let mut sub = match f {
             Some(f) if f.kind == FuncKind::Normal => format!("{:X} · {} bytes · {} blocks", addr, f.size(), f.blocks.len()),
@@ -1256,9 +1259,10 @@ pub fn build_callgraph(l: &Loaded, center: u64, depth: usize) -> (Vec<CNode>, Ve
             None => "imported function".to_string(),
         };
         if let Some(target) = f.and_then(|f| f.thunk_target) {
-            let target_name = l.name(target).map(display_symbol).unwrap_or_else(|| format!("{:X}", target));
+            let target_name = callgraph_symbol(l, target);
             sub.push_str(&format!(" · thunk → {target_name}"));
         }
+        sub = trunc(&sub, 192);
         CNode { addr, layer, y: 0.0, name, sub, import, noreturn: f.map(|f| f.noreturn).unwrap_or(false) }
     };
     let mut nodes = Vec::with_capacity(CALL_GRAPH_MAX_NODES);

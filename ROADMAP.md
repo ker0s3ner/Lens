@@ -1,6 +1,6 @@
 # Roadmap: getting Lens as close to IDA Pro as possible
 
-Published update: **Lens 0.6.530 — Fourier** expands compressed RISC-V lifting and CSR visibility, PowerPC record-form condition tracking, MIPS HI/LO value flow, and PDB pointer-to-array recovery. GitHub unit, smoke-corpus, golden-analysis, tag/version, Apple Silicon packaging, and release-upload gates passed. The latest provisional parity estimate is 44.2% from the 0.6.529 source review; 0.6.530 has not been re-audited and the 50% goal remains unmet.
+Published update: **Lens 0.6.530 — Fourier** expands compressed RISC-V lifting and CSR visibility, PowerPC record-form condition tracking, MIPS HI/LO value flow, and PDB pointer-to-array recovery. Candidate **0.6.531 — Fourier** adds compressed RISC-V Zcb operations and reduces call-graph rendering work while bounding labels from binary symbols. The latest provisional parity estimate is 44.2% from the 0.6.529 source review; 0.6.530 and 0.6.531 have not been re-audited and the 50% goal remains unmet.
 
 DWARF typedef records now import their names and target sizes into the Types database, including fixed array aliases. Array size and element alignment resolve through alias chains so fields using a debug typedef retain navigable layouts.
 

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.531 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">GitHub candidate · release build pending</p><h1>0.6.531 — Fourier</h1><p class="lead">Compressed RISC-V Zcb decompilation and safer, lighter call-graph rendering.</p>
+<ul>
+<li>Lift compressed RISC-V <code>c.not</code> and <code>c.neg</code> from the destination's existing value.</li>
+<li>Lift Zcb <code>c.zext.b</code>, <code>c.zext.h</code>, and <code>c.zext.w</code> with explicit width masks.</li>
+<li>Lift Zcb <code>c.sext.b</code>, <code>c.sext.h</code>, and <code>c.sext.w</code> with signed casts.</li>
+<li>Lift compressed <code>c.mul</code> with both two-operand alias and explicit three-operand disassembly forms.</li>
+<li>Bound call-graph symbol demangling at 4 KiB and node labels at 96 characters.</li>
+<li>Bound thunk target labels and graph subtitles before UI text shaping.</li>
+<li>Make shared string truncation stop after reading only the visible prefix.</li>
+<li>Submit each visible call-graph curve as one cubic shape instead of several line segments.</li>
+<li>Paint arrowheads as one filled triangle rather than three line segments.</li>
+<li>Skip unreadable node labels below 0.5× graph zoom.</li>
+<li>Skip subtitles and no-return text below 0.75× zoom.</li>
+</ul>
+<p class="note">The 50% IDA Pro parity goal remains unmet. The 44.2% provisional source estimate is from 0.6.529; 0.6.530 and this candidate have not been re-audited. No local build or installation is performed.</p>
+<p><a href="releases.html">Back to all releases</a></p></main></body></html>
