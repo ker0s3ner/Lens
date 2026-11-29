@@ -28,6 +28,14 @@ fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
     const MAX_DEPTH: usize = 4;
     const MAX_CALLEES_PER_FUNCTION: usize = 8;
     const MAX_INSTRUCTIONS: usize = 256;
+    const MAX_CACHED_DIRECT_CALLEES: usize = 64;
+
+    fn add_summary(l: &Loaded, address: u64, return_type: &str, summaries: &mut HashMap<String, String>) {
+        if return_type == "void" { return; }
+        let name = l.name(address).map(display_symbol).unwrap_or_else(|| format!("sub_{address:X}"));
+        let name = name.trim_start_matches("__imp_").trim_start_matches('_').to_string();
+        if !name.is_empty() { summaries.insert(name, return_type.to_string()); }
+    }
 
     fn visit(
         l: &Loaded,
@@ -38,8 +46,11 @@ fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
     ) {
         if depth > MAX_DEPTH || seen.len() >= MAX_FUNCTIONS || seen.contains(&address) { return; }
         let Some(function) = l.an.functions.get(&address) else { return };
-        if function.insn_count > MAX_INSTRUCTIONS { return; }
         seen.insert(address);
+        if function.insn_count > MAX_INSTRUCTIONS {
+            if l.pseudo.get(&address).and_then(|d| d.return_type.as_ref()).is_some() { order.push(address); }
+            return;
+        }
         for target in function.calls.iter().take(MAX_CALLEES_PER_FUNCTION) {
             visit(l, *target, depth + 1, seen, order);
             if seen.len() >= MAX_FUNCTIONS { break; }
@@ -57,6 +68,13 @@ fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
     }
 
     let mut summaries = HashMap::new();
+    if let Some(function) = l.an.functions.get(&root) {
+        for target in function.calls.iter().take(MAX_CACHED_DIRECT_CALLEES) {
+            if let Some(return_type) = l.pseudo.get(target).and_then(|d| d.return_type.as_deref()) {
+                add_summary(l, *target, return_type, &mut summaries);
+            }
+        }
+    }
     for address in order {
         let Some(function) = l.an.functions.get(&address) else { continue };
         let Some(return_type) = l.pseudo.get(&address).and_then(|d| d.return_type.clone()).or_else(|| {
@@ -66,10 +84,7 @@ fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
                 &l.ann.var_types, &summaries,
             ))).ok().and_then(|decompiled| decompiled.return_type)
         }) else { continue };
-        if return_type == "void" { continue; }
-        let name = l.name(address).map(display_symbol).unwrap_or_else(|| format!("sub_{address:X}"));
-        let name = name.trim_start_matches("__imp_").trim_start_matches('_').to_string();
-        if !name.is_empty() { summaries.insert(name, return_type); }
+        add_summary(l, address, &return_type, &mut summaries);
     }
     summaries
 }
