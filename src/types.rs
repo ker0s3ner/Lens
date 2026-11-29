@@ -497,7 +497,7 @@ pub fn field_names(structs: &[StructDef], applied: &[(u64, String)]) -> Vec<(u64
     for (addr, sname) in applied {
         if let Some(s) = structs.iter().find(|s| &s.name == sname) {
             if s.is_enum { continue; }
-            out.extend(flatten_fields(structs, s).into_iter().map(|f| (addr.saturating_add(f.off as u64), format!("{}.{}", s.name, f.name))));
+            out.extend(flatten_fields(structs, s).into_iter().filter(|f| !f.name.is_empty()).map(|f| (addr.saturating_add(f.off as u64), format!("{}.{}", s.name, f.name))));
         }
     }
     out
@@ -519,7 +519,9 @@ fn append_fields(
     stack.push(def.name.clone());
     for field in &def.fields {
         let Some(offset) = base.checked_add(field.off) else { continue };
-        let path = if prefix.is_empty() { field.name.clone() } else { format!("{prefix}.{}", field.name) };
+        let path = if field.name.is_empty() { String::new() }
+            else if prefix.is_empty() { field.name.clone() }
+            else { format!("{prefix}.{}", field.name) };
         let mut flat = field.clone();
         flat.off = offset;
         flat.name = path.clone();

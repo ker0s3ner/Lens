@@ -304,7 +304,7 @@ impl LensApp {
                         ui.label(RichText::new(format!("+{:X}", f.off)).monospace().color(p.func_name));
                         let field_type = f.bit_width.map(|w| format!("{} :{}", f.ty, w)).unwrap_or_else(|| f.ty.clone());
                         ui.label(RichText::new(field_type).monospace().color(p.keyword));
-                        ui.label(RichText::new(&f.name).monospace());
+                        ui.label(RichText::new(if f.name.is_empty() { "<unnamed>" } else { &f.name }).monospace());
                         ui.end_row();
                     }
                 });
@@ -332,15 +332,20 @@ impl LensApp {
                         egui::Grid::new(("vals", i)).num_columns(3).spacing([14.0, 2.0]).show(ui, |ui| {
                             for f in types::flatten_fields(structs, s) {
                                 let field_addr = a.saturating_add(f.off as u64);
-                                if ui.small_button(RichText::new(&f.name).monospace()).on_hover_text(format!("Select field at {field_addr:X}")).clicked() {
-                                    field_goto = Some(field_addr);
-                                }
-                                if let Some(refs) = xrefs_to.get(&field_addr).filter(|refs| !refs.is_empty()) {
-                                    if ui.small_button(RichText::new(format!("×{}", refs.len())).color(p.xref)).on_hover_text("Show incoming xrefs").clicked() {
-                                        field_xrefs = Some(field_addr);
-                                    }
-                                } else {
+                                if f.name.is_empty() {
+                                    ui.label("<unnamed>");
                                     ui.label("");
+                                } else {
+                                    if ui.small_button(RichText::new(&f.name).monospace()).on_hover_text(format!("Select field at {field_addr:X}")).clicked() {
+                                        field_goto = Some(field_addr);
+                                    }
+                                    if let Some(refs) = xrefs_to.get(&field_addr).filter(|refs| !refs.is_empty()) {
+                                        if ui.small_button(RichText::new(format!("×{}", refs.len())).color(p.xref)).on_hover_text("Show incoming xrefs").clicked() {
+                                            field_xrefs = Some(field_addr);
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
                                 }
                                 let field_type = f.bit_width.map(|w| format!("{} :{}", f.ty, w)).unwrap_or_else(|| f.ty.clone());
                                 ui.label(RichText::new(field_type).monospace().color(p.keyword));
