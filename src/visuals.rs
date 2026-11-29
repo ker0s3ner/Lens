@@ -20,6 +20,60 @@ const CALL_GRAPH_MAX_SWITCH_TABLES_PER_FUNCTION: usize = 128;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Collect a small post-order slice of the callee graph so return types can
+/// flow through short call chains without requiring the analyst to open each
+/// callee first. Bounds keep first-render work predictable on large programs.
+fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
+    const MAX_FUNCTIONS: usize = 12;
+    const MAX_DEPTH: usize = 4;
+    const MAX_CALLEES_PER_FUNCTION: usize = 8;
+    const MAX_INSTRUCTIONS: usize = 256;
+
+    fn visit(
+        l: &Loaded,
+        address: u64,
+        depth: usize,
+        seen: &mut HashSet<u64>,
+        order: &mut Vec<u64>,
+    ) {
+        if depth > MAX_DEPTH || seen.len() >= MAX_FUNCTIONS || seen.contains(&address) { return; }
+        let Some(function) = l.an.functions.get(&address) else { return };
+        if function.insn_count > MAX_INSTRUCTIONS { return; }
+        seen.insert(address);
+        for target in function.calls.iter().take(MAX_CALLEES_PER_FUNCTION) {
+            visit(l, *target, depth + 1, seen, order);
+            if seen.len() >= MAX_FUNCTIONS { break; }
+        }
+        order.push(address);
+    }
+
+    let mut seen = HashSet::new();
+    let mut order = Vec::new();
+    if let Some(function) = l.an.functions.get(&root) {
+        for target in function.calls.iter().take(MAX_CALLEES_PER_FUNCTION) {
+            visit(l, *target, 1, &mut seen, &mut order);
+            if seen.len() >= MAX_FUNCTIONS { break; }
+        }
+    }
+
+    let mut summaries = HashMap::new();
+    for address in order {
+        let Some(function) = l.an.functions.get(&address) else { continue };
+        let Some(return_type) = l.pseudo.get(&address).and_then(|d| d.return_type.clone()).or_else(|| {
+            let note = format!("{}  ·  {}", l.det.compiler(), l.det.conv.label());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_return_summaries(
+                &l.bin, &l.an, &l.names, function, l.det.conv, &note, &l.ann.structs,
+                &l.ann.var_types, &summaries,
+            ))).ok().and_then(|decompiled| decompiled.return_type)
+        }) else { continue };
+        if return_type == "void" { continue; }
+        let name = l.name(address).map(display_symbol).unwrap_or_else(|| format!("sub_{address:X}"));
+        let name = name.trim_start_matches("__imp_").trim_start_matches('_').to_string();
+        if !name.is_empty() { summaries.insert(name, return_type); }
+    }
+    summaries
+}
+
 #[derive(Default)]
 pub struct VisState {
     pub cg_pan: Vec2,
@@ -501,17 +555,7 @@ impl LensApp {
         }
         let f = l.an.functions.get(&fs)?.clone();
         let note = format!("{}  ·  {}", l.det.compiler(), l.det.conv.label());
-        // Reuse summaries from callees the analyst has already opened. This
-        // keeps the first pseudocode render bounded and avoids recursive
-        // decompilation of call graphs.
-        let mut return_summaries = HashMap::new();
-        for target in f.calls.iter().take(64) {
-            let Some(return_type) = l.pseudo.get(target).and_then(|d| d.return_type.as_ref()) else { continue };
-            if return_type == "void" { continue; }
-            let name = l.name(*target).map(display_symbol).unwrap_or_else(|| format!("sub_{target:X}"));
-            let name = name.trim_start_matches("__imp_").trim_start_matches('_').to_string();
-            if !name.is_empty() { return_summaries.insert(name, return_type.clone()); }
-        }
+        let return_summaries = nearby_return_summaries(l, fs);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_return_summaries(
             &l.bin, &l.an, &l.names, &f, l.det.conv, &note, &l.ann.structs, &l.ann.var_types, &return_summaries,
         )));

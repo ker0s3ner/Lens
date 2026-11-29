@@ -28,7 +28,7 @@
 - Parse Windows `wchar_t` as 16-bit and ELF/Mach-O `wchar_t` as 32-bit, retaining the target width through nested and aliased layouts.
 - Resolve ARM32 and Thumb indirect tail jumps through bounded MOV/MOVW/MOVT, ADR, PC-relative ADD/SUB, and literal-pool address setup when the target matches a known function or import.
 - Follow ARM-state inline `add pc, pc, index, lsl #2` branch-table stubs to validated case destinations instead of exposing each branch instruction as a separate switch case.
-- Reuse explicit or inferred return types from already-decompiled direct callees when typing calls in the current function; unknown architecture-width fallbacks are not propagated, and cached callers refresh when a new summary appears.
+- Reuse explicit or inferred return types across short call chains during pseudocode generation, with limits on depth, function count, and function size; unknown architecture-width fallbacks are not propagated.
 - Resolve ARM32 indexed `ldr pc` table bases materialized by ADR, PC-relative ADD/SUB, PC-relative literal loads, or paired `movw`/`movt` constants.
 - Resolve Thumb `TBB`/`TBH` table bases built by `movw`/`movt`; retain the existing ADR, PC-relative arithmetic, and literal-pool paths.
 - Recover Thumb-2 `ldr pc, [base, index, lsl #2]` switch tables with PC-relative ADR/ADD/SUB, literal-pool, or `movw`/`movt` bases; validate absolute and signed-relative entries and normalize the Thumb mode bit before code checks.
