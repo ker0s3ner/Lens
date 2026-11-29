@@ -221,6 +221,126 @@ pub fn eh_frame(bin: &Binary) -> Vec<u64> {
     out
 }
 
+/// Parse DWARF `.debug_frame` CIE/FDE records and return executable function starts.
+/// Unlike `.eh_frame`, FDE CIE references are section offsets and addresses use the
+/// target address width rather than DW_EH_PE encodings.
+pub fn debug_frame(blob: &[u8], bin: &Binary) -> Vec<u64> {
+    fn fixed(d: &[u8], p: usize, width: usize, big_endian: bool) -> Option<u64> {
+        let bytes = d.get(p..p.checked_add(width)?)?;
+        Some(match (width, big_endian) {
+            (1, _) => bytes[0] as u64,
+            (2, false) => u16::from_le_bytes(bytes.try_into().ok()?) as u64,
+            (2, true) => u16::from_be_bytes(bytes.try_into().ok()?) as u64,
+            (4, false) => u32::from_le_bytes(bytes.try_into().ok()?) as u64,
+            (4, true) => u32::from_be_bytes(bytes.try_into().ok()?) as u64,
+            (8, false) => u64::from_le_bytes(bytes.try_into().ok()?),
+            (8, true) => u64::from_be_bytes(bytes.try_into().ok()?),
+            _ => return None,
+        })
+    }
+
+    let mut cies: std::collections::HashMap<usize, usize> = Default::default();
+    let mut starts = Vec::new();
+    let mut pos = 0usize;
+    let mut records = 0usize;
+    while pos.checked_add(4).is_some_and(|end| end <= blob.len()) && records < 1_000_000 {
+        records += 1;
+        let Some(length32) = fixed(blob, pos, 4, bin.big_endian) else { break };
+        if length32 == 0 {
+            pos += 4;
+            continue;
+        }
+        let (prefix, length, id_width) = if length32 == u32::MAX as u64 {
+            let Some(length64) = fixed(blob, pos + 4, 8, bin.big_endian) else { break };
+            (12usize, length64, 8usize)
+        } else {
+            (4usize, length32, 4usize)
+        };
+        let Some(body) = pos.checked_add(prefix) else { break };
+        let Ok(length) = usize::try_from(length) else { break };
+        let Some(end) = body.checked_add(length) else { break };
+        if end > blob.len() || length < id_width {
+            break;
+        }
+        let Some(identifier) = fixed(blob, body, id_width, bin.big_endian) else { break };
+        let cie_marker = if id_width == 8 { u64::MAX } else { u32::MAX as u64 };
+        if identifier == cie_marker {
+            let mut cursor = body + id_width;
+            let Some(&version) = blob.get(cursor).filter(|_| cursor < end) else { break };
+            cursor += 1;
+            let augmentation_start = cursor;
+            while cursor < end && blob[cursor] != 0 {
+                cursor += 1;
+            }
+            if cursor >= end {
+                break;
+            }
+            let augmented = blob[augmentation_start] == b'z';
+            cursor += 1;
+            let address_width = if version >= 4 {
+                let Some(&width) = blob.get(cursor).filter(|_| cursor < end) else { break };
+                cursor += 1;
+                let Some(&segment_width) = blob.get(cursor).filter(|_| cursor < end) else { break };
+                cursor += 1;
+                if segment_width != 0 {
+                    pos = end;
+                    continue;
+                }
+                width as usize
+            } else {
+                (bin.bitness() / 8) as usize
+            };
+            if !matches!(address_width, 4 | 8) {
+                pos = end;
+                continue;
+            }
+            if uleb(&blob[..end], &mut cursor).is_none()
+                || sleb(&blob[..end], &mut cursor).is_none()
+            {
+                pos = end;
+                continue;
+            }
+            let return_register = if version == 1 {
+                cursor = cursor.saturating_add(1);
+                cursor <= end
+            } else {
+                uleb(&blob[..end], &mut cursor).is_some()
+            };
+            if !return_register {
+                pos = end;
+                continue;
+            }
+            if augmented {
+                let Some(extra) = uleb(&blob[..end], &mut cursor).and_then(|n| usize::try_from(n).ok()) else {
+                    pos = end;
+                    continue;
+                };
+                let Some(next) = cursor.checked_add(extra) else { pos = end; continue };
+                if next > end { pos = end; continue; }
+            }
+            cies.insert(pos, address_width);
+        } else if let Ok(cie_offset) = usize::try_from(identifier) {
+            if let Some(&address_width) = cies.get(&cie_offset) {
+                let address_pos = body + id_width;
+                if let Some(range_pos) = address_pos.checked_add(address_width) {
+                    if let (Some(start), Some(range)) = (
+                        fixed(&blob[..end], address_pos, address_width, bin.big_endian),
+                        fixed(&blob[..end], range_pos, address_width, bin.big_endian),
+                    ) {
+                        if start != 0 && range != 0 && bin.is_exec(start) {
+                            starts.push(start);
+                        }
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
 fn uleb_bounded(d: &[u8], p: &mut usize, end: usize) -> Option<u64> {
     if *p > end { return None; }
     let start = *p;

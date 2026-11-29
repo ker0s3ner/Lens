@@ -387,7 +387,6 @@ pub fn load(path: &str) -> Result<Binary, String> {
     match Object::parse(&bytes) {
         Ok(Object::Elf(elf)) => {
             load_elf(&mut bin, &elf, &bytes);
-            bin.func_hints = crate::hints::eh_frame(&bin);
         }
         Ok(Object::PE(pe)) => {
             load_pe(&mut bin, &pe, &bytes);
@@ -627,6 +626,28 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
     }
     bin.imports.sort_by_key(|i| i.slot);
     bin.imports.dedup_by_key(|i| i.slot);
+    if !relocatable {
+        let mut function_hints = crate::hints::eh_frame(bin);
+        for section in &elf.section_headers {
+            if elf.shdr_strtab.get_at(section.sh_name) != Some(".debug_frame")
+                || section.sh_size == 0
+                || section.sh_flags as u32 & SHF_COMPRESSED != 0
+            {
+                continue;
+            }
+            let (Ok(start), Ok(size)) = (
+                usize::try_from(section.sh_offset),
+                usize::try_from(section.sh_size),
+            ) else { continue };
+            let Some(end) = start.checked_add(size) else { continue };
+            if let Some(blob) = bytes.get(start..end) {
+                function_hints.extend(crate::hints::debug_frame(blob, bin));
+            }
+        }
+        function_hints.sort_unstable();
+        function_hints.dedup();
+        bin.func_hints = function_hints;
+    }
 }
 
 fn read_elf_word(bin: &Binary, addr: u64, width: usize) -> Option<i64> {

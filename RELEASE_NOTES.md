@@ -6,6 +6,10 @@
 - Apply word and doubleword memory widths to RISC-V atomic operations, including sign-extended word results on RV64.
 - Normalize RISC-V acquire/release mnemonic suffixes before semantic dispatch so ordering variants retain their operation semantics.
 - Extend shared decompiler mnemonic normalization to recognize `.aq`, `.rl`, and `.aqrl` suffixes.
+- Recover stripped ELF function starts from DWARF `.debug_frame` FDE records in addition to `.eh_frame`.
+- Parse 32-bit and extended 64-bit DWARF frame records using the ELF byte order and target address width.
+- Resolve `.debug_frame` section-relative CIE references and accept only complete, nonempty FDE ranges whose starts map to executable bytes.
+- Bound malformed frame records and reject unsupported address/segment-selector layouts without adding guessed function roots.
 - Capture watched API argument registers for ARM32 and Thumb (`r0`–`r3`).
 - Capture watched API argument registers for RISC-V 32/64 (`a0`–`a7`).
 - Capture watched API argument registers for MIPS32 (`a0`–`a3`) and MIPS64 (`a0`–`a7`).
