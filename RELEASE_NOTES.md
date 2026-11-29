@@ -1,5 +1,6 @@
 # Lens 0.6.529 — Fourier
 
+- Add bounded paused-target memory reads to native macOS local-child and attach sessions using Mach task ports and `mach_vm_read_overwrite`; report task-port permission failures to the analyst.
 - Model MIPS64's N64 eight-register argument convention and register aliases, while retaining MIPS32's four-register o32 convention for decompiler parameters and calls.
 - Correct MIPS and PowerPC decompiler stack-parameter numbering: stack home/linkage areas no longer get counted twice, so overflow parameters retain their ABI argument indices.
 - Lay out function flow graphs in a linear topological pass after classifying cycle edges across every CFG component, avoiding up to 200 full-edge relaxation scans; cull offscreen edges before painting and avoid a duplicate per-edge point allocation.
