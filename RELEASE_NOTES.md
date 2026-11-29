@@ -1,3 +1,26 @@
+# Lens 0.6.552 — Fourier
+
+The decompiler now recovers differing constant values assigned on both sides of a direct conditional diamond and substitutes a C-style conditional expression at the merge. This produces a readable merged value while rejecting loop edges, extra predecessors, reassignment barriers, and conditions changed by either arm.
+
+- Detect direct two-arm conditional diamonds with one shared merge block.
+- Preserve the condition's taken and fallthrough arm ordering in the reconstructed expression.
+- Require both branch blocks to reach the same merge directly.
+- Require exactly two incoming predecessors at the merge.
+- Require both arm edges to move forward in address order.
+- Read the last safe reaching assignment from each branch block.
+- Fold supported constant arithmetic and unary expressions before comparing branch values.
+- Recover different constant values as a C-style conditional expression.
+- Keep identical incoming constants on the existing convergent-constant path.
+- Require a generated temporary destination before replacing a merged value.
+- Avoid moving calls, memory reads, or opaque expressions across the branch boundary.
+- Keep the original merge when either branch does not provide a supported constant value.
+- Preserve the merge when a prior predecessor write clobbers a value used by its reaching assignment.
+- Preserve the merge when either branch changes a variable used by the branch condition.
+- Stop substitution at a reassignment of the merged destination.
+- Update downstream statements, register definitions, returns, indirect branches, and conditions.
+- Skip loops, backward edges, additional predecessors, and non-diamond control flow.
+- Leave unused merge temporaries for the existing bounded dead-temporary cleanup.
+
 # Lens 0.6.551 — Fourier
 
 PE files with an adjacent PDB now import supported frame-relative and register-resident x86/x64 local names and types into pseudocode. Local records are associated with their containing procedure and use the existing conservative storage-conflict handling.
