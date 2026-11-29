@@ -335,6 +335,7 @@ These are engineering estimates, not a feature-count comparison. Lens already ha
 - 0.6.529 candidate: import typed process-image path APIs and summarize BOOL success separately from returned character counts during runtime review.
 - 0.6.529 candidate: symbolize process-image path format flags as Win32 or native device paths.
 - 0.6.529 candidate: correlate observed process enumeration with later targeted process-control calls inside bounded trace windows; highlight and export both call sites, while labeling the match heuristic because PID identity and API success are not established.
+- 0.6.529 candidate: highlight bounded image-unmap → memory-map/write → thread-context → resume API sequences as process-hollowing heuristics, and type NT unmap calls; ordering does not establish target identity or API success.
 - 0.6.529 candidate: symbolize Linux `ptrace` request codes and report request-dependent return semantics, including PTRACE_PEEK data results and errno ambiguity for -1.
 - 0.6.529 candidate: Linux attach follows fork and vfork child processes alongside clone-created threads; pause, kill, memory reads, and orderly detach account for all followed process groups.
 - 0.6.529 candidate: orderly Linux attach-helper shutdown waits for running traced threads and fork/clone children to stop before detaching.

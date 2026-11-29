@@ -305,7 +305,7 @@ fn behavior_api_category(api: &str) -> &'static str {
         "network"
     } else if ["loadlibrary", "ldrloaddll", "dlopen", "dlsym", "getprocaddress", "cfbundle", "nsbundle"].iter().any(|name| api.contains(name)) {
         "runtime-code-loading"
-    } else if ["virtualallocex", "virtualprotectex", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid", "ntallocvirtualmemory", "zwallocvirtualmemory", "mach_vm_allocate", "mach_vm_map", "ntprotectvirtualmemory", "mach_vm_protect", "vm_protect", "createremotethread", "ntcreatethreadex", "zwcreatethreadex", "rtlcreateuserthread", "queueuserapc", "ntqueueapcthread", "zwqueueapcthread", "thread_create_running", "thread_set_state"].iter().any(|name| api.contains(name)) {
+    } else if ["virtualallocex", "virtualprotectex", "writeprocessmemory", "ntwritevirtualmemory", "zwwritevirtualmemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid", "ntallocvirtualmemory", "zwallocvirtualmemory", "mach_vm_allocate", "mach_vm_map", "ntmapviewofsection", "zwmapviewofsection", "ntunmapviewofsection", "zwunmapviewofsection", "ntprotectvirtualmemory", "mach_vm_protect", "vm_protect", "createremotethread", "ntcreatethreadex", "zwcreatethreadex", "rtlcreateuserthread", "queueuserapc", "ntqueueapcthread", "zwqueueapcthread", "setthreadcontext", "ntsetcontextthread", "zwsetcontextthread", "resumethread", "ntresumethread", "zwresumethread", "ntalertresumethread", "thread_create_running", "thread_set_state"].iter().any(|name| api.contains(name)) {
         "process-injection"
     } else if ["virtualalloc", "virtualprotect", "virtualfree", "createfilemapping", "mapview", "ntmapviewofsection", "process_vm_readv", "mach_vm_read", "mach_vm_region", "task_read_for_pid", "mmap", "mremap", "mprotect", "madvise", "mlock", "munlock", "mincore", "brk", "sbrk", "valloc", "pvalloc", "memfd_create", "memfd_secret", "shm_open", "shmget", "shmat", "shmdt", "shmctl", "shm_unlink", "aligned_alloc", "posix_memalign", "reallocarray", "heapalloc", "heapfree", "malloc", "calloc", "realloc", "free", "readprocessmemory"].iter().any(|name| api.contains(name)) {
         "memory"
@@ -735,7 +735,7 @@ struct RuntimeBehaviorSequence {
 }
 
 fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequence> {
-    let is_remote_allocation = |name: &str| ["VirtualAllocEx", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "mach_vm_allocate", "mach_vm_map"]
+    let is_remote_allocation = |name: &str| ["VirtualAllocEx", "NtAllocateVirtualMemory", "ZwAllocateVirtualMemory", "NtMapViewOfSection", "ZwMapViewOfSection", "mach_vm_allocate", "mach_vm_map"]
         .iter().any(|api| name.contains(api));
     let is_memory_write = |name: &str| ["WriteProcessMemory", "NtWriteVirtualMemory", "ZwWriteVirtualMemory", "process_vm_writev", "mach_vm_write", "task_write_for_pid"]
         .iter().any(|api| name.contains(api));
@@ -767,6 +767,24 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         let name = api_basename(name);
         ["openprocess", "ntopenprocess", "terminateprocess", "ntterminateprocess", "writeprocessmemory", "ntwritevirtualmemory", "process_vm_writev", "createremotethread", "ntcreatethreadex", "queueuserapc", "ntqueueapcthread", "task_for_pid"]
             .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_image_unmap = |name: &str| {
+        let name = api_basename(name);
+        ["ntunmapviewofsection", "zwunmapviewofsection"]
+            .iter()
+            .any(|api| has_api_variant(&name, api))
+    };
+    let is_thread_context_update = |name: &str| {
+        let name = api_basename(name);
+        ["setthreadcontext", "wow64setthreadcontext", "ntsetcontextthread", "zwsetcontextthread"]
+            .iter()
+            .any(|api| has_api_variant(&name, api))
+    };
+    let is_thread_resume = |name: &str| {
+        let name = api_basename(name);
+        ["resumethread", "ntresumethread", "zwresumethread", "ntalertresumethread"]
+            .iter()
+            .any(|api| has_api_variant(&name, api))
     };
     let is_file_write = |name: &str| {
         let name = api_basename(name);
@@ -928,6 +946,51 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             memory_write_api: String::new(),
             thread_control_api: String::new(),
             apis: vec![discovery.4.clone(), control.4.clone()],
+        });
+    }
+    // This ordered API pattern is useful when triaging process hollowing, but
+    // does not establish that the calls target one process or succeed.
+    for (resume_index, resume) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_thread_resume(&resume.4) { continue; }
+        let context_start = resume_index.saturating_sub(32);
+        let Some(context_index) = calls[context_start..resume_index]
+            .iter()
+            .rposition(|call| is_thread_context_update(&call.4))
+            .map(|offset| context_start + offset)
+        else { continue };
+        let context = &calls[context_index];
+        let unmap_start = context_index.saturating_sub(32);
+        let Some(unmap_index) = calls[unmap_start..context_index]
+            .iter()
+            .rposition(|call| is_image_unmap(&call.4))
+            .map(|offset| unmap_start + offset)
+        else { continue };
+        let unmap = &calls[unmap_index];
+        if resume.0.saturating_sub(unmap.0) > 256 { continue; }
+        let replacements = calls[unmap_index + 1..context_index]
+            .iter()
+            .filter(|call| is_remote_allocation(&call.4) || is_memory_write(&call.4))
+            .collect::<Vec<_>>();
+        if replacements.is_empty() { continue; }
+        let mut apis = vec![unmap.4.clone()];
+        apis.extend(replacements.iter().map(|call| call.4.clone()));
+        apis.push(context.4.clone());
+        apis.push(resume.4.clone());
+        let memory_write_api = replacements
+            .iter()
+            .find(|call| is_memory_write(&call.4))
+            .map(|call| call.4.clone())
+            .unwrap_or_default();
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_image_unmap_replacement_context_resume",
+            first_step: unmap.0,
+            last_step: resume.0,
+            first_pc: unmap.2,
+            last_pc: resume.2,
+            memory_write_api,
+            thread_control_api: resume.4.clone(),
+            apis,
         });
     }
     sequences

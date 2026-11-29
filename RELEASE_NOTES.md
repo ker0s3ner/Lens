@@ -3,6 +3,7 @@
 - Add paused native macOS general-register snapshots for x86_64 and AArch64 local-child and attached sessions, using the matching Mach thread-state flavor.
 - Surface native register-capture failures in debugger events instead of silently showing an empty register pane.
 - Follow fork and vfork child processes in Linux native attach sessions; process-wide pause, termination, paused-memory reads, and detach include followed child process groups.
+- Highlight ordered image-unmap, memory-replacement, thread-context, and thread-resume calls as heuristic process-hollowing evidence; add typed NT unmap APIs and process-injection triage labels for the sequence stages.
 - Add bounded paused-target memory reads to native macOS local-child and attach sessions using Mach task ports and `mach_vm_read_overwrite`; report task-port permission failures to the analyst.
 - Model MIPS64's N64 eight-register argument convention and register aliases, while retaining MIPS32's four-register o32 convention for decompiler parameters and calls.
 - Correct MIPS and PowerPC decompiler stack-parameter numbering: stack home/linkage areas no longer get counted twice, so overflow parameters retain their ABI argument indices.
