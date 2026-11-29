@@ -29,7 +29,7 @@ Windows ACL and security-descriptor APIs now have typed prototypes for pseudocod
 - Keep the sequence heuristic and preserve ambiguity about target-object identity and API success.
 - Keep descriptor/ACL structures as typed pointers; bounded string previews still require the existing opt-in.
 
-GitHub Actions build pending. No local build or installation was performed. No parity-score increment is claimed before candidate build and source review.
+GitHub Actions run [46322768066](https://github.com/ker0s3ner/Lens/actions/runs/46322768066) passed unit tests, the analysis smoke corpus, deterministic golden analysis, and Apple Silicon packaging; release publication is skipped on draft PR #26. No local build or installation was performed. The last full source-based IDA estimate is 50.3% through 0.6.561; 0.6.562 awaits re-scoring.
 
 # Lens 0.6.561 — Fourier
 
