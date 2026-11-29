@@ -363,6 +363,8 @@ fn behavior_api_category(api: &str) -> &'static str {
         "system-information"
     } else if ["regopen", "regcreate", "regset", "regquery", "reggetvalue", "regdelete", "regenum", "ntopenkey", "ntsetvalue", "ntqueryvalue", "ntdeletekey", "ntdeletevalue", "ntenumeratekey", "ntenumeratevalue"].iter().any(|name| api.contains(name)) {
         "registry"
+    } else if ["processtoken", "threadtoken", "tokeninformation", "tokenprivileges", "tokengroups", "lookupprivilege", "checktokenmembership", "createrestrictedtoken", "duplicatetoken", "impersonate", "reverttoself", "setthreadtoken", "ntadjustprivileges", "ntqueryinformationtoken", "ntsetinformationtoken", "ntduplicatetoken"].iter().any(|name| api.contains(name)) {
+        "token-security"
     } else if ["createservice", "changeserviceconfig", "startservice", "deleteservice", "ntloaddriver", "zwloaddriver", "registertaskdefinition", "smappserviceregister", "lssharedfilelistinsertitemurl"].iter().any(|name| api.contains(name)) {
         "persistence"
     } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup", "curl", "cfnetwork", "cfwritestreamwrite", "nsurlsession", "nsurlconnection", "urlsession", "ssl_"].iter().any(|name| api.contains(name)) {
@@ -987,6 +989,7 @@ fn runtime_behavior_sequence_label(kind: &str) -> &'static str {
         "ordered_process_discovery_then_targeted_control" => "Process discovery followed by targeted process control",
         "ordered_registry_key_activity_then_value_write" => "Registry key activity followed by value write",
         "ordered_registry_key_activity_then_configuration_removal" => "Registry key activity followed by value or key removal",
+        "ordered_token_security_then_process_execution" => "Token or privilege activity followed by process creation (heuristic)",
         "ordered_service_create_then_start" => "Service creation followed by start",
         "ordered_service_reconfigure_then_start" => "Service reconfiguration followed by start",
         _ => "Observed ordered API activity",
@@ -1103,6 +1106,11 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         let name = api_basename(name);
         ["startservice"].iter().any(|api| has_api_variant(&name, api))
     };
+    let is_token_security_change = |name: &str| {
+        let name = api_basename(name);
+        ["adjusttokenprivileges", "adjusttokengroups", "settokeninformation", "ntadjustprivilegestoken", "zwadjustprivilegestoken", "ntsetinformationtoken", "zwsetinformationtoken", "impersonateloggedonuser", "impersonateself", "reverttoself", "setthreadtoken", "ntimpersonatethread", "zwimpersonatethread", "createrestrictedtoken"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
     let is_registry_key_open = |name: &str| {
         let name = api_basename(name);
         ["regopenkey", "regcreatekey", "ntopenkey", "ntcreatekey"]
@@ -1215,6 +1223,28 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         if sequences.len() >= 256 { break; }
         let Some(kind) = execution_kind(&execution.4) else { continue };
         let start = execution_index.saturating_sub(32);
+        if let Some(token_index) = calls[start..execution_index]
+            .iter()
+            .rposition(|call| is_token_security_change(&call.4))
+            .map(|offset| start + offset)
+        {
+            let token_call = &calls[token_index];
+            if execution.0.saturating_sub(token_call.0) <= 256 {
+                sequences.push(RuntimeBehaviorSequence {
+                    kind: "ordered_token_security_then_process_execution",
+                    first_step: token_call.0,
+                    last_step: execution.0,
+                    first_pc: token_call.2,
+                    last_pc: execution.2,
+                    first_call_site_pc: token_call.1,
+                    last_call_site_pc: execution.1,
+                    memory_write_api: String::new(),
+                    thread_control_api: String::new(),
+                    apis: vec![token_call.4.clone(), execution.4.clone()],
+                });
+                if sequences.len() >= 256 { break; }
+            }
+        }
         if let Some(write_index) = calls[start..execution_index]
             .iter()
             .rposition(|call| is_file_write(&call.4))

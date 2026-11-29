@@ -1,3 +1,42 @@
+# Lens 0.6.561 — Fourier
+
+Windows access-token and privilege APIs now have typed signatures for pseudocode and watched-call argument inspection. Static triage surfaces token security imports, and dynamic traces categorize observed token calls and correlate token-state changes followed by process creation. These are capability and timing clues; they do not prove privilege elevation, successful token changes, or causation.
+
+- Type `OpenProcessToken` and `OpenThreadToken` handle, access-mask, and output arguments.
+- Type `GetTokenInformation` input class, output buffer, byte size, and returned length.
+- Type `SetTokenInformation` input class, structure pointer, and size.
+- Type `AdjustTokenPrivileges` state, previous-state, and length arguments.
+- Type `AdjustTokenGroups` state, previous-state, and length arguments.
+- Type ANSI and wide `LookupPrivilegeValueA/W` system and privilege-name pointers.
+- Type ANSI and wide `LookupPrivilegeNameA/W` LUID and output-name buffers.
+- Type ANSI and wide `LookupPrivilegeDisplayNameA/W` name, display buffer, size, and language output.
+- Type `CheckTokenMembership` SID and membership output.
+- Type `CheckTokenMembershipEx` flags and membership output.
+- Type `CreateRestrictedToken` SID and privilege array inputs plus returned token handle.
+- Type `DuplicateToken` impersonation level and returned token handle.
+- Type `DuplicateTokenEx` access, security attributes, impersonation level, token type, and returned handle.
+- Type `ImpersonateLoggedOnUser` and its token handle.
+- Type `ImpersonateSelf` and its impersonation level.
+- Type `RevertToSelf` and its Boolean result.
+- Type `SetThreadToken` optional thread pointer and token handle.
+- Type `CreateProcessAsUserA/W` and `CreateProcessWithTokenW` token, command, environment, startup, and process-information arguments.
+- Type native `Nt/ZwOpenProcessToken` output token, process, and access arguments.
+- Type native `Nt/ZwOpenThreadToken` thread, access, self-open flag, and output token.
+- Type native `Nt/ZwQueryInformationToken` information class, output buffer, and lengths.
+- Type native `Nt/ZwSetInformationToken` information class, input structure, and size.
+- Type native `Nt/ZwAdjustPrivilegesToken` privilege state, previous-state buffer, and lengths.
+- Type native `Nt/ZwDuplicateToken` output handle, access, object attributes, and token mode.
+- Type native `Nt/ZwImpersonateThread` thread handles and security-quality-of-service pointer.
+- Add a dedicated static capability group for Win32 and native token and privilege imports.
+- Show an explainable token-operation triage signal while acknowledging legitimate security-tool use.
+- Categorize observed token APIs under a dedicated debugger trace category.
+- Highlight bounded token-state-change → process-creation sequences in dynamic trace review.
+- Retain ordered API names, steps, and call-site addresses for the sequence and JSON export.
+- Bound correlation to 32 intervening API calls and 256 trace steps.
+- Keep sequence matching explicitly heuristic; timing does not prove a shared security context or causal relationship.
+
+GitHub Actions build pending. No local build or installation was performed. No parity-score increment is claimed before the candidate build and source review.
+
 # Lens 0.6.560 — Fourier
 
 Windows registry analysis now covers more ANSI, Unicode, and native APIs. The built-in prototypes improve imported-call pseudocode and debugger argument previews, while dynamic trace review correlates registry key activity with observed value or key removal. These are bounded heuristics: the trace does not establish key identity or API success.
