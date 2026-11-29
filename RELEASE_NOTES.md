@@ -1,3 +1,28 @@
+# Lens 0.6.537 — Fourier
+
+Cross-platform dynamic triage now connects observed network transfer, file staging, file-permission changes or renames, and later process execution. Static analysis also labels these filesystem capabilities and keeps their correlation language at the API-capability level.
+
+- Add static capability categories for filesystem permission changes and file replacement/rename APIs.
+- Add explainable threat signals for permission changes and file replacement.
+- Correlate those filesystem capabilities with process-related APIs while labeling the relationship as import co-presence.
+- Recognize POSIX `chmod`, `fchmod`, `fchmodat`, and `lchmod` call sites.
+- Recognize Windows file-attribute updates and MoveFile/MoveFileEx/ReplaceFile variants.
+- Recognize POSIX `rename`, `renameat`, `renameat2`, and macOS `renamex_np` call sites.
+- Add typed prototypes for the newly covered Windows file replacement, attribute, and network-write APIs.
+- Add typed prototypes for `lchmod` and `renamex_np`.
+- Classify WinHTTP and WinINet write operations as filesystem/network behavior events.
+- Expand process-launch recognition to `fexecve`, `vfork`, `CreateProcessInternal`, and `NtCreateUserProcess`.
+- Interpret Windows move, replace, and attribute APIs using BOOL success semantics.
+- Interpret POSIX rename and permission APIs using status-code semantics.
+- Highlight observed file-write → permission-change → process-execution sequences.
+- Highlight observed file-write → rename → process-execution sequences.
+- Highlight observed network-activity → file-write → process-execution sequences.
+- Preserve ordered PCs, steps, and API names for each stage so existing navigation and trace exports expose the new evidence.
+- Extend network-write recognition to `sendto`, `sendmsg`, `WSASend`, `WinHttpWriteData`, `InternetWriteFile`, and CoreFoundation stream writes.
+- Keep correlations bounded to a 32-call search window, 256 trace steps, and the existing global sequence cap.
+
+These are analyst-triage heuristics. API order does not prove that calls share a file, socket, or process, and reported return values do not prove system effects. GitHub Actions must pass before publication. No local app build or installation is performed.
+
 # Lens 0.6.536 — Fourier
 
 Dynamic behavior sequences now retain call-site addresses and ordered per-stage completion/return evidence, support clickable stages and full TSV export, and preserve the existing JSON endpoint fields. Flat jump-table switches can span unrelated CFG blocks, and unsupported wide RISC-V integer argument layouts are rejected safely.
