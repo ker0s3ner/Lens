@@ -6,7 +6,7 @@ Latest published GitHub build: **0.6.553 — Fourier**. Release candidate **0.6.
 
 The Linux large-file GitHub gate analyzed a 104,865,792-byte synthetic ELF with 128 MiB zero-fill in 4.624 seconds at 212.57 MiB peak RSS (384 MiB limit). This is one synthetic workload, not a broad performance guarantee.
 
-Opt-in local-launch API tracing can capture up to 64 bytes from selected file, process-memory, registry, and network write buffers at API entry. Captures are attached to the event and included in JSON/TSV exports; they show requested input data and do not establish that the call succeeded. Stack-passed API arguments now account for x86/x64 entry return addresses and the Windows x64 shadow area.
+Opt-in local-launch API tracing can capture up to 64 bytes from selected file, process-memory, registry, and network write buffers at API entry. Captures are attached to the event and included in JSON/TSV exports; they show requested input data and do not establish that the call succeeded. Stack-passed API arguments now account for x86/x64 entry return addresses and the Windows x64 shadow area. C-style `for` recovery now recognizes multiple unconditional loop back-edge blocks when they share the same safe induction updates.
 
 The release debugger also keeps captured registers, stack words, and string previews with each watched API call so the details remain available in the event view and JSON exports after execution advances.
 

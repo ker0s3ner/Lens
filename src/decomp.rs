@@ -3906,6 +3906,38 @@ impl Emit<'_> {
         controls_condition.then_some((statement_indices, registers, steps.join(", "), condition_variables))
     }
 
+    fn common_loop_step(
+        &self,
+        head: usize,
+        latches: &[usize],
+        condition: &Ex,
+    ) -> Option<(Vec<(usize, usize)>, Vec<(usize, u8)>, String, Vec<String>)> {
+        let mut statement_indices = Vec::new();
+        let mut registers = Vec::new();
+        let mut control_variables = Vec::new();
+        let mut seen_controls = HashSet::new();
+        let mut common_step: Option<String> = None;
+        for &latch in latches {
+            let block = self.outs.get(latch)?;
+            if !matches!(&block.term, Term::Jmp(target) if self.idx.get(target) == Some(&head)) {
+                return None;
+            }
+            let (statements, materialized, step, controls) = self.simple_loop_step(latch, condition)?;
+            if common_step.as_ref().is_some_and(|known| known != &step) {
+                return None;
+            }
+            common_step.get_or_insert(step);
+            statement_indices.extend(statements.into_iter().map(|index| (latch, index)));
+            registers.extend(materialized.into_iter().map(|register| (latch, register)));
+            for variable in controls {
+                if seen_controls.insert(variable.clone()) {
+                    control_variables.push(variable);
+                }
+            }
+        }
+        Some((statement_indices, registers, common_step?, control_variables))
+    }
+
     fn simple_loop_initializer(&self, head: usize, latches: &[usize], control_variables: &[String]) -> Option<(Vec<u64>, String)> {
         if head == 0 {
             return None;
@@ -4166,8 +4198,8 @@ impl Emit<'_> {
                 self.cond_for(h).map(|cond| if repeat_taken { cond } else { negate(cond) })
             });
             if let Some(c) = header_condition.filter(|_| h < k && matches!(&latch_term, Term::Jmp(t) if self.idx.get(t) == Some(&h))) {
-                if self.stmts_empty(h) && latches.len() == 1 {
-                    if let Some((statement_indices, registers, step, control_variables)) = self.simple_loop_step(k, &c) {
+                if self.stmts_empty(h) {
+                    if let Some((statement_indices, registers, step, control_variables)) = self.common_loop_step(h, &latches, &c) {
                         let initializer = self.simple_loop_initializer(h, &latches, &control_variables);
                         if let Some((addresses, _)) = &initializer {
                             self.lines.retain(|line| !addresses.contains(&line.addr));
@@ -4177,8 +4209,8 @@ impl Emit<'_> {
                         self.suppress.insert(k);
                         let previous_suppressed_stmts = self.suppressed_stmts.clone();
                         let previous_suppressed_mat = self.suppressed_mat.clone();
-                        self.suppressed_stmts.extend(statement_indices.into_iter().map(|index| (k, index)));
-                        self.suppressed_mat.extend(registers.into_iter().map(|register| (k, register)));
+                        self.suppressed_stmts.extend(statement_indices);
+                        self.suppressed_mat.extend(registers);
                         self.done.insert(h);
                         self.emit(h + 1, k + 1, ind + 1, lp);
                         self.suppressed_stmts = previous_suppressed_stmts;
