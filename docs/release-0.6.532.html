@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.532 — Fourier</title><link rel="stylesheet" href="style.css"></head>
+<body><main class="wrap docs"><p class="eyebrow">GitHub candidate · November 2026</p><h1>0.6.532 — Fourier</h1><p class="lead">More complete CodeView array, enum, and virtual inheritance recovery.</p>
+<ul>
+<li>Recover every CodeView array dimension, including non-square shapes encoded as cumulative byte extents.</li>
+<li>Use PDB strided-array element spacing when deriving element counts.</li>
+<li>Keep imported array byte sizes consistent with PDB record extents and member bounds.</li>
+<li>Reject zero-sized, inconsistent, non-divisible, and undersized-stride array records rather than guessing declarations.</li>
+<li>Render complete multidimensional C declarators for valid PDB arrays.</li>
+<li>Preserve unsigned PDB enum values throughout the <code>u64</code> range.</li>
+<li>Retain the fixed PDB virtual-base pointer (<code>vbptr</code>) field in recovered layouts.</li>
+<li>Deduplicate inherited <code>vbptr</code> entries at the same offset while retaining distinct pointers.</li>
+<li>Keep runtime-adjusted virtual-base placement out of static layouts when PDB does not provide a fixed offset.</li>
+</ul>
+<p class="note">GitHub Actions validation and Apple Silicon packaging are pending. No local app build or installation was performed. The 50% IDA Pro parity goal remains unmet; the 44.2% provisional estimate is from the 0.6.529 review and has not been re-audited for this candidate.</p>
+<p><a href="releases.html">Back to all releases</a></p></main></body></html>
