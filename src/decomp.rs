@@ -1840,10 +1840,10 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
     any_changed
 }
 
-/// Replace a two-arm constant phi at a direct diamond merge with a conditional
-/// expression. Restrict both incoming values to constants so moving the
-/// branch condition to the merge cannot reorder loads, calls, or mutable reads.
-fn propagate_diamond_constant(outs: &mut [BlockOut], f: &Function) -> bool {
+/// Replace a two-arm phi at a direct diamond merge with a conditional
+/// expression. Incoming values and the condition must be pure and unchanged
+/// by either arm so moving their reads to the merge preserves their values.
+fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
     let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, block)| (block.start, i)).collect();
     let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
     for (source, block) in f.blocks.iter().enumerate() {
@@ -1872,25 +1872,28 @@ fn propagate_diamond_constant(outs: &mut [BlockOut], f: &Function) -> bool {
                 || !then_targets.contains(&target_block.start) || !else_targets.contains(&target_block.start)
             { continue; }
 
-            // Re-evaluating the condition after both arms is safe only when
-            // neither arm changes any variable used by that condition.
-            let mut condition_vars = HashMap::new();
-            count_vars(&cond, &mut condition_vars);
-            let condition_clobbered = [then_index, else_index].into_iter().any(|arm| {
-                condition_vars.keys().any(|name| {
-                    outs[arm].stmts.iter().any(|(_, stmt)| writes_var(stmt, name))
-                        || outs[arm].defs.keys().any(|register| reg_name(*register).as_str() == name.as_str())
-                })
-            });
-            if condition_clobbered { continue; }
-
             let mut candidates = HashSet::new();
             for (dst, then_value) in &reaching[then_index] {
                 if !(dst.starts_with('v') || dst.starts_with('t')) || !candidates.insert(dst.clone()) { continue; }
-                let Some(then_value) = constant_value(then_value) else { continue };
-                let Some(else_value) = reaching[else_index].get(dst).and_then(constant_value) else { continue };
+                if !merge_safe_expression(then_value) { continue; }
+                let Some(else_value) = reaching[else_index].get(dst).filter(|value| merge_safe_expression(value)) else { continue };
+                let then_value = fold_expression(then_value.clone());
+                let else_value = fold_expression(else_value.clone());
                 if then_value == else_value { continue; }
                 let value = Ex::Tern(Box::new(cond.clone()), Box::new(then_value), Box::new(else_value));
+
+                // Re-evaluating the condition and both arm values at the merge
+                // is safe only when neither arm writes any of their inputs.
+                let mut branch_inputs = HashMap::new();
+                count_vars(&cond, &mut branch_inputs);
+                count_vars(&value, &mut branch_inputs);
+                let inputs_clobbered = [then_index, else_index].into_iter().any(|arm| {
+                    branch_inputs.keys().any(|name| {
+                        outs[arm].stmts.iter().any(|(_, stmt)| writes_var(stmt, name))
+                            || outs[arm].defs.keys().any(|register| reg_name(*register).as_str() == name.as_str())
+                    })
+                });
+                if inputs_clobbered { continue; }
 
                 let used = outs[target].stmts.iter().any(|(_, stmt)| match stmt {
                     Stmt::Assign(left, right) => mentions(left, &Ex::Var(dst.clone())) || mentions(right, &Ex::Var(dst.clone())),
@@ -4535,7 +4538,7 @@ fn decompile_inner(
         changed |= propagate_single_predecessor_constant(&mut outs, f);
         changed |= propagate_convergent_copy(&mut outs, f);
         changed |= propagate_convergent_constant(&mut outs, f);
-        changed |= propagate_diamond_constant(&mut outs, f);
+        changed |= propagate_diamond_value(&mut outs, f);
         if !changed { break; }
     }
     for out in &mut outs {
