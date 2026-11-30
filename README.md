@@ -2,7 +2,7 @@
 
 Lens is a desktop reverse-engineering workbench for inspecting native programs. It combines disassembly, control-flow views, C-like pseudocode, type and symbol editing, debugging, scripting, and malware-triage evidence in one application.
 
-**Current release:** 1.0.0 — Stokes (GitHub build pending). The release is built and packaged by GitHub Actions; this repository workflow does not install or build the app on a user's device.
+**Current release:** [1.0.0 — Stokes](https://github.com/ker0s3ner/Lens/releases/tag/v1.0.0). GitHub Actions run [46364078176](https://github.com/ker0s3ner/Lens/actions/runs/46364078176) passed and published the [Apple Silicon app](https://github.com/ker0s3ner/Lens/releases/download/v1.0.0/Lens-macos-arm64.zip) (SHA-256 `9821ca0ca1a25e7bf175010218700fd772c70885f924c8f84407bdc236e5998b`).
 
 - [Download and full user guide](https://ker0s3ner.github.io/Lens/)
 - [Detailed application documentation](https://ker0s3ner.github.io/Lens/docs.html)
