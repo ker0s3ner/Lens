@@ -1,3 +1,40 @@
+# Lens 1.0.0 — Stokes
+
+Lens 1.0.0 is the first major release. It brings the accumulated analysis, type recovery, debugger, and malware-triage work from the 0.6 series into the Stokes release line. The release overlay appears the first time this version starts and can be reopened from **Help → What’s New**.
+
+## New
+- Add a first-launch release overlay with separate New, Fixed, and Removed sections.
+- Remember the last release whose notes were dismissed, so the overlay appears once per version.
+- Type Windows ACL and security-descriptor APIs for pseudocode and watched-call arguments.
+- Add static access-control evidence and a dedicated dynamic trace category.
+- Highlight bounded object-security setter calls followed by process creation, with call-site and trace-step evidence.
+- Add typed Windows token and privilege APIs with static import evidence and bounded runtime correlation.
+- Add typed Windows registry APIs and correlate observed key activity with later removals.
+- Analyze ELF eBPF files with selected relocations, control flow, calling convention, and pseudocode support.
+- Name 20 common eBPF helper calls and recover supported base BTF types and globals.
+- Import supported DWARF and CodeView/PDB names and types into pseudocode.
+- Recover supported frame-based locals and floating-point argument locations across more processor ABIs.
+- Improve switch-table recovery and safe control-flow merge expressions.
+- Recover nested fixed-array indexes, flexible-array records, and compiler-scaled pointer indexes.
+- Scan file-backed sections for bounded entropy evidence and link static malware clues to import call sites.
+- Expose bounded section entropy measurements in overview, CLI text, and JSON output.
+- Link static capability signals to bounded import call sites and containing functions.
+- Add aligned debugger memory read/write watchpoints and retain watched-call registers, stack values, and bounded string previews.
+- Correlate bounded read, cryptography, file-change, memory-write, execution-control, token-change, and access-control events in dynamic traces.
+- Reduce dense call-graph drawing work by batching edges and caching labels.
+- Read ELF, PE, and Mach-O file-backed sections through shared storage, copying data only when an edit needs it.
+- Expand the GitHub Pages release archive and keep the same release sections in GitHub and in the app.
+
+## Fixed
+- Keep dense call-graph rendering responsive by reducing per-edge drawing submissions and label allocations.
+- Fall back to raw bounded symbol names when demangling fails.
+- Bound trace correlation searches and preserve uncertainty about API success, target identity, and malicious intent.
+- Preserve user annotations and settings across app updates.
+
+## Removed
+- No user-facing analysis capabilities were removed in this release.
+
+The source-based IDA Pro estimate remains 50.3% through the 0.6.561 audit (approximate 46.8–53.8% range). The 1.0.0 additions have not received a separate parity audit. This estimate measures feature coverage, not runtime equivalence.
 # Lens 0.6.562 — Fourier
 
 Windows ACL and security-descriptor APIs now have typed prototypes for pseudocode and watched-call arguments. Static triage groups descriptor inspection and modification APIs; dynamic review adds an access-control category and highlights bounded object-security changes followed by process creation. Temporal order does not establish that the same object was changed, that an API succeeded, or that the activity is malicious.

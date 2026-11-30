@@ -143,6 +143,7 @@ pub enum Modal {
     Palette { text: String, sel: usize, focus: bool },
     Find { text: String, focus: bool },
     Message { title: String, text: String },
+    ReleaseNotes { changes: crate::updater::ReleaseChanges },
     RenameVar { func: u64, old: String, text: String, focus: bool },
     TypeVar { func: u64, old: String, text: String, focus: bool, error: Option<String> },
 }
@@ -399,6 +400,13 @@ impl LensApp {
         }
         if let Some(f) = file {
             app.open(f);
+        }
+        if app.shot.is_none()
+            && std::env::var_os("LENS_TOOL").is_none()
+            && app.prefs.last_seen_release != crate::updater::CURRENT
+            && app.modal.is_none()
+        {
+            app.modal = Some(Modal::ReleaseNotes { changes: crate::updater::current_release_changes() });
         }
         app
     }
@@ -889,8 +897,7 @@ impl LensApp {
                 Action::Script => self.tools2.script.open = true,
                 Action::Assistant => { self.ai.open = true; self.ai.focus = true; }
                 Action::ReleaseNotes => {
-                    let notes = crate::updater::current_release_notes();
-                    self.modal = Some(Modal::Message { title: crate::updater::current_release_title(), text: format!("What's new\n\n{notes}\n\nRelease cadence: x.y.z — major theme release, monthly minor feature release, and patch/QoL release.") });
+                    self.modal = Some(Modal::ReleaseNotes { changes: crate::updater::current_release_changes() });
                 }
                 Action::Undo => self.do_undo(false),
                 Action::Redo => self.do_undo(true),
