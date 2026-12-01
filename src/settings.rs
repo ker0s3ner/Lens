@@ -158,7 +158,7 @@ impl LensApp {
                     if ui.button("Reset all keys").clicked() { self.prefs.keys.clear(); dirty = true; }
                 }
                 3 => {
-                    ui.label(RichText::new("Send the function you are looking at to Claude Code, Codex or any command-line tool. The question and the code go to the command on standard input; what it prints appears in the Assistant window (Cmd+L).").color(p.muted));
+                    ui.label(RichText::new("Send the function you are looking at to Claude Code, Codex or any command-line tool. The question and code go to the command on standard input; its answer appears here. The CLI must be installed and signed in. Lens also includes a local MCP server for using binary analysis tools directly from Codex or Claude Code; see the README for setup.").color(p.muted));
                     ui.add_space(6.0);
                     let mut remove: Option<usize> = None;
                     for (i, it) in self.prefs.integrations.iter_mut().enumerate() {

@@ -198,7 +198,7 @@ fn yes() -> bool {
 pub fn default_integrations() -> Vec<Integration> {
     vec![
         Integration { name: "Claude Code".into(), command: "claude -p".into(), capture: true, enabled: true },
-        Integration { name: "Codex".into(), command: "codex exec".into(), capture: true, enabled: true },
+        Integration { name: "Codex".into(), command: "codex exec -".into(), capture: true, enabled: true },
         Integration { name: "Open in Cursor".into(), command: "open -a Cursor {file}".into(), capture: false, enabled: false },
     ]
 }

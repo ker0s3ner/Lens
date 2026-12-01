@@ -51,6 +51,26 @@ Lens includes a command palette, Rhai scripting and plugins, learned function si
 3. Open Lens, then drop a program into the window or choose **File → Open**. Press **Cmd+O** as a shortcut.
 4. Start in Overview, choose a function from the sidebar, and press **F5** for pseudocode. Press **Space** to switch between listing and graph views.
 
+## Use Lens from Codex or Claude Code
+
+Lens includes a local, read-only MCP server. It runs as a child process over stdio, analyzes the binary you pass on startup, and exposes tools for binary metadata, function listing, pseudocode, strings, and cross references. It does not open a port or require an AI API key; the CLI host uses its own signed-in account. Lens itself does not provide model access.
+
+For the packaged macOS app, register a target binary with either CLI (replace both paths):
+
+```sh
+codex mcp add lens -- /Applications/Lens.app/Contents/MacOS/Lens mcp /path/to/program
+claude mcp add lens -- /Applications/Lens.app/Contents/MacOS/Lens mcp /path/to/program
+```
+
+For a source checkout, use Cargo as the command instead:
+
+```sh
+codex mcp add lens -- cargo run --quiet --manifest-path /path/to/Lens/app/Cargo.toml -- mcp /path/to/program
+claude mcp add lens -- cargo run --quiet --manifest-path /path/to/Lens/app/Cargo.toml -- mcp /path/to/program
+```
+
+Restart the CLI session after adding the server. Each server configuration analyzes one binary; use a different server name and target path to add another. MCP tools are read-only and pseudocode is heuristic, so verify inferred names and types against the disassembly.
+
 The app is ad-hoc signed and not notarized. macOS may ask you to confirm the first launch. Keep Lens in a folder you can write to if you want to install updates from inside the app.
 
 ## Updates and release notes

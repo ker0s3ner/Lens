@@ -22,6 +22,7 @@ mod lang;
 mod loader;
 mod menubar;
 mod multiarch;
+mod mcp;
 mod panels;
 mod patch;
 mod pdb;
@@ -502,6 +503,14 @@ fn cli(args: &[String]) -> bool {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        let path = args.get(1).map(String::as_str);
+        if let Err(error) = mcp::serve(path) {
+            eprintln!("Lens MCP server: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if args.first().is_some_and(|arg| arg == "--lens-native-attach-helper") {
         let pid = args.get(1).and_then(|value| value.parse::<libc::pid_t>().ok()).unwrap_or(-1);
