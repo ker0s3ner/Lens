@@ -29,7 +29,7 @@ Lens is a desktop reverse-engineering workbench for inspecting native programs. 
 - Import supported DWARF, CodeView/PDB, and BTF type and symbol information.
 - Compare program versions and export listings, pseudocode, graphs, and analysis databases.
 
-Processor support includes x86/x64, ARM/Thumb, AArch64, RISC-V, MIPS, PowerPC, and initial eBPF support. Decoder, analysis, and pseudocode depth varies by architecture and instruction family. See [formats and current limits](https://ker0s3ner.github.io/Lens/docs.html#formats).
+Processor support includes x86/x64, ARM/Thumb, AArch64, RISC-V, MIPS, PowerPC, SPARC V8/V9, IBM SystemZ 64, and initial eBPF support. Decoder, analysis, and pseudocode depth varies by architecture and instruction family. See [formats and current limits](https://ker0s3ner.github.io/Lens/docs.html#formats).
 
 ### Debug and triage behavior
 
@@ -51,25 +51,37 @@ Lens includes a command palette, Rhai scripting and plugins, learned function si
 3. Open Lens, then drop a program into the window or choose **File → Open**. Press **Cmd+O** as a shortcut.
 4. Start in Overview, choose a function from the sidebar, and press **F5** for pseudocode. Press **Space** to switch between listing and graph views.
 
+## Command-line disassembly
+
+Decode instructions from a program or raw binary at a chosen address. For raw code, select the architecture with `--arch` and set `--base` when the address is not zero. `--count` is bounded to 1–4096 instructions.
+
+```sh
+/Applications/Lens.app/Contents/MacOS/Lens --disasm 0x1000 --count 32 /path/to/program
+/Applications/Lens.app/Contents/MacOS/Lens --arch ebpf --disasm 0 --count 8 /path/to/raw-ebpf.bin
+/Applications/Lens.app/Contents/MacOS/Lens --arch m6809 --disasm 0x8000 --count 32 /path/to/firmware.bin
+```
+
+The M6809 mode decodes raw code and classifies common branch/call/return flow, and the decompiler models a GNU-style ABI for common loads/stores, indexed and indirect addressing, arithmetic, comparisons, transfers, stack frames, mask-ordered `PSHS`/`PULS`/`PSHU`/`PULU` register operations, and condition-code writes through `ANDCC`/`ORCC`. The ABI is heuristic because M6809 toolchains vary; ELF loading and full instruction/flag semantics are not implemented.
+
 ## Use Lens from Codex or Claude Code
 
-Lens includes a local, read-only MCP server. It runs as a child process over stdio, analyzes the binary you pass on startup, and exposes tools for binary metadata, function listing, pseudocode, strings, and cross references. It does not open a port or require an AI API key; the CLI host uses its own signed-in account. Lens itself does not provide model access.
+Lens includes a local, read-only MCP server. It runs as a child process over stdio, supports current stateless MCP clients and the legacy initialize handshake, analyzes the binary you pass on startup, and exposes tools for binary metadata, function/import/export and memory-segment listing (including known prototype signatures), recovered and user-defined type layouts, caller/callee graphs, disassembly, pseudocode, bounded memory and pointer reads, strings, and cross references. Paged list/search tools return `results`, `total`, `offset`, `limit`, and `has_more`, so clients can continue until the full result is read. Pseudocode responses over 60,000 characters include an explicit truncation notice. It does not open a port or require an AI API key; the CLI host uses its own signed-in account. Sign in with `claude auth login` or `codex login`; Settings → Assistants → Test checks the CLI installation and sign-in; **Send test prompt** makes one short live request and may use your account usage. Lens also checks known ChatGPT/Codex app bundle locations on macOS, where the Codex CLI may be installed without being on the app's `PATH`. If Lens cannot find a CLI installed elsewhere, use **Choose…** beside its command to select the executable. Lens itself does not provide model access.
 
 For the packaged macOS app, register a target binary with either CLI (replace both paths):
 
 ```sh
-codex mcp add lens -- /Applications/Lens.app/Contents/MacOS/Lens mcp /path/to/program
-claude mcp add lens -- /Applications/Lens.app/Contents/MacOS/Lens mcp /path/to/program
+codex mcp add lens -- "/Applications/Lens.app/Contents/MacOS/Lens" mcp "/path/to/program"
+claude mcp add --transport stdio lens -- "/Applications/Lens.app/Contents/MacOS/Lens" mcp "/path/to/program"
 ```
 
 For a source checkout, use Cargo as the command instead:
 
 ```sh
-codex mcp add lens -- cargo run --quiet --manifest-path /path/to/Lens/app/Cargo.toml -- mcp /path/to/program
-claude mcp add lens -- cargo run --quiet --manifest-path /path/to/Lens/app/Cargo.toml -- mcp /path/to/program
+codex mcp add lens -- cargo run --quiet --manifest-path "/path/to/Lens/app/Cargo.toml" -- mcp "/path/to/program"
+claude mcp add --transport stdio lens -- cargo run --quiet --manifest-path "/path/to/Lens/app/Cargo.toml" -- mcp "/path/to/program"
 ```
 
-Restart the CLI session after adding the server. Each server configuration analyzes one binary; use a different server name and target path to add another. MCP tools are read-only and pseudocode is heuristic, so verify inferred names and types against the disassembly.
+Confirm that the server appears with `codex mcp list` or `claude mcp list`, then start a new CLI session and ask it to call `lens_get_binary_info`. Codex CLI shares its MCP configuration with the Codex desktop app. Each server configuration analyzes one binary; use a different server name and target path to add another. MCP tools are read-only and pseudocode is heuristic, so verify inferred names and types against the disassembly.
 
 The app is ad-hoc signed and not notarized. macOS may ask you to confirm the first launch. Keep Lens in a folder you can write to if you want to install updates from inside the app.
 

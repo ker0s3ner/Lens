@@ -19,6 +19,11 @@ pub enum Arch {
     Ppc32,
     Ppc64,
     M68k,
+    /// Motorola 6809 CPU family for raw firmware/code analysis.
+    M680x,
+    Sparc32,
+    Sparc64,
+    SysZ64,
     /// 64-bit extended Berkeley Packet Filter bytecode in ELF objects.
     Bpf,
     Other,
@@ -30,8 +35,8 @@ impl Arch {
     }
     pub fn bits(self) -> u32 {
         match self {
-            Arch::X16 => 16,
-            Arch::X86 | Arch::Arm32 | Arch::Thumb | Arch::RiscV32 | Arch::Mips32 | Arch::Ppc32 | Arch::M68k => 32,
+            Arch::X16 | Arch::M680x => 16,
+            Arch::X86 | Arch::Arm32 | Arch::Thumb | Arch::RiscV32 | Arch::Mips32 | Arch::Ppc32 | Arch::M68k | Arch::Sparc32 => 32,
             _ => 64,
         }
     }
@@ -50,17 +55,21 @@ impl Arch {
             Arch::Ppc32 => "PowerPC",
             Arch::Ppc64 => "PowerPC 64",
             Arch::M68k => "Motorola 68000",
+            Arch::M680x => "Motorola 6809",
+            Arch::Sparc32 => "SPARC V8",
+            Arch::Sparc64 => "SPARC V9",
+            Arch::SysZ64 => "IBM SystemZ 64",
             Arch::Bpf => "eBPF",
             Arch::Other => "unknown",
         }
     }
-    pub fn all() -> [Arch; 14] {
-        [Arch::X64, Arch::X86, Arch::X16, Arch::Arm64, Arch::Arm32, Arch::Thumb, Arch::RiscV64, Arch::RiscV32, Arch::Mips32, Arch::Mips64, Arch::Ppc32, Arch::Ppc64, Arch::M68k, Arch::Bpf]
+    pub fn all() -> [Arch; 18] {
+        [Arch::X64, Arch::X86, Arch::X16, Arch::Arm64, Arch::Arm32, Arch::Thumb, Arch::RiscV64, Arch::RiscV32, Arch::Mips32, Arch::Mips64, Arch::Ppc32, Arch::Ppc64, Arch::M68k, Arch::M680x, Arch::Sparc64, Arch::Sparc32, Arch::SysZ64, Arch::Bpf]
     }
     /// Fixed instruction size, when the architecture has one.
     pub fn fixed_width(self) -> Option<u64> {
         match self {
-            Arch::Arm64 | Arch::Arm32 | Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 => Some(4),
+            Arch::Arm64 | Arch::Arm32 | Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 | Arch::Sparc32 | Arch::Sparc64 => Some(4),
             Arch::Bpf => Some(8),
             _ => None,
         }
@@ -555,6 +564,9 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         EM_PPC => bin.arch = Arch::Ppc32,
         EM_PPC64 => bin.arch = Arch::Ppc64,
         goblin::elf::header::EM_68K => { bin.arch = Arch::M68k; bin.arch_name = "Motorola 68000".into(); },
+        goblin::elf::header::EM_SPARC | goblin::elf::header::EM_SPARC32PLUS => bin.arch = Arch::Sparc32,
+        goblin::elf::header::EM_SPARCV9 => bin.arch = Arch::Sparc64,
+        goblin::elf::header::EM_S390 if elf.is_64 => bin.arch = Arch::SysZ64,
         247 => { bin.arch = Arch::Bpf; bin.arch_name = "eBPF".into(); },
         _ => {}
     }
@@ -780,6 +792,21 @@ fn object_symbol_addr(sym: &goblin::elf::sym::Sym, bases: &[Option<u64>]) -> Opt
 
 /// Applies common static relocations to the synthetic memory image for ET_REL objects.
 /// Relocations that need a linker-created GOT/PLT or paired instruction sequence are left intact.
+fn s390_relocation_width_formula(r_type: u32) -> Option<(usize, u8)> {
+    Some(match r_type {
+        1 => (1, 0),  // R_390_8
+        3 => (2, 0),  // R_390_16
+        4 => (4, 0),  // R_390_32
+        5 => (4, 1),  // R_390_PC32
+        16 => (2, 1), // R_390_PC16
+        17 => (2, 3), // R_390_PC16DBL
+        19 => (4, 4), // R_390_PC32DBL
+        22 => (8, 0), // R_390_64
+        23 => (8, 1), // R_390_PC64
+        _ => return None,
+    })
+}
+
 fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases: &[Option<u64>]) -> (usize, usize) {
     use goblin::elf::header::*;
     use goblin::elf::reloc::*;
@@ -845,7 +872,10 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
                 }
                 continue;
             }
-            let (width, formula) = match (elf.header.e_machine, rel.r_type) {
+            let relocation = if elf.header.e_machine == EM_S390 {
+                s390_relocation_width_formula(rel.r_type)
+            } else {
+                Some(match (elf.header.e_machine, rel.r_type) {
                 (EM_X86_64, R_X86_64_64) => (8, 0),
                 (EM_X86_64, R_X86_64_PC32 | R_X86_64_PLT32) => (4, 1),
                 (EM_X86_64, R_X86_64_32 | R_X86_64_32S) => (4, 0),
@@ -875,8 +905,10 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
                 (EM_PPC64, R_PPC64_ADDR32) => (4, 0),
                 (EM_PPC64, R_PPC64_ADDR64) => (8, 0),
                 (EM_PPC64, R_PPC64_REL32) => (4, 1),
-                _ => { skipped += 1; continue; }
+                    _ => { skipped += 1; continue; }
+                })
             };
+            let Some((width, formula)) = relocation else { skipped += 1; continue; };
             let addend = if formula == 2 { rel.r_addend.unwrap_or(0) }
                 else { rel.r_addend.or_else(|| read_elf_word(bin, place, width)).unwrap_or(0) };
             let value = if formula == 0 || formula == 2 { (s as i128) + (addend as i128) }
@@ -891,6 +923,12 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
                         write_elf_word(bin, place, 4, patched as i32 as i64)
                     } else { false }
                 } else { false }
+            } else if matches!(formula, 3 | 4) {
+                let bits = if formula == 3 { 16 } else { 32 };
+                let shifted = value >> 1;
+                value % 2 == 0
+                    && (-(1i128 << (bits - 1))..(1i128 << (bits - 1))).contains(&shifted)
+                    && write_elf_word(bin, place, width, shifted as i64)
             } else {
                 write_elf_word(bin, place, width, value as i64)
             };
@@ -1789,5 +1827,13 @@ mod raw_tests {
         assert!(is_elf_function_type(goblin::elf::sym::STT_FUNC));
         assert!(is_elf_function_type(goblin::elf::sym::STT_GNU_IFUNC));
         assert!(!is_elf_function_type(goblin::elf::sym::STT_OBJECT));
+    }
+
+    #[test]
+    fn systemz_static_relocations_have_the_expected_fields() {
+        for (kind, expected) in [(1, (1, 0)), (3, (2, 0)), (4, (4, 0)), (5, (4, 1)), (16, (2, 1)), (17, (2, 3)), (19, (4, 4)), (22, (8, 0)), (23, (8, 1))] {
+            assert_eq!(s390_relocation_width_formula(kind), Some(expected), "R_390_{kind}");
+        }
+        assert_eq!(s390_relocation_width_formula(6), None); // GOT requires a linker-created entry.
     }
 }

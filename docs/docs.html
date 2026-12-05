@@ -128,9 +128,9 @@ log("done: " + functions().len() + " functions");</code></pre>
 <h2 id="formats">Supported formats</h2>
 <table><tr><th>Kind</th><th>Details</th></tr>
 <tr><td>Executables</td><td>PE (.exe, .dll), ELF including initial eBPF support, and Mach-O including universal binaries and .app bundles; supported chained-fixup imports are resolved</td></tr>
-<tr><td>CPUs</td><td>x86, x86-64, ARM64, ARM, RISC-V (32/64), MIPS, PowerPC</td></tr>
+<tr><td>CPUs</td><td>x86, x86-64, ARM64, ARM, RISC-V (32/64), MIPS, PowerPC, Motorola 68000, Motorola 6809 (raw code), SPARC V8/V9, IBM SystemZ 64</td></tr>
 <tr><td>Raw code</td><td>Hex text, .bin, Intel HEX, Motorola S-record (via Hex to Code)</td></tr>
-<tr><td>Pseudocode</td><td>Coverage varies by processor and instruction family. x86/x64 has the broadest coverage; ARM/Thumb, AArch64, RISC-V, MIPS, PowerPC, and eBPF support selected instruction and ABI semantics. Unknown operations remain visible as explicit intrinsics or unsupported instructions.</td></tr></table>
+<tr><td>Pseudocode</td><td>Coverage varies by processor and instruction family. x86/x64 has the broadest coverage; ARM/Thumb, AArch64, RISC-V, MIPS, PowerPC, Motorola 68000, SPARC, SystemZ, and eBPF support selected instruction and ABI semantics. Motorola 6809 currently provides raw-code decoding and common control-flow classification only. Unknown operations remain visible as explicit intrinsics or unsupported instructions.</td></tr></table>
 
 <h2 id="cli">Command line</h2>
 <pre><code>Lens.app/Contents/MacOS/Lens [file] [options]
@@ -148,7 +148,7 @@ log("done: " + functions().len() + " functions");</code></pre>
 <p>Open Settings with <kbd>Cmd</kbd>+<kbd>,</kbd>. It has five tabs.</p>
 <ul><li><strong>Fonts.</strong> Pick the code size, a code font and an interface font from the ones installed on your Mac, or point Lens at any <code>.ttf</code> or <code>.otf</code> file. The code font should be monospaced.</li>
 <li><strong>Keys.</strong> Every shortcut in the list can be changed. Click Change, press the keys, done. Lens refuses a combination that another action already uses. Reset puts one back, Reset all puts everything back.</li>
-<li><strong>Assistants.</strong> Lens can hand the function under the cursor to another tool. Claude Code (<code>claude -p</code>) and Codex (<code>codex exec</code>) are set up for you, and you can add any command. Lens sends your question and the decompiled function to the command on standard input and shows what it prints in the Assistant window (<kbd>Cmd</kbd>+<kbd>L</kbd>). <code>{file}</code>, <code>{func}</code> and <code>{addr}</code> are filled in, so <code>open -a Cursor {file}</code> works too (untick the answer box for apps that just open). The Test button checks the command exists. Claude Code and Codex must be installed and signed in on your Mac.</li>
+<li><strong>Assistants.</strong> Lens can hand the function under the cursor to another tool. Claude Code (<code>claude -p</code>) and Codex (<code>codex exec</code>) are set up for you, and you can add any command. Lens sends your question and the decompiled function to the command on standard input and shows its answer in the Assistant window (<kbd>Cmd</kbd>+<kbd>L</kbd>); Claude Code text streams in as it is generated. <code>{file}</code>, <code>{func}</code> and <code>{addr}</code> are filled in, so <code>open -a Cursor {file}</code> works too (untick the answer box for apps that just open). Test checks command availability and sign-in; <strong>Send test prompt</strong> makes one short live request from an isolated temporary folder and may use your account usage. Use Choose… beside a built-in CLI if it is outside the usual search paths. Claude Code and Codex must be installed and signed in on your Mac.</li>
 <li><strong>Updates and General.</strong> Theme, interface size, string length and update checks.</li></ul>
 <div class="note"><b>Privacy.</b> The function text goes only to the command you configured. Lens itself sends nothing anywhere except the update check to GitHub.</div>
 <h2 id="menus">Menu bar</h2>
@@ -163,7 +163,7 @@ log("done: " + functions().len() + " functions");</code></pre>
 
 <h2 id="limits">Limitations</h2>
 <ul><li>Lens is young. Expect rough edges on very large, obfuscated or unusual binaries.</li>
-<li>Processor support is uneven. Decoding does not guarantee complete control-flow recovery or accurate pseudocode for every instruction sequence. Some MIPS delay-slot and architecture-specific cases remain unsupported.</li>
+<li>Processor support is uneven. Decoding does not guarantee complete control-flow recovery or accurate pseudocode for every instruction sequence. MIPS delay-slot cases, SPARC annulled delay slots with memory or flag side effects and register-window transitions, and SystemZ condition-code masks and architecture-specific instructions remain partially unsupported.</li>
 <li>Type, switch-table, vtable, and debug-information recovery handle documented subsets. Check the <a href="https://github.com/ker0s3ner/Lens/blob/main/ROADMAP.md">roadmap</a> before relying on an inferred result.</li>
 <li>Debugger features depend on the platform, LLDB availability, target permissions, and system protections.</li>
 <li>The current downloadable release targets Apple Silicon macOS and is ad-hoc signed. It is not notarized.</li>

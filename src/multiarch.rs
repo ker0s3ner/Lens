@@ -1,4 +1,4 @@
-//! Non-x86 instruction decoding (ARM64, ARM, Thumb, RISC-V, MIPS, PowerPC, eBPF) through Capstone.
+//! Non-x86 instruction decoding (ARM64, ARM, Thumb, RISC-V, MIPS, PowerPC, M6809, SPARC, SystemZ, eBPF) through Capstone.
 //! Gives the analysis the same arch-neutral `Insn` summary the x86 path produces, and turns the
 //! text into coloured tokens for the listing.
 
@@ -34,6 +34,10 @@ fn build(arch: Arch, big: bool) -> Option<Capstone> {
         Arch::Ppc32 => Capstone::new().ppc().mode(ppc::ArchMode::Mode32).endian(endian).build(),
         Arch::Ppc64 => Capstone::new().ppc().mode(ppc::ArchMode::Mode64).endian(endian).build(),
         Arch::M68k => Capstone::new().m68k().mode(m68k::ArchMode::M68k000).build(),
+        Arch::M680x => Capstone::new().m680x().mode(m680x::ArchMode::M680x6809).build(),
+        Arch::Sparc32 => Capstone::new().sparc().mode(sparc::ArchMode::Default).build(),
+        Arch::Sparc64 => Capstone::new().sparc().mode(sparc::ArchMode::V9).build(),
+        Arch::SysZ64 => Capstone::new().sysz().mode(sysz::ArchMode::Default).build(),
         Arch::Bpf => Capstone::new().bpf().mode(bpf::ArchMode::Ebpf).endian(endian).build(),
         Arch::Other => return None,
     };
@@ -52,13 +56,76 @@ pub fn disasm(arch: Arch, big: bool, bytes: &[u8], addr: u64, max: usize) -> Vec
         let Some(cs) = cs else { return vec![] };
         let Ok(list) = (if max == 0 { cs.disasm_all(bytes, addr) } else { cs.disasm_count(bytes, addr, max) }) else { return vec![] };
         list.iter()
-            .map(|i| Raw {
+            .map(|i| {
+                let mut mnemonic = i.mnemonic().unwrap_or("").to_string();
+                let mut ops = i.op_str().unwrap_or("").to_string();
+                // Capstone's eBPF decoder drops MOVSX's source width, which
+                // is stored in the otherwise-unused offset field.
+                if arch == Arch::Bpf && matches!(mnemonic.as_str(), "mov" | "mov64") && i.bytes().len() >= 4 {
+                    let opcode = i.bytes()[0];
+                    let source_x = opcode & 0x08 != 0;
+                    let offset_bytes = &i.bytes()[2..4];
+                    let offset = if big {
+                        i16::from_be_bytes([offset_bytes[0], offset_bytes[1]])
+                    } else {
+                        i16::from_le_bytes([offset_bytes[0], offset_bytes[1]])
+                    };
+                    if source_x && matches!(offset, 8 | 16 | 32) {
+                        let class_width = if opcode & 0x07 == 0x04 { 32 } else { 64 };
+                        mnemonic = format!("movsx{offset}_{class_width}");
+                    }
+                }
+                // Capstone 5 renders every eBPF ATOMIC-mode store as legacy
+                // XADD and omits the immediate operation field. Recover the
+                // actual atomic operation from the raw instruction encoding.
+                if arch == Arch::Bpf && matches!(mnemonic.as_str(), "xaddw" | "xadddw") && i.bytes().len() >= 8 {
+                    let imm_bytes: [u8; 4] = i.bytes()[4..8].try_into().unwrap_or([0; 4]);
+                    let atomic = if big { u32::from_be_bytes(imm_bytes) } else { u32::from_le_bytes(imm_bytes) };
+                    let width = if mnemonic == "xaddw" { 32 } else { 64 };
+                    if matches!(atomic, 0x100 | 0x110) {
+                        // eBPF stores dst/src in low/high nibbles on little
+                        // endian, and high/low nibbles on big endian.
+                        let (dst, src) = if big {
+                            (i.bytes()[1] >> 4, i.bytes()[1] & 0x0f)
+                        } else {
+                            (i.bytes()[1] & 0x0f, i.bytes()[1] >> 4)
+                        };
+                        let offset_bytes: [u8; 2] = i.bytes()[2..4].try_into().unwrap_or([0; 2]);
+                        let offset = if big { i16::from_be_bytes(offset_bytes) } else { i16::from_le_bytes(offset_bytes) };
+                        let offset_text = if offset < 0 { format!("-0x{:X}", offset.unsigned_abs()) } else { format!("+0x{:X}", offset) };
+                        mnemonic = if atomic == 0x100 {
+                            ops = format!("r{dst}, [r{src}{offset_text}]");
+                            format!("atomic_load_acq{width}")
+                        } else {
+                            ops = format!("[r{dst}{offset_text}], r{src}");
+                            format!("atomic_store_rel{width}")
+                        };
+                    }
+                    let operation = match atomic {
+                        0x01 => Some(("add", true)),
+                        0x40 => Some(("or", false)),
+                        0x41 => Some(("or", true)),
+                        0x50 => Some(("and", false)),
+                        0x51 => Some(("and", true)),
+                        0xa0 => Some(("xor", false)),
+                        0xa1 => Some(("xor", true)),
+                        0xe1 => Some(("xchg", true)),
+                        0xf1 => Some(("cmpxchg", true)),
+                        _ => None,
+                    };
+                    if !matches!(atomic, 0x100 | 0x110) {
+                    if let Some((operation, fetch)) = operation {
+                        mnemonic = format!("atomic_{operation}{width}{}", if fetch { "_fetch" } else { "" });
+                    }
+                    }
+                }
+                Raw {
                 addr: i.address(),
                 len: i.len(),
                 bytes: i.bytes().to_vec(),
-                mnemonic: i.mnemonic().unwrap_or("").to_string(),
-                ops: i.op_str().unwrap_or("").to_string(),
-            })
+                mnemonic,
+                ops,
+            }})
             .collect()
     })
 }
@@ -77,8 +144,20 @@ fn parse_num(t: &str) -> Option<u64> {
         Some(r) => (true, r),
         None => (false, t),
     };
-    let v = if let Some(h) = t.strip_prefix("0x") { u64::from_str_radix(h, 16).ok()? } else { t.parse::<u64>().ok()? };
+    let v = if let Some(h) = t.strip_prefix("0x") {
+        u64::from_str_radix(h, 16).ok()?
+    } else if let Some(h) = t.strip_prefix('$') {
+        u64::from_str_radix(h, 16).ok()?
+    } else {
+        t.parse::<u64>().ok()?
+    };
     Some(if neg { v.wrapping_neg() } else { v })
+}
+
+fn is_sysz_compare_branch(mnemonic: &str) -> bool {
+    ["clgrj", "cgrj", "clrj", "crj", "clgij", "cgij", "clij", "cij"].iter().any(|base| {
+        mnemonic.strip_prefix(base).is_some_and(|suffix| matches!(suffix, "" | "e" | "h" | "l" | "lh" | "ne" | "he" | "nl" | "le" | "nh"))
+    })
 }
 
 /// The last operand that is a plain number, e.g. the target of `b.eq 0x1000` or `tbz w0, #3, 0x1000`.
@@ -97,8 +176,9 @@ fn first_reg(ops: &str) -> &str {
 const ARM_CC: [&str; 15] = ["eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt"];
 
 fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8]) -> (Flow, u64) {
-    let tgt = last_target(ops).unwrap_or(0);
-    let direct = tgt != 0;
+    let parsed_target = last_target(ops);
+    let tgt = parsed_target.unwrap_or(0);
+    let direct = parsed_target.is_some();
     let pick = |direct_flow: Flow, indirect_flow: Flow| if direct { (direct_flow, tgt) } else { (indirect_flow, 0) };
     match arch {
         Arch::Arm64 => match mn {
@@ -216,6 +296,23 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
             "bcc" | "bcs" | "beq" | "bge" | "bgt" | "bhi" | "bhs" | "blo" | "ble" | "bls" | "blt" | "bmi" | "bne" | "bpl" | "bvc" | "bvs" | "bt" | "bf" => pick(Flow::CondJump, Flow::Normal),
             _ => (Flow::Normal, 0),
         },
+        Arch::M680x => match mn {
+            "rts" | "rti" => (Flow::Ret, 0),
+            "puls" if ops.split(',').any(|register| register.trim() == "pc") => (Flow::Ret, 0),
+            "pulu" if ops.split(',').any(|register| register.trim() == "pc") => (Flow::IndirectJump, 0),
+            "tfr" if ops.split(',').nth(1).is_some_and(|register| register.trim() == "pc") => (Flow::IndirectJump, 0),
+            "exg" if ops.split(',').any(|register| register.trim() == "pc") => (Flow::IndirectJump, 0),
+            "jsr" | "bsr" | "lbsr" => pick(Flow::Call, Flow::IndirectCall),
+            "jmp" | "bra" | "lbra" => pick(Flow::Jump, Flow::IndirectJump),
+            "brn" => (Flow::Normal, 0),
+            "swi" | "swi2" | "swi3" => (Flow::Stop, 0),
+            "beq" | "bne" | "bhi" | "bls" | "bcc" | "bhs" | "bcs" | "blo"
+            | "bvc" | "bvs" | "bpl" | "bmi" | "bge" | "blt" | "bgt" | "ble"
+            | "lbeq" | "lbne" | "lbhi" | "lbls" | "lbcc" | "lbhs" | "lbcs" | "lblo"
+            | "lbvc" | "lbvs" | "lbpl" | "lbmi" | "lbge" | "lblt" | "lbgt" | "lble"
+            | "brset" | "brclr" => pick(Flow::CondJump, Flow::Normal),
+            _ => (Flow::Normal, 0),
+        },
         Arch::Bpf => {
             if mn == "exit" { return (Flow::Ret, 0); }
             // A source-register nibble of 1 marks a relative pseudo-call to
@@ -243,6 +340,37 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
             }
             (Flow::Normal, 0)
         }
+        Arch::Sparc32 | Arch::Sparc64 => match mn {
+            "ret" | "retl" => (Flow::Ret, 0),
+            "call" => pick(Flow::Call, Flow::IndirectCall),
+            "jmpl" => {
+                let ops = ops.replace(' ', "");
+                if ops.ends_with(",%g0") && (ops.starts_with("%i7+") || ops.starts_with("%o7+")) {
+                    (Flow::Ret, 0)
+                } else if ops.ends_with(",%g0") {
+                    (Flow::IndirectJump, 0)
+                } else {
+                    (Flow::IndirectCall, 0)
+                }
+            }
+            _ if mn == "ba" || mn.starts_with("ba,") => pick(Flow::Jump, Flow::IndirectJump),
+            _ if mn == "bn" || mn.starts_with("bn,") => (Flow::Normal, 0),
+            "unimp" | "ta" => (Flow::Stop, 0),
+            _ if mn.starts_with('b') || mn.starts_with("fb") || mn.starts_with("cb") => pick(Flow::CondJump, Flow::Normal),
+            _ => (Flow::Normal, 0),
+        },
+        Arch::SysZ64 => match mn {
+            "br" if matches!(ops.trim(), "%r14" | "r14") => (Flow::Ret, 0),
+            "br" | "bcr" => (Flow::IndirectJump, 0),
+            "brasl" | "bras" => pick(Flow::Call, Flow::IndirectCall),
+            "basr" => (Flow::IndirectCall, 0),
+            "j" | "jg" | "b" => pick(Flow::Jump, Flow::IndirectJump),
+            "brc" | "brcl" if ops.trim_start().starts_with("15,") => pick(Flow::Jump, Flow::IndirectJump),
+            "je" | "jne" | "jz" | "jnz" | "jh" | "jhe" | "jl" | "jle" | "jo" | "jno" | "jm" | "jnm" | "jp" | "jnp" | "jge" | "jgt" | "jlt" | "jnhe" | "jnh" | "jnl" | "jnle" | "brc" | "brcl" | "brct" | "brctg" => pick(Flow::CondJump, Flow::Normal),
+            m if is_sysz_compare_branch(m) => pick(Flow::CondJump, Flow::Normal),
+            "svc" | "trap" | "sigp" => (Flow::Stop, 0),
+            _ => (Flow::Normal, 0),
+        },
         _ => (Flow::Normal, 0),
     }
 }
@@ -353,6 +481,9 @@ fn is_reg(arch: Arch, t: &str) -> bool {
         Arch::Mips32 | Arch::Mips64 => b[0] == b'$',
         Arch::Ppc32 | Arch::Ppc64 => (b.len() >= 2 && matches!(b[0], b'r' | b'f' | b'v' | b'c') && t[1..].chars().all(|c| c.is_ascii_digit())) || t.starts_with("cr"),
         Arch::M68k => matches!(t, "sp" | "pc" | "sr" | "ccr") || (b.len() == 2 && matches!(b[0], b'd' | b'a') && b[1].is_ascii_digit()),
+        Arch::M680x => matches!(t, "a" | "b" | "d" | "cc" | "dp" | "x" | "y" | "u" | "s" | "pc"),
+        Arch::Sparc32 | Arch::Sparc64 => matches!(t, "sp" | "fp" | "pc" | "%g0" | "%sp" | "%fp") || t.starts_with('%'),
+        Arch::SysZ64 => b.len() >= 2 && matches!(b[0], b'r' | b'f' | b'a') && t[1..].chars().all(|c| c.is_ascii_digit()),
         Arch::Bpf => b.len() >= 2 && b[0] == b'r' && t[1..].chars().all(|c| c.is_ascii_digit()) && t[1..].parse::<u8>().is_ok_and(|n| n <= 10),
         _ => false,
     }

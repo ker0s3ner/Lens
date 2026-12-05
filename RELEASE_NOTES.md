@@ -1,3 +1,23 @@
+# Lens 1.1.0 — Stokes
+
+Lens 1.1.0 expands the local analysis workflow with a stdio MCP server, signed-in local AI CLI support, and broader processor semantics. The release's provisional source-based IDA Pro feature estimate is 55.4%; see the roadmap for the method and uncertainty.
+
+## New
+- Add a local, read-only MCP server for Codex and Claude Code, with paginated analysis tools, memory and pointer reads, type layouts, and modern plus legacy MCP handshakes.
+- Connect the assistant panel to the user's signed-in Claude Code or Codex CLI without a separate API key; stream replies, stop running requests, choose CLI paths, and send an explicit live connection check.
+- Expand pseudocode and control-flow support for SPARC, SystemZ, and Motorola 6809; improve AArch64 scalar/vector floating-point, RISC-V ABI handling, and eBPF atomic and shift semantics.
+- Recover additional SPARC jump tables and safer conditional-diamond values; retain architecture-specific behavior explicitly when generic C would be misleading.
+- Improve MCP search and graph pagination, memory inspection, user/debug type layouts, and setup guidance for Codex and Claude Code.
+
+## Fixed
+- Prevent stale condition flags and incorrect direct-branch classification at address zero.
+- Bound assistant and MCP input/output, isolate live assistant probes from the current project, and terminate nested CLI processes on stop or timeout.
+- Improve CLI discovery from GUI launches and handle paths containing spaces.
+- Keep decompiler propagation conservative around side effects, reassignment, conflicting paths, and unsupported architecture behavior.
+
+## Removed
+No user-facing analysis capabilities were removed in this release.
+
 # Lens 1.0.0 — Stokes
 
 Lens 1.0.0 is the first major release. It brings the accumulated analysis, type recovery, debugger, and malware-triage work from the 0.6 series into the Stokes release line. The release overlay appears the first time this version starts and can be reopened from **Help → What’s New**.

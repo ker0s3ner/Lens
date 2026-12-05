@@ -66,7 +66,7 @@ fn array_records(an: &analysis::Analysis) -> Vec<serde_json::Value> {
 fn cli(args: &[String]) -> bool {
     if let Some(a) = args.iter().position(|a| a == "--arch").and_then(|i| args.get(i + 1)) {
         let want = a.to_lowercase().replace(['-', ' '], "");
-        let want = match want.as_str() { "ppc" | "ppc32" => "powerpc".to_string(), "ppc64" => "powerpc64".to_string(), "arm" | "arm32" => "arm(32".to_string(), "thumb" | "thumb2" | "armthumb" => "armthumb".to_string(), "x64" | "amd64" => "x8664".to_string(), "i386" | "i686" => "x86".to_string(), "m68k" | "68k" | "m68000" => "motorola68000".to_string(), "bpf" => "ebpf".to_string(), w => w.to_string() };
+        let want = match want.as_str() { "ppc" | "ppc32" => "powerpc".to_string(), "ppc64" => "powerpc64".to_string(), "arm" | "arm32" => "arm(32".to_string(), "thumb" | "thumb2" | "armthumb" => "armthumb".to_string(), "x64" | "amd64" => "x8664".to_string(), "i386" | "i686" => "x86".to_string(), "m68k" | "68k" | "m68000" => "motorola68000".to_string(), "m680x" | "m6809" | "6809" => "motorola6809".to_string(), "bpf" => "ebpf".to_string(), w => w.to_string() };
         let arch = loader::Arch::all().into_iter().find(|x| x.name().to_lowercase().replace([' ', '-'], "").starts_with(&want));
         let base = args.iter().position(|a| a == "--base").and_then(|i| args.get(i + 1)).and_then(|b| dialogs::parse_addr(b)).unwrap_or(0);
         if let Some(x) = arch {
@@ -95,7 +95,8 @@ fn cli(args: &[String]) -> bool {
     let patch = arg_of("--patch");
     let report = report || json_report || args.iter().any(|a| a == "--dbg-test") || script.is_some() || sig_apply || patch.is_some();
     let dec = args.iter().position(|a| a == "--decompile").and_then(|i| args.get(i + 1)).cloned();
-    if !report && dec.is_none() {
+    let disasm = arg_of("--disasm").and_then(|address| dialogs::parse_addr(&address));
+    if !report && dec.is_none() && disasm.is_none() {
         return false;
     }
     let bin = match loader::load(&file) {
@@ -105,6 +106,20 @@ fn cli(args: &[String]) -> bool {
             return true;
         }
     };
+    if let Some(mut address) = disasm {
+        let count = arg_of("--count").and_then(|value| value.parse::<usize>().ok()).unwrap_or(32).clamp(1, 4096);
+        for _ in 0..count {
+            let Some(instruction) = multiarch::one(&bin, address) else {
+                eprintln!("No instruction decoded at {address:X}");
+                break;
+            };
+            let bytes = instruction.bytes.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ");
+            println!("{address:08X}  {bytes:<24}  {} {}", instruction.mnemonic, instruction.ops);
+            let Some(next) = address.checked_add(instruction.len as u64) else { break; };
+            address = next;
+        }
+        return true;
+    }
     // Keep CLI reports aligned with the GUI: load saved annotations before
     // analysis so user-created functions, data definitions, prototypes, and
     // names all participate in the same analysis/decompiler pass.

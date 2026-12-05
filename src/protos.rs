@@ -494,12 +494,18 @@ void *WinHttpOpenRequest(void *connection, const uint16_t *verb, const uint16_t 
 BOOL WinHttpSendRequest(void *request, const uint16_t *headers, DWORD headers_length, void *optional, DWORD optional_length, DWORD total_length, uintptr_t context);
 BOOL WinHttpReceiveResponse(void *request, void *reserved); BOOL WinHttpReadData(void *request, void *buffer, DWORD bytes_to_read, DWORD *bytes_read); BOOL WinHttpCloseHandle(void *handle);
 void *InternetOpenW(LPCWSTR agent, DWORD access_type, LPCWSTR proxy, LPCWSTR proxy_bypass, DWORD flags);
+void *InternetOpenA(LPCSTR agent, DWORD access_type, LPCSTR proxy, LPCSTR proxy_bypass, DWORD flags);
 void *InternetConnectW(void *internet, LPCWSTR server, WORD port, LPCWSTR username, LPCWSTR password, DWORD service, DWORD flags, uintptr_t context);
+void *InternetConnectA(void *internet, LPCSTR server, WORD port, LPCSTR username, LPCSTR password, DWORD service, DWORD flags, uintptr_t context);
 void *HttpOpenRequestW(void *connection, LPCWSTR verb, LPCWSTR object, LPCWSTR version, LPCWSTR referrer, const uint16_t **accept_types, DWORD flags, uintptr_t context);
+void *HttpOpenRequestA(void *connection, LPCSTR verb, LPCSTR object, LPCSTR version, LPCSTR referrer, const char **accept_types, DWORD flags, uintptr_t context);
 BOOL HttpSendRequestW(void *request, LPCWSTR headers, DWORD headers_length, void *optional, DWORD optional_length);
+BOOL HttpSendRequestA(void *request, LPCSTR headers, DWORD headers_length, void *optional, DWORD optional_length);
 void *InternetOpenUrlW(void *internet, LPCWSTR url, LPCWSTR headers, DWORD headers_length, DWORD flags, uintptr_t context);
+void *InternetOpenUrlA(void *internet, LPCSTR url, LPCSTR headers, DWORD headers_length, DWORD flags, uintptr_t context);
 BOOL InternetReadFile(void *handle, void *buffer, DWORD bytes_to_read, DWORD *bytes_read);
 BOOL InternetSetOptionW(void *handle, DWORD option, void *buffer, DWORD buffer_length); BOOL InternetQueryOptionW(void *handle, DWORD option, void *buffer, DWORD *buffer_length);
+BOOL InternetSetOptionA(void *handle, DWORD option, void *buffer, DWORD buffer_length); BOOL InternetQueryOptionA(void *handle, DWORD option, void *buffer, DWORD *buffer_length);
 BOOL InternetCloseHandle(void *handle); HRESULT URLDownloadToFileW(void *caller, LPCWSTR url, LPCWSTR file_name, DWORD reserved, void *callback);
 HRESULT URLDownloadToFileA(void *caller, const char *url, const char *file_name, DWORD reserved, void *callback);
 HRESULT URLDownloadToCacheFileA(void *caller, const char *url, char *file_name, DWORD buffer_length, DWORD reserved, void *callback);

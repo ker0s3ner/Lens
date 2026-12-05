@@ -194,10 +194,12 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn load_prefs() -> Prefs {
-    std::fs::read_to_string(config_dir().join("prefs.json"))
+    let mut prefs: Prefs = std::fs::read_to_string(config_dir().join("prefs.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    crate::custom::upgrade_default_integration_commands(&mut prefs.integrations);
+    prefs
 }
 
 pub fn save_prefs(p: &Prefs) {

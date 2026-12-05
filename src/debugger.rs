@@ -467,6 +467,9 @@ fn abi_return_register(arch: crate::loader::Arch) -> Option<&'static str> {
         crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64 => Some("v0"),
         crate::loader::Arch::Ppc32 | crate::loader::Arch::Ppc64 => Some("r3"),
         crate::loader::Arch::M68k => Some("d0"),
+        crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64 => Some("o0"),
+        crate::loader::Arch::SysZ64 => Some("r2"),
+        crate::loader::Arch::M680x => None,
         crate::loader::Arch::Bpf => None,
         crate::loader::Arch::Other => None,
     }

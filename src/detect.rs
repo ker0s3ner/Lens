@@ -767,7 +767,7 @@ fn bundle_info(path: &str) -> (Vec<String>, Vec<(String, String)>) {
 // ---------------------------------------------------------------- capabilities
 
 const CAPS: &[(&str, &[&str])] = &[
-    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "WSASend", "WSASendTo", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "InternetWriteFile", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "curl_easy_send", "CFNetwork", "CFWriteStreamWrite", "NSURLSession", "NSURLConnection", "send", "sendto", "sendmsg", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
+    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "WSASend", "WSASendTo", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "InternetWriteFile", "InternetSetOption", "InternetQueryOption", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "curl_easy_send", "CFNetwork", "CFWriteStreamWrite", "NSURLSession", "NSURLConnection", "send", "sendto", "sendmsg", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
     ("Files", &["CreateFile", "ReadFile", "WriteFile", "DeleteFile", "FindFirstFile", "CopyFile", "MoveFile", "fopen", "fread", "fwrite", "unlink", "unlinkat", "opendir", "readdir", "stat", "NSFileManager", "open", "openat", "rename", "renameat", "renameat2", "copy_file_range", "splice", "mkdir", "shm_open", "shm_unlink", "fallocate", "ftruncate"]),
     ("Filesystem permissions", &["chmod", "fchmod", "fchmodat", "lchmod", "SetFilePermissions", "SetFileAttributes"]),
     ("File replacement", &["rename", "renameat", "renameat2", "renamex_np", "MoveFile", "MoveFileEx", "ReplaceFile"]),
@@ -1338,6 +1338,9 @@ fn native_conv(arch: Arch, is_pe: bool) -> Option<&'static str> {
         Arch::Mips32 | Arch::Mips64 => "MIPS o32/n64 ($a0–$a3)",
         Arch::Ppc32 | Arch::Ppc64 => "PowerPC ABI (r3–r10)",
         Arch::M68k => "Motorola 68000 ABI (d0/d1 results, stack arguments)",
+        Arch::Sparc32 => "SPARC V8 ABI (i0–i5 args, i0 result)",
+        Arch::Sparc64 => "SPARC V9 ABI (i0–i5 args, i0 result)",
+        Arch::SysZ64 => "Linux s390x ABI (r2–r6 args, r2 result)",
         _ => return None,
     })
 }
