@@ -1,3 +1,393 @@
+# Lens 1.1.0 — Stokes
+
+Lens 1.1.0 expands the local analysis workflow with a stdio MCP server, signed-in local AI CLI support, and broader processor semantics. The release's provisional source-based IDA Pro feature estimate is 55.4%; see the roadmap for the method and uncertainty.
+
+## New
+- Add a local, read-only MCP server for Codex and Claude Code, with paginated analysis tools, memory and pointer reads, type layouts, and modern plus legacy MCP handshakes.
+- Connect the assistant panel to the user's signed-in Claude Code or Codex CLI without a separate API key; stream replies, stop running requests, choose CLI paths, and send an explicit live connection check.
+- Expand pseudocode and control-flow support for SPARC, SystemZ, and Motorola 6809; improve AArch64 scalar/vector floating-point, RISC-V ABI handling, and eBPF atomic and shift semantics.
+- Recover additional SPARC jump tables and safer conditional-diamond values; retain architecture-specific behavior explicitly when generic C would be misleading.
+- Improve MCP search and graph pagination, memory inspection, user/debug type layouts, and setup guidance for Codex and Claude Code.
+
+## Fixed
+- Prevent stale condition flags and incorrect direct-branch classification at address zero.
+- Bound assistant and MCP input/output, isolate live assistant probes from the current project, and terminate nested CLI processes on stop or timeout.
+- Improve CLI discovery from GUI launches and handle paths containing spaces.
+- Keep decompiler propagation conservative around side effects, reassignment, conflicting paths, and unsupported architecture behavior.
+
+## Removed
+No user-facing analysis capabilities were removed in this release.
+
+# Lens 1.0.0 — Stokes
+
+Lens 1.0.0 is the first major release. It brings the accumulated analysis, type recovery, debugger, and malware-triage work from the 0.6 series into the Stokes release line. The release overlay appears the first time this version starts and can be reopened from **Help → What’s New**.
+
+## New
+- Add a first-launch release overlay with separate New, Fixed, and Removed sections.
+- Remember the last release whose notes were dismissed, so the overlay appears once per version.
+- Type Windows ACL and security-descriptor APIs for pseudocode and watched-call arguments.
+- Add static access-control evidence and a dedicated dynamic trace category.
+- Highlight bounded object-security setter calls followed by process creation, with call-site and trace-step evidence.
+- Add typed Windows token and privilege APIs with static import evidence and bounded runtime correlation.
+- Add typed Windows registry APIs and correlate observed key activity with later removals.
+- Analyze ELF eBPF files with selected relocations, control flow, calling convention, and pseudocode support.
+- Name 20 common eBPF helper calls and recover supported base BTF types and globals.
+- Import supported DWARF and CodeView/PDB names and types into pseudocode.
+- Recover supported frame-based locals and floating-point argument locations across more processor ABIs.
+- Improve switch-table recovery and safe control-flow merge expressions.
+- Recover nested fixed-array indexes, flexible-array records, and compiler-scaled pointer indexes.
+- Scan file-backed sections for bounded entropy evidence and link static malware clues to import call sites.
+- Expose bounded section entropy measurements in overview, CLI text, and JSON output.
+- Link static capability signals to bounded import call sites and containing functions.
+- Add aligned debugger memory read/write watchpoints and retain watched-call registers, stack values, and bounded string previews.
+- Correlate bounded read, cryptography, file-change, memory-write, execution-control, token-change, and access-control events in dynamic traces.
+- Reduce dense call-graph drawing work by batching edges and caching labels.
+- Read ELF, PE, and Mach-O file-backed sections through shared storage, copying data only when an edit needs it.
+- Expand the GitHub Pages release archive and keep the same release sections in GitHub and in the app.
+
+## Fixed
+- Keep dense call-graph rendering responsive by reducing per-edge drawing submissions and label allocations.
+- Fall back to raw bounded symbol names when demangling fails.
+- Bound trace correlation searches and preserve uncertainty about API success, target identity, and malicious intent.
+- Preserve user annotations and settings across app updates.
+
+## Removed
+- No user-facing analysis capabilities were removed in this release.
+
+The source-based IDA Pro estimate remains 50.3% through the 0.6.561 audit (approximate 46.8–53.8% range). The 1.0.0 additions have not received a separate parity audit. This estimate measures feature coverage, not runtime equivalence.
+# Lens 0.6.562 — Fourier
+
+Windows ACL and security-descriptor APIs now have typed prototypes for pseudocode and watched-call arguments. Static triage groups descriptor inspection and modification APIs; dynamic review adds an access-control category and highlights bounded object-security changes followed by process creation. Temporal order does not establish that the same object was changed, that an API succeeded, or that the activity is malicious.
+
+- Type `GetNamedSecurityInfoA/W` object names, object kinds, security flags, and returned descriptor components.
+- Type `SetNamedSecurityInfoA/W` object names, security flags, owner/group SIDs, and ACL arguments.
+- Type handle-based `GetSecurityInfo` and `SetSecurityInfo` calls.
+- Type `SetEntriesInAclA/W` explicit-entry arrays and old/new ACL pointers.
+- Type `AccessCheck` token, requested access, privilege-set buffers, granted mask, and result outputs.
+- Type `PrivilegeCheck` required-privilege input and result output.
+- Type ACL initialization, validation, information query, and ACE lookup APIs.
+- Type access-allowed and access-denied ACE insertion, including the extended flag variants.
+- Type `DeleteAce` ACL and entry-index arguments.
+- Type ANSI and wide SDDL-to-security-descriptor conversion APIs.
+- Type ANSI and wide security-descriptor-to-SDDL conversion APIs.
+- Type ANSI and wide SID-to-string and string-to-SID conversion APIs.
+- Type `GetFileSecurityA/W` descriptor-buffer and required-size outputs.
+- Type `SetFileSecurityA/W` security flags and descriptor inputs.
+- Type `SetKernelObjectSecurity` object handle, security flags, and descriptor.
+- Type native `Nt/ZwSetSecurityObject` object handles, flags, and descriptor pointers.
+- Type security-descriptor initialization and validation calls.
+- Type descriptor DACL, owner, and group getters/setters with presence/defaulted outputs.
+- Type relative/absolute descriptor conversion APIs and their size buffers.
+- Type generic access-mask mapping, well-known SID creation, and SID equality.
+- Add a dedicated static capability group and explainable access-control triage signal.
+- Categorize observed ACL, SID, and security-descriptor APIs in debugger trace review.
+- Correlate bounded object-security setter calls followed by process creation, retaining call-site and trace-step evidence.
+- Bound the new sequence to 32 intervening API calls and 256 trace steps.
+- Keep the sequence heuristic and preserve ambiguity about target-object identity and API success.
+- Keep descriptor/ACL structures as typed pointers; bounded string previews still require the existing opt-in.
+
+GitHub Actions run [46322768066](https://github.com/ker0s3ner/Lens/actions/runs/46322768066) passed unit tests, the analysis smoke corpus, deterministic golden analysis, and Apple Silicon packaging; release publication is skipped on draft PR #26. No local build or installation was performed. The last full source-based IDA estimate is 50.3% through 0.6.561; 0.6.562 awaits re-scoring.
+
+# Lens 0.6.561 — Fourier
+
+Windows access-token and privilege APIs now have typed signatures for pseudocode and watched-call argument inspection. Static triage surfaces token security imports, and dynamic traces categorize observed token calls and correlate token-state changes followed by process creation. These are capability and timing clues; they do not prove privilege elevation, successful token changes, or causation.
+
+- Type `OpenProcessToken` and `OpenThreadToken` handle, access-mask, and output arguments.
+- Type `GetTokenInformation` input class, output buffer, byte size, and returned length.
+- Type `SetTokenInformation` input class, structure pointer, and size.
+- Type `AdjustTokenPrivileges` state, previous-state, and length arguments.
+- Type `AdjustTokenGroups` state, previous-state, and length arguments.
+- Type ANSI and wide `LookupPrivilegeValueA/W` system and privilege-name pointers.
+- Type ANSI and wide `LookupPrivilegeNameA/W` LUID and output-name buffers.
+- Type ANSI and wide `LookupPrivilegeDisplayNameA/W` name, display buffer, size, and language output.
+- Type `CheckTokenMembership` SID and membership output.
+- Type `CheckTokenMembershipEx` flags and membership output.
+- Type `CreateRestrictedToken` SID and privilege array inputs plus returned token handle.
+- Type `DuplicateToken` impersonation level and returned token handle.
+- Type `DuplicateTokenEx` access, security attributes, impersonation level, token type, and returned handle.
+- Type `ImpersonateLoggedOnUser` and its token handle.
+- Type `ImpersonateSelf` and its impersonation level.
+- Type `RevertToSelf` and its Boolean result.
+- Type `SetThreadToken` optional thread pointer and token handle.
+- Type `CreateProcessAsUserA/W` and `CreateProcessWithTokenW` token, command, environment, startup, and process-information arguments.
+- Type native `Nt/ZwOpenProcessToken` output token, process, and access arguments.
+- Type native `Nt/ZwOpenThreadToken` thread, access, self-open flag, and output token.
+- Type native `Nt/ZwQueryInformationToken` information class, output buffer, and lengths.
+- Type native `Nt/ZwSetInformationToken` information class, input structure, and size.
+- Type native `Nt/ZwAdjustPrivilegesToken` privilege state, previous-state buffer, and lengths.
+- Type native `Nt/ZwDuplicateToken` output handle, access, object attributes, and token mode.
+- Type native `Nt/ZwImpersonateThread` thread handles and security-quality-of-service pointer.
+- Add a dedicated static capability group for Win32 and native token and privilege imports.
+- Show an explainable token-operation triage signal while acknowledging legitimate security-tool use.
+- Categorize observed token APIs under a dedicated debugger trace category.
+- Highlight bounded token-state-change → process-creation sequences in dynamic trace review.
+- Retain ordered API names, steps, and call-site addresses for the sequence and JSON export.
+- Bound correlation to 32 intervening API calls and 256 trace steps.
+- Keep sequence matching explicitly heuristic; timing does not prove a shared security context or causal relationship.
+
+GitHub Actions run [46321607022](https://github.com/ker0s3ner/Lens/actions/runs/46321607022) passed unit, smoke, golden-analysis, and Apple Silicon packaging; publication was skipped on draft PR #26. No local build or installation was performed. The cumulative source-based estimate through 0.6.561 is 50.3% weighted feature coverage (approximate 46.8–53.8% uncertainty); runtime equivalence remains unverified.
+
+# Lens 0.6.560 — Fourier
+
+Windows registry analysis now covers more ANSI, Unicode, and native APIs. The built-in prototypes improve imported-call pseudocode and debugger argument previews, while dynamic trace review correlates registry key activity with observed value or key removal. These are bounded heuristics: the trace does not establish key identity or API success.
+
+- Type ANSI and wide-character `RegOpenKeyExA/W` calls.
+- Type ANSI and wide-character `RegCreateKeyExA/W` calls, including output handles and disposition.
+- Type ANSI `RegSetValueExA` and `RegQueryValueExA` buffers alongside the existing wide variants.
+- Type ANSI `RegDeleteValueA` and `RegDeleteKeyA` calls.
+- Type ANSI `RegDeleteTreeA` calls.
+- Type ANSI and wide `RegDeleteKeyExA/W` calls.
+- Type ANSI `RegEnumKeyExA` output buffers and lengths.
+- Type ANSI `RegEnumValueA` names, data, and output lengths.
+- Type ANSI `RegGetValueA` path, name, flags, type, and output buffer arguments.
+- Type ANSI and wide `RegQueryInfoKeyA/W` metadata outputs.
+- Type ANSI and wide `RegSetKeyValueA/W` paths, names, data, and byte counts.
+- Type `RegOpenCurrentUser` access and output-handle arguments.
+- Type ANSI and wide `RegConnectRegistryA/W` machine names and output handles.
+- Type `RegFlushKey`.
+- Type ANSI and wide `RegLoadKeyA/W` and `RegSaveKeyA/W` paths.
+- Type native `NtDeleteKey` and `ZwDeleteKey` calls.
+- Type native `NtDeleteValueKey` and `ZwDeleteValueKey` calls.
+- Expand static registry capability evidence to native query, enumeration, load/save, and key-management imports.
+- Include native key/value deletion APIs in configuration-removal clues.
+- Correlate bounded key-open activity followed by observed registry value or key removal.
+- Bound each registry correlation to 32 intervening calls and 256 trace steps.
+- Retain ordered API names, trace steps, and call-site addresses in sequence evidence.
+- Show a readable registry-removal sequence label in dynamic trace review.
+- Capture bounded `RegSetKeyValueA/W` input data when watched-buffer capture is enabled.
+- Keep correlation heuristic: the sequence does not prove the same key was affected or that either API succeeded.
+
+GitHub Actions run [46318863644](https://github.com/ker0s3ner/Lens/actions/runs/46318863644) passed unit, smoke, golden-analysis, and Apple Silicon packaging; publication was skipped on draft PR #26. No local build or installation was performed. The combined candidate estimate is reported for 0.6.561.
+
+# Lens 0.6.559 — Fourier
+
+Static malware triage now measures entropy by file-backed section and gives analysts bounded, navigable evidence. Large sections are sampled evenly with a strict per-section byte cap; executable and writable flags remain visible so high-entropy data is not presented as a malware verdict.
+
+- Calculate Shannon entropy separately for each file-backed section.
+- Skip sections smaller than 1 KiB to avoid noisy tiny samples.
+- Sample large sections evenly across their full byte range.
+- Cap the entropy sample at 64 KiB per section and analysis at 128 eligible sections.
+- Report sampled bytes separately from total file-backed bytes.
+- Retain each section's virtual address and file offset.
+- Expose executable and writable permission flags with each measurement.
+- Add explainable triage evidence for sections of at least 4 KiB above 7.2/8 entropy.
+- Distinguish high-entropy executable sections from high-entropy data sections.
+- Give high-entropy writable executable sections a separate higher-severity heuristic.
+- Keep compression, encryption, and packing explanations explicitly probabilistic.
+- Show per-section entropy bars and permission flags in the app overview.
+- Navigate from a section measurement directly to its disassembly address.
+- Include section entropy records in CLI JSON analysis output.
+- Report when the 128-section cap omits additional eligible sections in the overview, CLI, and JSON.
+- Print section measurements in CLI report output.
+
+GitHub Actions run [46315216079](https://github.com/ker0s3ner/Lens/actions/runs/46315216079) passed unit, smoke, golden-analysis, and Apple Silicon packaging; release publication was skipped on draft PR #26. No local build or installation was performed. The current cumulative source-based estimate through 0.6.561 is **50.3%** weighted feature coverage (approximate **46.8–53.8%** uncertainty); 0.6.559 remains historically scored at 50.2%, and runtime equivalence remains unverified.
+
+# Lens 0.6.558 — Fourier
+
+Dense call graphs now render zoomed-out edges and arrowheads from shared meshes, cache shortened labels, and fall back safely when symbol demangling fails. Dynamic traces also flag a bounded read → crypto → file-mutation sequence as a heuristic, with linked call-site evidence. Static triage reports crypto imports alongside file activity or removal APIs and links those clues to their import call sites. API order does not prove a shared file, successful encryption, or malicious intent.
+
+- Batch zoomed-out call-graph edges into one mesh, reducing per-edge painter submissions on dense views.
+- Keep antialiased strokes when batching those zoomed-out graph edges.
+- Batch visible call-graph arrowheads into a shared mesh instead of allocating one polygon per edge.
+- Reserve edge-mesh storage only for the active zoom mode.
+- Precompute shortened call-graph labels when the graph is built, avoiding per-frame label allocation.
+- Fall back to the raw bounded symbol when demangling a call-graph name panics.
+- Recognize Windows `ReadFile` output and its supported A/W/Ex spellings in runtime traces.
+- Recognize `NtReadFile` and `ZwReadFile` as read stages.
+- Recognize POSIX `read`, `pread`, `readv`, and positional/vector variants as data-read stages.
+- Recognize Windows `CryptEncrypt`, `BCryptEncrypt`, and `NCryptEncrypt` families in runtime crypto stages.
+- Recognize OpenSSL EVP, CommonCrypto, mbed TLS, libsodium, and Libgcrypt crypto calls.
+- Treat observed file-write APIs as file-mutation stages.
+- Treat deletion, unlink, truncation, and end-of-file changes as file-mutation stages.
+- Treat rename and replacement APIs as file-mutation stages.
+- Highlight bounded read → crypto → file-mutation sequences in the dynamic trace.
+- Choose the nearest earlier crypto call and read call for each qualifying later mutation.
+- Limit sequence lookback to 32 observed API calls.
+- Reject sequences whose observed trace-step span exceeds 256 steps.
+- Retain the ordered API names, trace steps, and first/last call-site addresses for navigation and export.
+- Make each sequence button navigate to the final observed call site.
+- Show a readable behavior-pattern label alongside each sequence in the debugger.
+- Include the readable behavior-pattern label in dynamic-trace JSON exports.
+- Match runtime heuristic signals case-insensitively after removing module, import, and stdcall decoration.
+- Add a low-severity static clue when crypto and file APIs coexist in one binary.
+- Add a separate static clue when crypto and file-removal APIs coexist.
+- Link the new static crypto/file clues to bounded matching import call sites.
+
+GitHub Actions run [46310328236](https://github.com/ker0s3ner/Lens/actions/runs/46310328236) passed unit, smoke, golden-analysis, Apple Silicon packaging, and artifact upload; release publication was skipped on the draft PR. No local build or installation was performed. The source-based re-audit estimates 50.1% weighted IDA Pro capability (approximate 46.6–53.6% uncertainty); the 50% feature-coverage target is met provisionally, not as a runtime-equivalence claim.
+
+# Lens 0.6.557 — Fourier
+
+Live debugger events now preserve and interpret more bounded post-call output values. After an explicit step-over, Lens captures outputs from `CheckRemoteDebuggerPresent`, `GetExitCodeProcess`, and `GetExitCodeThread`, alongside the supported `Nt/ZwQueryInformationProcess` debug classes added in 0.6.556. Event outcomes distinguish debugger-presence results, debug-port/object/flags values, process/thread exit codes, and `STILL_ACTIVE`. Win32 BOOL and NTSTATUS rules gate reads separately; failed and pending calls do not trigger output reads.
+
+- Capture the `CheckRemoteDebuggerPresent` output BOOL after an explicit successful step-over.
+- Interpret that BOOL as the API's reported debugger-present or debugger-absent result.
+- Capture the output DWORD from `GetExitCodeProcess` after an explicit successful step-over.
+- Capture the output DWORD from `GetExitCodeThread` after an explicit successful step-over.
+- Identify process exit code 259 as the reported `STILL_ACTIVE` value.
+- Identify thread exit code 259 as the reported `STILL_ACTIVE` value.
+- Preserve other process exit codes as their reported hexadecimal value.
+- Preserve other thread exit codes as their reported hexadecimal value.
+- Interpret zero and nonzero `ProcessDebugPort` values in the event outcome.
+- Interpret zero and nonzero `ProcessDebugObjectHandle` values in the event outcome.
+- Explain the debugger indication represented by zero and nonzero `ProcessDebugFlags` values.
+- Gate remote-debug and exit-code output reads using Win32 BOOL success semantics.
+- Gate process-information output reads using NTSTATUS success semantics.
+- Skip output reads when the selected API reports failure.
+- Skip NT process-information output reads for `STATUS_PENDING`.
+- Require a non-null output pointer and the supported query's declared output size.
+- Bound post-call scalar reads to the supported one-, four-, or eight-byte width.
+- Resolve output pointers from the x86/x64 argument registers and stack slots.
+- Interpret a scalar only when the complete expected number of bytes was read.
+- Keep raw bytes and their interpretation with the originating event for event details and JSON/TSV export.
+
+Candidate checks are tracked on [draft PR #26](https://github.com/ker0s3ner/Lens/pull/26). No local build or installation was performed. The source-based re-audit of built candidate 0.6.557 estimates 49.9% weighted IDA Pro capability (approximate 46.4–53.4% range). The 50% target remains unmet; this estimate measures feature coverage, not runtime equivalence or reliability.
+
+# Lens 0.6.556 — Fourier
+
+Lens now keeps manual code/data re-analysis off the interface thread and retains the current listing while the new analysis runs. When a watched `NtQueryInformationProcess` or `ZwQueryInformationProcess` call is explicitly stepped over, Lens can also capture the bounded output value for `ProcessDebugPort`, `ProcessDebugObjectHandle`, or `ProcessDebugFlags` after an NT-success result. These output bytes stay linked to their event in the debugger and exports; failed and pending calls do not trigger output reads.
+
+- Run D/A/U data-definition re-analysis on a worker thread.
+- Run pointer-table promotion re-analysis on a worker thread.
+- Run array-definition re-analysis on a worker thread.
+- Run manual function-creation re-analysis on a worker thread.
+- Keep the previous listing and analysis available until replacement analysis completes.
+- Coalesce repeated edits during analysis into one follow-up analysis.
+- Build that follow-up from the latest saved function and data annotations.
+- Show the background function-discovery count in the status bar.
+- Show elapsed re-analysis time without blocking navigation.
+- Request regular UI frames while background re-analysis is active.
+- Catch analysis-worker panics and report them in the message log.
+- Report re-analysis failures while retaining the last usable analysis.
+- Report completion time and the resulting analysis statistics.
+- Capture `ProcessDebugPort` output after an explicit step-over of a watched NT query.
+- Capture `ProcessDebugObjectHandle` output after an explicit step-over of a watched NT query.
+- Capture `ProcessDebugFlags` output after an explicit step-over of a watched NT query.
+- Read only the documented scalar width for each supported information class, capped at eight bytes.
+- Require a successful NT status before reading post-call output memory.
+- Skip output reads when the call is pending, failed, malformed, or uses an unsupported information class.
+- Keep captured output bytes attached to the originating dynamic event.
+- Show post-call output bytes in the debugger event details.
+- Include captured output bytes in copied event JSON.
+- Add an `output_preview` column to copied event TSV.
+
+GitHub Actions run [46302921607](https://github.com/ker0s3ner/Lens/actions/runs/46302921607) passed unit tests, the analysis smoke corpus, deterministic golden analysis, Apple Silicon app packaging, and artifact upload. PR-only release publication and version-tag steps were skipped. No local build or installation was performed. The last scored candidate remains 0.6.555 at 49.7% (approximate 46.2–53.2% range); 0.6.556 has not been re-scored.
+
+# Lens 0.6.555 — Fourier
+
+Static control-flow analysis now resolves additional optimized forwarding paths. MIPS32 and MIPS64 `jr`/no-link `jalr` tails can follow bounded `lui`/`addiu`, `lui`/`ori`, and register-copy sequences to validated function or import targets. Address arithmetic respects 32-bit wrapping, MIPS64 sign extension, and signed immediate widths; unsupported mixtures and unresolved targets remain unknown. Tail edges feed caller/xref and no-return analysis.
+
+Return classification now handles numeric return-register aliases (`$31` and `x1`), MIPS no-link `jalr` returns, AArch64 `br x30`, and ARM32 `bx r14`. No-link RISC-V jumps through `x1` are returns; other `jalr x0` instructions remain jumps. This keeps returns, indirect tail calls, and ordinary calls distinct in CFG traversal.
+
+Validated single-block forwarding stubs can now be labeled as thunks when their setup instructions are limited to supported address materialization and register copies. Recognition covers x86/x64, ARM/Thumb, AArch64, RISC-V, MIPS, and PowerPC; MIPS accepts only a recognized no-op delay-slot block. Functions containing other instructions or unsupported address chains retain ordinary function labels.
+
+- Resolve MIPS32 indirect tail targets from bounded `lui`/`addiu` sequences.
+- Resolve MIPS64 indirect tail targets from bounded `lui`/`daddiu` sequences.
+- Resolve MIPS `lui`/`ori` absolute address construction.
+- Follow MIPS register-to-register forwarding copies before `jr` and no-link `jalr`.
+- Handle immediate-only MIPS address materialization from the zero register.
+- Apply MIPS32 modulo-32 address arithmetic without host-width leakage.
+- Sign-extend MIPS64 `lui` results and 32-bit `addiu` results correctly.
+- Reject mixed MIPS OR/add arithmetic chains that cannot be reconstructed safely.
+- Bound MIPS target setup walks to 16 preceding instructions.
+- Require recovered MIPS targets to match known code, symbols, or import slots.
+- Classify MIPS `jalr $zero, target` as an indirect jump rather than a call.
+- Classify MIPS no-link `jalr` through `$ra`/`$31` as a return.
+- Recognize MIPS `$31`/`$ra` return aliases without substring matching.
+- Recognize RISC-V `jr x1` and zero-link `jalr` return forms.
+- Recognize AArch64 `br x30` and ARM32 `bx r14` return aliases.
+- Mark multi-instruction x86/x64 register-forwarding stubs as thunks when setup is safe.
+- Mark resolved ARM/Thumb, AArch64, RISC-V, MIPS, and PowerPC forwarding stubs as thunks.
+- Require one straight-line block and a bounded setup sequence for thunk labels.
+- Restrict thunk setup to architecture-specific address-forming/copy instructions.
+- Accept MIPS delay-slot thunks only when the separate delay block contains a no-op.
+- Carry validated tail-call targets into existing caller, xref, and no-return propagation.
+
+GitHub Actions candidate checks are pending. No local build or installation was performed. Provisional source estimate: 49.7% weighted IDA Pro capability (approximate 46.2–53.2% range); the 50% target remains unmet.
+
+# Lens 0.6.554 — Fourier
+
+Lens now recognizes eBPF ELF objects and brings their instruction flow into the existing static analysis pipeline. The first pass covers common control flow, relocatable subprogram calls, global-data addresses, the BPF calling convention, and core register/stack pseudocode. Supported base ELF `.BTF` metadata now supplies function prototypes, named layouts, and mapped global-data types. Pseudocode also names 20 common Linux helper IDs, uses their typed argument lists, and models endian conversion and 32/64-bit min/max instructions. LLDB can set aligned read, write, or read/write data watchpoints at 1, 2, 4, or 8 bytes from the debugger's memory view. CO-RE relocation and kernel runtime verification remain outside this release.
+
+When opt-in watched API tracing stops at a local-launch call entry, Lens previews up to 64 bytes from selected file, remote-process-memory, registry-value, and network write buffers. Captures remain with the event and JSON/TSV exports. They represent requested input data; they do not prove API success. Stack-passed API arguments now account for x86/x64 entry return addresses and Windows x64 shadow space.
+
+ELF, PE, and Mach-O segments now reference one shared source-file image by validated offsets instead of copying section bytes. Reads, search, and static analysis use that shared backing, while a section is copied only when a patch writes to it. Raw binary handling remains unchanged. The Linux large-file GitHub gate analyzed a 104,865,792-byte synthetic ELF with 128 MiB zero-fill in 4.624 seconds at 212.57 MiB peak RSS (384 MiB limit); this is one synthetic workload, not a broad performance guarantee.
+
+String discovery now decodes valid UTF-8 and target-endian UTF-16 (including surrogate pairs) in file-backed data segments. It rejects malformed encodings, preserves decoded Unicode text and exact byte lengths, and caps each stored string at 1 MiB to bound per-string memory use on unusually large inputs.
+
+Struct-member pseudocode now recovers all dimensions of fixed multidimensional arrays from checked byte offsets, including nested struct array elements. Header-tested loops with multiple unconditional back-edge blocks now render as C-style `for` loops when all latches share the same safe induction updates; unrelated setup stays before the loop and mismatched/unsafe latches retain conservative output. User-defined records also accept standard trailing flexible-array members with correct alignment and known header size, while the element count remains unknown; pointer offsets resolve to indexed elements and nested struct fields. Typed pointers to fixed arrays also render compiler-scaled variable address terms as nested subscripts such as `matrix[row][column]`. Unknown dimensions, overflowing extents, and layouts that disagree with the recorded field size remain unresolved.
+
+Hard-float ARM32 ELF files now use prototype-backed scalar VFP argument locations: doubles consume aligned register pairs, exhausted VFP slots spill to the shared stack argument area, and known floating-point returns use `s0`/`d0`. Soft-float files retain base AAPCS core-register placement. Homogeneous aggregates, variadic VFP placement, and full single/double register alias tracking are not claimed.
+
+- Recognize ELF machine type `EM_BPF` as 64-bit eBPF.
+- Add eBPF to the architecture selector and CLI raw-architecture list.
+- Decode eBPF instructions through Capstone's extended BPF mode.
+- Use the fixed eight-byte instruction slot for eBPF code scanning and recovery.
+- Color BPF `r0`–`r10` operands as registers in the listing and hex disassembly view.
+- Classify `exit` as a function return in control-flow analysis.
+- Recover unconditional and conditional BPF jump destinations from signed instruction offsets.
+- Respect ELF byte order when decoding BPF jump offsets and call immediates.
+- Keep helper IDs out of the direct-address call/reference path.
+- Name 20 stable Linux helper IDs, including map access, time/random, task identity, packet reads, perf output, and ring-buffer operations.
+- Render known helper calls with their helper names and typed BPF ABI arguments; leave unknown IDs as raw calls.
+- Resolve BPF pseudo-calls to mapped function addresses in linked and relocatable code.
+- Apply `R_BPF_64_32` relocations for global and section-symbol subprogram calls.
+- Apply `R_BPF_64_64` relocations to validated `lddw` wide-immediate pairs.
+- Keep unresolved map or external symbols conservative when their target is absent.
+- Model the BPF ABI with `r0` return, `r1`–`r5` arguments, `r6`–`r9` callee-saved, and `r10` frame pointer.
+- Lift `lddw` assignments into register values so relocated global-data addresses can be named.
+- Lift common `mov`, arithmetic, bitwise, shift, division, remainder, and negation operations.
+- Lift 16/32/64-bit big- and little-endian conversion instructions according to the ELF byte order.
+- Lift unsigned and signed 32/64-bit minimum and maximum operations with matching comparison types.
+- Preserve 32-bit ALU zero-extension and distinguish signed comparisons and arithmetic shifts.
+- Recover byte, halfword, word, and doubleword stack loads and stores.
+- Retain safe fallback behavior for unsupported BPF instructions and unresolved relocations.
+- Leave patching and native debugging unavailable for eBPF targets.
+- Map supported AArch64 DWARF general/vector registers to the generic pseudocode register identities.
+- Map supported ARM32/Thumb DWARF general registers to generic pseudocode variables.
+- Map RISC-V DWARF integer and floating-point registers to their ABI-backed pseudocode variables.
+- Map MIPS and PowerPC DWARF general/floating-point register locals where the generic lifter tracks them.
+- Map Motorola 68000 DWARF data/address register locals to typed pseudocode variables.
+- Map eBPF DWARF `r0`–`r10` register locals to the BPF ABI variables.
+- Preserve a DWARF local name/type only when every recovered record for that register agrees.
+- Reject unmapped architecture registers and conflicting local names without replacing generated variables.
+- Carry accepted non-x86 DWARF local types into pseudocode declaration and expression type inference.
+- Recover DWARF stack locals from supported x86 and non-x86 frame-pointer locations when the decompiler independently observes the matching stack slot.
+- Keep CFA-only, moving-location, conflicting, or unobserved stack slots on generated conservative paths.
+- Parse bounded base ELF `.BTF` headers, string tables, and supported type records.
+- Import supported BTF function signatures with parameter names/types and return types into decompiler prototypes.
+- Import named BTF integer aliases and typedefs into the existing type database.
+- Import supported BTF structure and union member layouts.
+- Preserve validated BTF bitfield storage offsets, widths, and target byte order.
+- Import signed and unsigned BTF enum constants, including representable 64-bit values.
+- Resolve BTF pointers, arrays, qualifiers, typedef chains, and forward declarations conservatively.
+- Read BTF `DATASEC` and `VAR` records for defined global variables.
+- Map BTF global data records only into validated non-executable ELF segments.
+- Reuse recovered global names and types in existing data navigation, analysis, and pseudocode paths.
+- Preserve DWARF layouts on duplicate type names while retaining non-conflicting BTF definitions.
+- Expose imported debug-global types in CLI JSON while retaining the older PDB-named field for compatibility.
+- Bound BTF section size, type count, string access, recursion depth, and all file/address ranges.
+- Keep unsupported BTF kinds and invalid or unmapped records out of imported type data.
+- Leave CO-RE relocations, `.BTF.ext`, split BTF, verifier semantics, and kernel runtime debugging unsupported.
+- Set LLDB data watchpoints for aligned 1/2/4/8-byte addresses in read, write, or read/write mode.
+- Validate hexadecimal addresses, alignment, size, and paused-target state before issuing a watchpoint command.
+- Surface target watchpoint-slot and resource errors in the debugger console and stop-event flow.
+- Structure header-tested loops when the preheader ends in a trailing sequence of safe constant induction-variable initializers; earlier setup stays before the loop.
+- Link import-based malware triage signals to bounded direct-call and import-slot callsites, labeled with their containing function.
+- Navigate from a signal to its disassembly callsite; normalize module-qualified, Mach-O underscore, PE import-thunk, and stdcall-decorated API names.
+- Build the callsite index during background analysis, cap per-import and per-signal results, and explain when no static import callsite resolves.
+- Use the AArch64 AAPCS64 v0–v7 register bank for prototype-backed floating-point parameters and returns, with overflow floating-point arguments on the stack. Keep x0–x7 for integer and pointer values.
+- Use v0 for prototype-backed AArch64 floating-point returns and invalidate SIMD registers conservatively across calls because the lifter tracks whole vectors, not preserved low lanes.
+- Recover every fixed multidimensional struct-array index from validated member byte offsets, including member paths inside nested struct arrays.
+- Render compiler-scaled variable indexes through typed pointers to fixed arrays as nested C subscripts.
+- Read the ARM ELF hard-float flag and route prototype-backed scalar AAPCS32 floats/doubles through the VFP argument bank.
+- Align AAPCS32 double arguments to even single-register slots, spill exhausted scalar candidates to stack, and use the VFP result register for known floating returns.
+- Keep AAPCS32 homogeneous aggregates, variadic VFP argument placement, and complete S/D register alias tracking unsupported.
+- Keep parsed ELF, PE, and Mach-O section data in a shared source image and detach only a section being edited.
+- Discover valid NUL-terminated UTF-8 strings in non-executable file-backed data, preserving Unicode scalars and exact source byte lengths.
+- Decode target-endian UTF-16 strings including surrogate pairs; discard malformed encodings and cap decoded strings at 1 MiB.
+- Provisional IDA Pro parity estimate is 49.5% weighted capability coverage (approximate uncertainty range 46.0–53.0%); the 50% target remains unmet.
+- GitHub Actions builds the release artifact; no local app build or installation is performed.
+
 # Lens 0.6.553 — Fourier
 
 Safe two-arm CFG merges now recover conditional values from pure expressions, not just literal constants. Lens substitutes a C-style conditional only when both branch expressions and the original condition read variables that neither arm changes.

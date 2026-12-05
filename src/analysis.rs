@@ -556,6 +556,79 @@ fn resolve_riscv_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64
     None
 }
 
+/// Resolve MIPS `jr` veneers whose target is materialized by a bounded
+/// `lui`/`addiu`, `lui`/`ori`, or register-copy sequence in the same block.
+fn resolve_mips_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
+    let (&jump_addr, preceding) = block.insns.split_last()?;
+    if crate::multiarch::decode_info(bin, jump_addr)?.flow != Flow::IndirectJump { return None; }
+    let jump = crate::multiarch::one(bin, jump_addr)?;
+    let jump_operands: Vec<&str> = jump.ops.split(',').map(str::trim).collect();
+    let mut wanted = match jump.mnemonic.as_str() {
+        "jr" | "jr.hb" => jump_operands.first()?.to_ascii_lowercase(),
+        "jalr" | "jalr.hb" if matches!(jump_operands.first().copied(), Some("$zero" | "$0")) => jump_operands.get(1)?.to_ascii_lowercase(),
+        _ => return None,
+    };
+    if matches!(wanted.as_str(), "$ra" | "$31" | "$zero" | "$0") { return None; }
+    let mut addend = 0i64;
+    let mut arithmetic_count = 0u8;
+    let mut addiu_32bit_result = false;
+    let mut low_or = None::<u16>;
+    for &address in preceding.iter().rev().take(16) {
+        let instruction = crate::multiarch::one(bin, address)?;
+        let operands: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+        let Some(destination) = operands.first() else { continue };
+        if destination.to_ascii_lowercase() != wanted { continue; }
+        match instruction.mnemonic.as_str() {
+            "lui" if operands.len() >= 2 => {
+                let high = (parse_riscv_signed(operands[1])? as u16 as u32).wrapping_shl(16);
+                let base = if low_or.is_some() {
+                    if addend != 0 { return None; }
+                    let high = if bin.arch == Arch::Mips64 { high as i32 as i64 as u64 } else { u64::from(high) };
+                    high | u64::from(low_or.unwrap())
+                } else if bin.arch == Arch::Mips32 {
+                    u64::from((high as i32 as u32).wrapping_add(addend as i32 as u32))
+                } else if addiu_32bit_result {
+                    (high.wrapping_add(addend as u32) as i32 as i64) as u64
+                } else {
+                    (high as i32 as i64 as u64).wrapping_add(addend as u64)
+                };
+                return Some(base);
+            }
+            "addiu" | "daddiu" if operands.len() >= 3 => {
+                if low_or.is_some() { return None; }
+                arithmetic_count = arithmetic_count.saturating_add(1);
+                if arithmetic_count > 1 { return None; }
+                addiu_32bit_result = instruction.mnemonic == "addiu";
+                let immediate = parse_riscv_signed(operands[2])? as u16 as i16 as i64;
+                if matches!(operands[1].to_ascii_lowercase().as_str(), "$zero" | "$0") {
+                    let value = immediate.wrapping_add(addend);
+                    return Some(if bin.arch == Arch::Mips32 { value as i32 as u32 as u64 } else { value as u64 });
+                }
+                addend = addend.checked_add(immediate)?;
+                wanted = operands[1].to_ascii_lowercase();
+            }
+            "ori" if operands.len() >= 3 => {
+                if addend != 0 { return None; }
+                low_or = Some(parse_riscv_signed(operands[2])? as u16);
+                if matches!(operands[1].to_ascii_lowercase().as_str(), "$zero" | "$0") {
+                    return Some(u64::from(low_or.unwrap()));
+                }
+                wanted = operands[1].to_ascii_lowercase();
+            }
+            "move" if operands.len() >= 2 => wanted = operands[1].to_ascii_lowercase(),
+            "addu" | "daddu" | "or" if operands.len() >= 3
+                && (matches!(operands[2].to_ascii_lowercase().as_str(), "$zero" | "$0")
+                    || matches!(operands[1].to_ascii_lowercase().as_str(), "$zero" | "$0")) =>
+            {
+                let source = if matches!(operands[2].to_ascii_lowercase().as_str(), "$zero" | "$0") { operands[1] } else { operands[2] };
+                wanted = source.to_ascii_lowercase();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Resolve a PowerPC `bctr` whose CTR value comes from a bounded lis/addi
 /// (or lis/ori) sequence in the same basic block.
 fn resolve_ppc_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64> {
@@ -1363,6 +1436,128 @@ fn riscv_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
     if out.iter().collect::<HashSet<_>>().len() < 2 { vec![] } else { out }
 }
 
+/// Recover a bounded SPARC absolute jump table:
+/// `sethi %hi(table), %g1; or %g1, %lo(table), %g1; ld [%g1 + index], %g2; jmpl %g2, %g0`.
+fn sparc_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u64) -> Vec<u64> {
+    let Some(last) = crate::multiarch::one(bin, at) else { return vec![] };
+    if last.mnemonic != "jmpl" { return vec![]; }
+    let operands: Vec<&str> = last.ops.split(',').map(str::trim).collect();
+    if operands.len() < 2 || operands[1].trim_start_matches('%') != "g0" { return vec![]; }
+    let target_reg = operands[0].trim().trim_start_matches('%');
+    if !target_reg.starts_with(['g', 'o', 'l', 'i']) { return vec![]; }
+
+    let mut constants = HashMap::<String, u64>::new();
+    let mut loaded_offsets = HashSet::<String>::new();
+    let mut table = None;
+    let mut relative_base = None;
+    let mut bound = None;
+    let mut compare_at = None;
+    let mut guarded = false;
+    let mut load_width = 4usize;
+    let back: Vec<(u64, Insn)> = insns.range(..at).rev().take(24).map(|(addr, insn)| (*addr, *insn)).collect();
+    for (addr, _insn) in back.into_iter().rev() {
+        let Some(raw) = crate::multiarch::one(bin, addr) else { continue };
+        let ops: Vec<&str> = raw.ops.split(',').map(str::trim).collect();
+        let reg = |name: &str| name.trim().trim_start_matches('%').to_string();
+        let imm = |text: &str| parse_sparc_immediate(text);
+        match raw.mnemonic.as_str() {
+            "sethi" if ops.len() >= 2 => {
+                if let Some(value) = imm(ops[0]) {
+                    constants.insert(reg(ops[1]), (value as u64).wrapping_shl(10));
+                }
+            }
+            "or" if ops.len() >= 3 && reg(ops[0]) == reg(ops[2]) => {
+                if let (Some(base), Some(low)) = (constants.get(&reg(ops[0])).copied(), imm(ops[1])) {
+                    constants.insert(reg(ops[2]), base | low as u64);
+                }
+            }
+            "add" if ops.len() >= 3 => {
+                let destination = reg(ops[2]);
+                let left = reg(ops[0]);
+                let right = reg(ops[1]);
+                if destination == target_reg {
+                    if loaded_offsets.contains(&left) {
+                        relative_base = constants.get(&right).copied();
+                    } else if loaded_offsets.contains(&right) {
+                        relative_base = constants.get(&left).copied();
+                    }
+                }
+                if relative_base.is_none() {
+                    if destination == left {
+                        if let (Some(base), Some(delta)) = (constants.get(&left).copied(), imm(ops[1])) {
+                            constants.insert(destination.clone(), base.wrapping_add_signed(delta));
+                        }
+                    } else if destination == right {
+                        if let (Some(base), Some(delta)) = (constants.get(&right).copied(), imm(ops[0])) {
+                            constants.insert(destination.clone(), base.wrapping_add_signed(delta));
+                        }
+                    }
+                }
+            }
+            "cmp" if ops.len() >= 2 => {
+                if let Some(value) = imm(ops[1]).and_then(|value| u64::try_from(value).ok()) {
+                    bound = Some(value);
+                    compare_at = Some(addr);
+                    guarded = false;
+                }
+            }
+            _ if decode_info(bin, addr).is_some_and(|decoded| decoded.flow == Flow::CondJump)
+                && compare_at.is_some_and(|compare| compare < addr) => guarded = true,
+            "ld" | "ldx" | "lduw" | "ldsw" if ops.len() >= 2 && reg(ops[1]) == target_reg => {
+                let Some(open) = ops[0].find('[') else { continue };
+                let Some(close) = ops[0].find(']') else { continue };
+                let address = &ops[0][open + 1..close];
+                let mut base = None;
+                let mut displacement = 0i64;
+                for part in address.split(['+', '-']).map(str::trim).filter(|part| !part.is_empty()) {
+                    if let Some(value) = constants.get(&reg(part)) {
+                        if base.replace(*value).is_some() { base = None; break; }
+                    } else if let Some(value) = imm(part) {
+                        displacement = if address.contains(&format!("- {part}")) { displacement.saturating_sub(value) } else { displacement.saturating_add(value) };
+                    }
+                }
+                if let Some(base) = base {
+                    table = Some(base.wrapping_add_signed(displacement));
+                    load_width = match raw.mnemonic.as_str() { "ldx" => 8, _ => 4 };
+                    if raw.mnemonic == "ldsw" { loaded_offsets.insert(target_reg.to_string()); }
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(table) = table.filter(|table| bin.is_mapped(*table)) else { return vec![] };
+    let count = if guarded { switch_count(bound) } else { 256 };
+    let mut entries = Vec::new();
+    for index in 0..count {
+        let Some(address) = switch_entry_addr(table, index, load_width) else { break };
+        let bytes = bin.read(address, load_width);
+        if bytes.len() != load_width { break; }
+        let value = match (load_width, bin.big_endian) {
+            (8, true) => u64::from_be_bytes(bytes.try_into().unwrap()),
+            (8, false) => u64::from_le_bytes(bytes.try_into().unwrap()),
+            (_, true) => u32::from_be_bytes(bytes.try_into().unwrap()) as u64,
+            (_, false) => u32::from_le_bytes(bytes.try_into().unwrap()) as u64,
+        };
+        entries.push(value);
+    }
+    let valid = |target: u64| bin.is_exec(target) && target.abs_diff(fstart) < 0x40_0000 && decode_info(bin, target).is_some();
+    let targets: Vec<u64> = if let Some(base) = relative_base {
+        entries.iter().map(|offset| base.wrapping_add_signed(*offset as u32 as i32 as i64)).collect()
+    } else {
+        entries
+    };
+    let valid_targets: Vec<u64> = targets.into_iter().take_while(|target| valid(*target)).collect();
+    if valid_targets.len() >= 2 && valid_targets.iter().collect::<HashSet<_>>().len() >= 2 { valid_targets } else { vec![] }
+}
+
+fn parse_sparc_immediate(text: &str) -> Option<i64> {
+    let mut value = text.trim().trim_start_matches('#');
+    if let Some(inner) = value.strip_prefix("%hi(").or_else(|| value.strip_prefix("%lo(")) {
+        value = inner.strip_suffix(')')?;
+    }
+    parse_riscv_signed(value)
+}
+
 fn parse_riscv_num(text: &str) -> Option<u64> {
     let t = text.trim().trim_start_matches('#');
     if let Some(h) = t.strip_prefix("0x") { u64::from_str_radix(h, 16).ok() } else { t.parse().ok() }
@@ -1390,6 +1585,9 @@ fn switch_entry_addr(base: u64, index: usize, width: usize) -> Option<u64> {
 }
 
 fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u64) -> Vec<u64> {
+    if matches!(bin.arch, Arch::Sparc32 | Arch::Sparc64) {
+        return sparc_switch_targets(bin, insns, at, fstart);
+    }
     if bin.arch == Arch::Arm64 {
         return arm64_switch_targets(bin, insns, at, fstart);
     }
@@ -1833,7 +2031,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let n = s.name.to_ascii_lowercase();
             if n.contains("init_array") || n.contains("fini_array") || n.contains("mod_init") || n.contains("ctors") {
                 let w = (bin.bitness() / 8) as usize;
-                for c in s.data.chunks_exact(w) {
+                for c in bin.segment_bytes(s).chunks_exact(w) {
                     if let Some(v) = bin.read_ptr_bytes(c) {
                         push(&mut queue, v);
                     }
@@ -1897,12 +2095,24 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                     };
                     local.insert(a);
                     let Some(mut next) = a.checked_add(info.len as u64) else { break };
-                    // Classic MIPS executes one instruction in the branch delay
-                    // slot before taking a call, jump, return, or conditional
-                    // branch. Keep that instruction in the current basic block
-                    // and advance fall-through past it so it is not decoded as
-                    // an unrelated successor.
-                    if matches!(bin.arch, Arch::Mips32 | Arch::Mips64)
+                    // Annulled unconditional SPARC branches suppress the delay
+                    // instruction regardless of whether the branch always or
+                    // never takes. Continue after the skipped slot and do not
+                    // feed that address through the ordinary delay-slot path.
+                    let annulled_unconditional_sparc = matches!(bin.arch, Arch::Sparc32 | Arch::Sparc64)
+                        && crate::multiarch::one(bin, a).is_some_and(|instruction| {
+                            instruction.mnemonic.contains(",a")
+                                && (instruction.mnemonic.starts_with("ba,") || instruction.mnemonic.starts_with("bn,"))
+                        });
+                    if annulled_unconditional_sparc {
+                        let Some(after_slot) = next.checked_add(info.len as u64) else { break };
+                        next = after_slot;
+                    }
+                    // Non-annulled MIPS and SPARC transfers execute one
+                    // instruction in the branch delay slot. Keep it in the
+                    // current basic block and advance fallthrough past it.
+                    if matches!(bin.arch, Arch::Mips32 | Arch::Mips64 | Arch::Sparc32 | Arch::Sparc64)
+                        && !annulled_unconditional_sparc
                         && !matches!(info.flow, Flow::Normal | Flow::Stop)
                         && bin.is_exec(next)
                     {
@@ -1924,7 +2134,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                             if let Some(ix) = import_slot.get(&info.mem) {
                                 calls.push(bin.imports[*ix].slot);
                             }
-                            if (bin.arch.is_x86() || matches!(bin.arch, Arch::Arm64 | Arch::Arm32 | Arch::Thumb | Arch::RiscV32 | Arch::RiscV64 | Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64)) && (info.mem == 0 || !import_slot.contains_key(&info.mem)) {
+                            if (bin.arch.is_x86() || matches!(bin.arch, Arch::Arm64 | Arch::Arm32 | Arch::Thumb | Arch::RiscV32 | Arch::RiscV64 | Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 | Arch::Sparc32 | Arch::Sparc64)) && (info.mem == 0 || !import_slot.contains_key(&info.mem)) {
                                 let ts = switch_targets(bin, &insns, a, fstart);
                                 for t in &ts {
                                     work.push(*t);
@@ -2005,7 +2215,9 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             let mut blocks: Vec<Block> = vec![];
             let mut cur: Option<Block> = None;
             let mut prev_end = u64::MAX;
+            let mut consumed_delay_slots = HashSet::new();
             for &a in &addrs {
+                if consumed_delay_slots.contains(&a) { continue; }
                 let i = insns[&a];
                 if leaders.contains(&a) || a != prev_end {
                     if let Some(mut b) = cur.take() {
@@ -2022,6 +2234,26 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 let b = cur.as_mut().unwrap();
                 b.insns.push(a);
                 b.end = a.saturating_add(i.len as u64);
+                let annulled_unconditional_sparc = matches!(bin.arch, Arch::Sparc32 | Arch::Sparc64)
+                    && crate::multiarch::one(bin, a).is_some_and(|instruction| {
+                        instruction.mnemonic.contains(",a")
+                            && (instruction.mnemonic.starts_with("ba,") || instruction.mnemonic.starts_with("bn,"))
+                    });
+                if annulled_unconditional_sparc {
+                    b.end = b.end.saturating_add(i.len as u64);
+                } else if matches!(bin.arch, Arch::Sparc32 | Arch::Sparc64)
+                    && matches!(i.flow, Flow::CondJump | Flow::Jump | Flow::IndirectJump | Flow::Ret)
+                    && local.contains(&b.end)
+                    && !leaders.contains(&b.end)
+                    && insns.get(&b.end).is_some_and(|slot| slot.flow == Flow::Normal)
+                {
+                    let slot_addr = b.end;
+                    if let Some(slot) = insns.get(&slot_addr).copied() {
+                        b.insns.push(slot_addr);
+                        b.end = slot_addr.saturating_add(slot.len as u64);
+                        consumed_delay_slots.insert(slot_addr);
+                    }
+                }
                 prev_end = b.end;
                 match i.flow {
                     Flow::CondJump => {
@@ -2202,10 +2434,11 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     let mut vtable_names: HashMap<u64, String> = HashMap::new();
     let mut pointer_tables: HashMap<u64, Vec<u64>> = HashMap::new();
     for s in bin.segments.iter().filter(|s| !s.exec && s.file_offset.is_some()) {
+        let data = bin.segment_bytes(s);
         let mut off = 0usize;
-        while off <= s.data.len().saturating_sub(w) {
+        while off <= data.len().saturating_sub(w) {
             let Some(from) = s.start.checked_add(off as u64) else { off += 1; continue };
-            let v = s.data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+            let v = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if v != 0 && bin.is_mapped(v) {
                 xrefs_to.entry(v).or_default().push(Xref { from, kind: XrefKind::Data });
                 data_size.entry(from).or_insert(w as u8 | 0x80);
@@ -2234,8 +2467,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             }
             entries.clear();
         };
-        for off in (0..=s.data.len().saturating_sub(w)).step_by(w) {
-            let v = s.data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+        for off in (0..=data.len().saturating_sub(w)).step_by(w) {
+            let v = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if v != 0 && bin.is_mapped(v) {
                 if run.is_empty() { run_start = off; }
                 run.push(v);
@@ -2249,7 +2482,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         // shifted alignment once; restarting a forward scan at every byte in
         // a long pointer run made this pass quadratic and emitted overlapping
         // duplicate tables.
-        let last = s.data.len().saturating_sub(w);
+        let last = data.len().saturating_sub(w);
         for residue in 1..w {
             if residue > last.saturating_sub(w) { continue; }
             let mut run_start = None;
@@ -2273,7 +2506,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 entries.clear();
             };
             for pos in (residue..=last).step_by(w) {
-                let value = s.data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+                let value = data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
                 if value != 0 && bin.is_mapped(value) {
                     if run_start.is_none() { run_start = Some(pos); }
                     entries.push(value);
@@ -2288,16 +2521,16 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         // slots: offset-to-top and a pointer to the typeinfo object. The
         // function-pointer run starts after that header, so the conservative
         // all-executable scan above intentionally cannot see these tables.
-        for off in (0..=s.data.len().saturating_sub(4 * w)).step_by(w) {
+        for off in (0..=data.len().saturating_sub(4 * w)).step_by(w) {
             let Some(header) = s.start.checked_add(off as u64) else { break };
-            let top = s.data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(u64::MAX);
+            let top = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(u64::MAX);
             let top_ok = top == 0 || (top as i64).unsigned_abs() <= 0x10_0000;
-            let typeinfo = s.data.get(off + w..off + 2 * w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+            let typeinfo = data.get(off + w..off + 2 * w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if !top_ok || !bin.is_mapped(typeinfo) || bin.is_exec(typeinfo) { continue; }
             let mut funcs = Vec::new();
             let mut pos = off + 2 * w;
-            while pos <= s.data.len().saturating_sub(w) && funcs.len() < 256 {
-                let target = s.data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
+            while pos <= data.len().saturating_sub(w) && funcs.len() < 256 {
+                let target = data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
                 if !bin.is_exec(target) || decode_info(bin, target).is_none() { break; }
                 funcs.push(target);
                 pos += w;
@@ -2387,6 +2620,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 resolve_arm64_indirect_tail_target(bin, block)
             } else if matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) {
                 resolve_riscv_indirect_tail_target(bin, block)
+            } else if matches!(bin.arch, Arch::Mips32 | Arch::Mips64) {
+                resolve_mips_indirect_tail_target(bin, block)
             } else if matches!(bin.arch, Arch::Ppc32 | Arch::Ppc64) {
                 resolve_ppc_indirect_tail_target(bin, block)
             } else {
@@ -2400,6 +2635,53 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             if !f.calls.contains(&target) {
                 f.calls.push(target);
                 f.calls.sort_unstable();
+            }
+            // The bounded register-chain resolver also finds optimized
+            // forwarding stubs such as `mov rax, target; jmp rax`. Keep the
+            // call edge for every tail call, but label a function as a thunk
+            // only when its single block contains nothing except simple
+            // address setup, recognized padding, and the terminal jump.
+            let setup_only = |setup_addr: u64| {
+                let Some(info) = insns.get(&setup_addr) else { return false };
+                if info.flow != Flow::Normal { return false; }
+                if bin.arch.is_x86() {
+                    return decode_at(bin, setup_addr).is_some_and(|(setup, _)| match setup.mnemonic() {
+                        Mnemonic::Nop | Mnemonic::Endbr32 | Mnemonic::Endbr64 => true,
+                        Mnemonic::Mov => setup.op0_kind() == OpKind::Register
+                            && matches!(setup.op1_kind(), OpKind::Register | OpKind::Memory
+                                | OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32
+                                | OpKind::Immediate64 | OpKind::Immediate8to16 | OpKind::Immediate8to32
+                                | OpKind::Immediate8to64 | OpKind::Immediate32to64),
+                        Mnemonic::Lea => setup.op0_kind() == OpKind::Register
+                            && setup.op1_kind() == OpKind::Memory && setup.is_ip_rel_memory_operand(),
+                        _ => false,
+                    });
+                }
+                let Some(setup) = crate::multiarch::one(bin, setup_addr) else { return false };
+                match bin.arch {
+                    Arch::Arm64 => matches!(setup.mnemonic.as_str(), "adr" | "adrp" | "add" | "sub" | "ldr" | "mov" | "movz" | "movn" | "movk" | "nop"),
+                    Arch::Arm32 | Arch::Thumb => matches!(setup.mnemonic.as_str(), "adr" | "adr.w" | "add" | "add.w" | "sub" | "sub.w" | "ldr" | "ldr.w" | "mov" | "movw" | "movt" | "nop"),
+                    Arch::RiscV32 | Arch::RiscV64 => matches!(setup.mnemonic.as_str(), "auipc" | "lui" | "addi" | "mv" | "c.mv"),
+                    Arch::Mips32 | Arch::Mips64 => matches!(setup.mnemonic.as_str(), "lui" | "addiu" | "daddiu" | "ori" | "move" | "addu" | "daddu" | "or"),
+                    Arch::Ppc32 | Arch::Ppc64 => matches!(setup.mnemonic.as_str(), "lis" | "addis" | "addi" | "ori" | "mtctr" | "nop"),
+                    _ => false,
+                }
+            };
+            let has_only_mips_nop_delay_slot = matches!(bin.arch, Arch::Mips32 | Arch::Mips64)
+                && f.blocks.len() == 2
+                && insns.get(&addr).and_then(|instruction| addr.checked_add(instruction.len as u64)).is_some_and(|delay_addr| {
+                    f.blocks.iter().any(|delay| delay.start == delay_addr && delay.insns.len() == 1
+                        && crate::multiarch::one(bin, delay_addr).is_some_and(|instruction| {
+                            let operands: Vec<&str> = instruction.ops.split(',').map(str::trim).collect();
+                            instruction.mnemonic == "nop"
+                                || (instruction.mnemonic == "sll"
+                                    && matches!(operands.as_slice(), ["$zero", "$zero", "0"] | ["$0", "$0", "0"]))
+                        }))
+                });
+            if (f.blocks.len() == 1 || has_only_mips_nop_delay_slot) && block.insns.len() <= 17
+                && block.insns[..block.insns.len().saturating_sub(1)].iter().all(|&setup_addr| setup_only(setup_addr))
+            {
+                f.thunk_target = Some(target);
             }
             tail_calls.push((addr, target));
         }
@@ -2675,44 +2957,75 @@ fn covered(insns: &BTreeMap<u64, Insn>, a: u64) -> bool {
 }
 
 fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
+    const MAX_STRING_BYTES: usize = 1 << 20;
     let mut out = vec![];
-    let printable = |b: u8| (0x20..0x7f).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r';
+    let printable = |ch: char| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r');
     for s in bin.segments.iter().filter(|s| !s.exec && s.file_offset.is_some()) {
-        let d = &s.data;
-        // 8-bit C strings
+        let d = bin.segment_bytes(s);
+        // NUL-terminated UTF-8 (including ASCII) strings. Decode one scalar at
+        // a time so malformed bytes cannot turn the remaining file into a
+        // lossy, apparently printable string.
         let mut i = 0;
         while i < d.len() {
-            if printable(d[i]) {
-                let st = i;
-                while i < d.len() && printable(d[i]) {
-                    i += 1;
-                }
-                let n = i - st;
-                if n >= min_len && i < d.len() && d[i] == 0 {
-                    let text = String::from_utf8_lossy(&d[st..i]).to_string();
-                    if let Some(addr) = s.start.checked_add(st as u64) {
-                        out.push(StrLit { addr, len: (n + 1) as u32, wide: false, text });
-                    }
+            let st = i;
+            let mut chars = 0usize;
+            let mut text = String::new();
+            let mut too_long = false;
+            while i < d.len() && d[i] != 0 {
+                let width = match d[i] {
+                    0x00..=0x7f => 1,
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => break,
+                };
+                let Some(end) = i.checked_add(width).filter(|end| *end <= d.len()) else { break; };
+                let Ok(scalar) = std::str::from_utf8(&d[i..end]) else { break; };
+                let Some(ch) = scalar.chars().next().filter(|ch| printable(*ch)) else { break; };
+                too_long |= i.saturating_add(width).saturating_sub(st) > MAX_STRING_BYTES;
+                if !too_long { text.push(ch); }
+                chars = chars.saturating_add(1);
+                i = end;
+            }
+            if !too_long && chars >= min_len && i < d.len() && d[i] == 0 {
+                if let (Ok(len), Some(addr)) = (u32::try_from(i - st + 1), s.start.checked_add(st as u64)) {
+                    out.push(StrLit { addr, len, wide: false, text });
                 }
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
-        // UTF-16LE strings
+        // NUL-terminated UTF-16 strings in the target's byte order.
         let mut i = 0;
         while i + 1 < d.len() {
-            if printable(d[i]) && d[i + 1] == 0 {
+            let unit_at = |offset: usize| -> u16 {
+                if bin.big_endian {
+                    u16::from_be_bytes([d[offset], d[offset + 1]])
+                } else {
+                    u16::from_le_bytes([d[offset], d[offset + 1]])
+                }
+            };
+            let first = unit_at(i);
+            if first != 0 {
                 let st = i;
-                while i + 1 < d.len() && printable(d[i]) && d[i + 1] == 0 {
+                let mut units = Vec::new();
+                let mut too_long = false;
+                while i + 1 < d.len() {
+                    let unit = unit_at(i);
+                    if unit == 0 { break; }
+                    too_long |= i.saturating_add(2).saturating_sub(st) > MAX_STRING_BYTES;
+                    if !too_long { units.push(unit); }
                     i += 2;
                 }
-                let n = (i - st) / 2;
-                if n >= min_len && i + 1 < d.len() && d[i] == 0 && d[i + 1] == 0 {
-                    let text: String = d[st..i].chunks(2).map(|c| c[0] as char).collect();
-                    if let Some(addr) = s.start.checked_add(st as u64) {
-                        out.push(StrLit { addr, len: (n * 2 + 2) as u32, wide: true, text });
+                if !too_long && i + 1 < d.len() && unit_at(i) == 0 {
+                    if let Ok(text) = String::from_utf16(&units) {
+                        if text.chars().count() >= min_len && text.chars().all(printable) {
+                            if let (Some(byte_len), Some(addr)) = (units.len().checked_add(1).and_then(|n| n.checked_mul(2)).and_then(|n| u32::try_from(n).ok()), s.start.checked_add(st as u64)) {
+                                out.push(StrLit { addr, len: byte_len, wide: true, text });
+                            }
+                        }
                     }
                 }
-                i += 2;
+                i = i.saturating_add(2);
             } else {
                 i += 2;
             }

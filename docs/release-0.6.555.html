@@ -1,0 +1,22 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 0.6.555 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><main><div class="wrap docs"><p class="eyebrow">Lens release candidate</p><h1>0.6.555 — Fourier</h1><p class="lead">Cross-architecture tail-call recovery, return classification, and conservative forwarding-thunk recognition.</p><p>Candidate checks are tracked in <a href="https://github.com/ker0s3ner/Lens/pull/26">draft PR #26</a>. GitHub Actions will build the Apple Silicon candidate; no local build or installation was performed.</p><ul>
+<li>Resolve MIPS32 indirect tail targets from bounded <code>lui</code>/<code>addiu</code> address construction.</li>
+<li>Resolve MIPS64 indirect tail targets from bounded <code>lui</code>/<code>daddiu</code> sequences.</li>
+<li>Recover MIPS absolute targets built with <code>lui</code>/<code>ori</code>.</li>
+<li>Follow MIPS register-copy chains before indirect jumps.</li>
+<li>Handle MIPS immediate-only address construction from the zero register.</li>
+<li>Apply 32-bit wrapping to MIPS32 target arithmetic.</li>
+<li>Sign-extend MIPS64 <code>lui</code> and 32-bit <code>addiu</code> results correctly.</li>
+<li>Reject mixed MIPS OR/add arithmetic chains that cannot be reconstructed safely.</li>
+<li>Bound MIPS target setup walks to 16 instructions.</li>
+<li>Require a recovered MIPS target to match known code, a symbol, or an import slot.</li>
+<li>Classify MIPS <code>jalr $zero, target</code> as an indirect jump rather than a call.</li>
+<li>Classify MIPS no-link jumps through <code>$ra</code>/<code>$31</code> as returns.</li>
+<li>Recognize MIPS numeric <code>$31</code> return aliases without substring matching.</li>
+<li>Recognize RISC-V <code>jr x1</code> and zero-link <code>jalr</code> return forms.</li>
+<li>Recognize AArch64 <code>br x30</code> and ARM32 <code>bx r14</code> return aliases.</li>
+<li>Label validated multi-instruction x86/x64 register-forwarding stubs as thunks.</li>
+<li>Label resolved ARM/Thumb, AArch64, RISC-V, MIPS, and PowerPC forwarding stubs as thunks.</li>
+<li>Require a bounded single-block setup made only from supported address construction and copy instructions.</li>
+<li>Accept a MIPS delay-slot thunk only when its separate delay block contains a no-op.</li>
+<li>Feed validated tail targets into existing caller, cross-reference, and no-return analysis.</li>
+</ul><p>Provisional source estimate: <strong>49.7%</strong> weighted IDA Pro capability (approximate uncertainty range 46.2–53.2%). The 50% target remains unmet.</p></div></main></body></html>

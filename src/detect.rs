@@ -4,7 +4,7 @@
 
 use crate::analysis::{Analysis, Flow, FuncKind};
 use crate::loader::{Arch, Binary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallConv {
@@ -72,6 +72,28 @@ pub struct ThreatSignal {
 }
 
 #[derive(Clone, Debug)]
+pub struct BehaviorCallSite {
+    pub signal: String,
+    pub address: u64,
+    pub api: String,
+    pub function: String,
+}
+
+/// Bounded entropy evidence for one file-backed segment. `sample_bytes` may
+/// be smaller than `backed_bytes` when a segment is larger than the scan cap.
+#[derive(Clone, Debug)]
+pub struct SegmentEntropy {
+    pub name: String,
+    pub address: u64,
+    pub file_offset: Option<u64>,
+    pub backed_bytes: u64,
+    pub sample_bytes: usize,
+    pub entropy: f32,
+    pub executable: bool,
+    pub writable: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Detection {
     /// "Windows GUI program", "macOS app", "Linux program", …
     pub kind: String,
@@ -104,6 +126,61 @@ pub struct Detection {
     pub crypto: Vec<(u64, String, String)>,
     /// Heuristic behavior signals; these are triage hints, not a malware verdict.
     pub threat_signals: Vec<ThreatSignal>,
+    /// Bounded static import callsites that directly support import-based triage signals.
+    pub behavior_call_sites: Vec<BehaviorCallSite>,
+    /// Per-segment entropy using bounded, evenly spaced samples.
+    pub section_entropy: Vec<SegmentEntropy>,
+    /// True when more eligible file-backed sections exist than are analyzed.
+    pub section_entropy_truncated: bool,
+}
+
+fn normalized_api_name(name: &str) -> String {
+    name.rsplit(|character| character == '!' || character == ':')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches("__imp_")
+        .trim_start_matches('_')
+        .split('@')
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+fn behavior_call_sites(an: &Analysis, signals: &[ThreatSignal]) -> Vec<BehaviorCallSite> {
+    let mut sites_by_api = HashMap::<String, Vec<(u64, String, String)>>::new();
+    for (address, instruction) in &an.insns {
+        let target = match instruction.flow {
+            crate::analysis::Flow::Call => instruction.target,
+            crate::analysis::Flow::IndirectCall => instruction.mem,
+            _ => continue,
+        };
+        let Some((api, kind)) = an.names.get(&target) else { continue };
+        if *kind != crate::analysis::NameKind::Import { continue; }
+        let Some(function) = an.function_containing(*address) else { continue };
+        let function_name = an.names.get(&function.start).map(|(name, _)| name.clone())
+            .unwrap_or_else(|| format!("sub_{:X}", function.start));
+        let api = api.trim_start_matches("__imp_").trim_start_matches('_').to_string();
+        let sites = sites_by_api.entry(normalized_api_name(&api)).or_default();
+        if sites.len() < 64 { sites.push((*address, api, function_name)); }
+    }
+
+    let mut result = Vec::new();
+    for signal in signals {
+        let Some(imports) = signal.evidence.strip_prefix("imports:")
+            .and_then(|evidence| evidence.split(';').next()) else { continue };
+        let mut matches = Vec::new();
+        for api in imports.split(',').map(str::trim).filter(|api| !api.is_empty()) {
+            if let Some(sites) = sites_by_api.get(&normalized_api_name(api)) {
+                matches.extend(sites.iter().cloned());
+            }
+        }
+        matches.sort_by_key(|site| site.0);
+        matches.dedup_by_key(|site| site.0);
+        result.extend(matches.into_iter().take(32).map(|(address, api, function)| BehaviorCallSite {
+            signal: signal.name.clone(), address, api, function,
+        }));
+    }
+    result
 }
 
 impl Detection {
@@ -134,7 +211,7 @@ fn correlated_signal(out: &mut Vec<ThreatSignal>, capabilities: &[Capability], l
     }
 }
 
-fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &[(String, bool)], entropy: f32) -> Vec<ThreatSignal> {
+fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &[(String, bool)], entropy: f32, sections: &[SegmentEntropy]) -> Vec<ThreatSignal> {
     let mut out = Vec::new();
     let has = |name: &str| capabilities.iter().find(|c| c.name == name);
     if let Some(c) = has("Processes") {
@@ -145,6 +222,12 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     }
     if let Some(c) = has("Process status queries") {
         out.push(ThreatSignal { severity: 1, name: "Process or thread status inspection".into(), evidence: format!("imports: {}; runtime call correlation can show whether these status queries were observed", c.apis.join(", ")) });
+    }
+    if let Some(c) = has("Access tokens and privileges") {
+        out.push(ThreatSignal { severity: 2, name: "Access-token or privilege operations".into(), evidence: format!("imports: {}; token inspection or mutation APIs are present, which can be used by both legitimate security software and malware", c.apis.join(", ")) });
+    }
+    if let Some(c) = has("ACL and security descriptors") {
+        out.push(ThreatSignal { severity: 1, name: "Access-control and security-descriptor operations".into(), evidence: format!("imports: {}; ACL and descriptor APIs have legitimate administrative uses; inspect the selected object and granted rights", c.apis.join(", ")) });
     }
     if let Some(c) = has("File downloads") {
         out.push(ThreatSignal { severity: 2, name: "File download capability".into(), evidence: format!("imports: {}; review correlated network and file activity", c.apis.join(", ")) });
@@ -225,6 +308,17 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     if entropy >= 7.4 {
         out.push(ThreatSignal { severity: 2, name: "High file entropy".into(), evidence: format!("overall entropy {:.2} of 8; compressed or encrypted content is possible", entropy) });
     }
+    let high_sections = sections.iter().filter(|section| section.backed_bytes >= 4096 && section.entropy >= 7.2).collect::<Vec<_>>();
+    if !high_sections.is_empty() {
+        let examples = high_sections.iter().take(8).map(|section| format!("{} ({:.2}/8, {} bytes{})", section.name, section.entropy, section.backed_bytes, if section.executable { ", executable" } else { "" })).collect::<Vec<_>>().join("; ");
+        let executable = high_sections.iter().any(|section| section.executable);
+        let writable_executable = high_sections.iter().any(|section| section.executable && section.writable);
+        out.push(ThreatSignal {
+            severity: if writable_executable { 3 } else if executable { 2 } else { 1 },
+            name: if writable_executable { "High-entropy writable executable section" } else if executable { "High-entropy executable section" } else { "High-entropy file-backed sections" }.into(),
+            evidence: format!("Evenly sampled file-backed section entropy (minimum 4 KiB; maximum 64 KiB sampled per section): {examples}{}; compression, encryption, or packed content is possible, not proven", if high_sections.len() > 8 { format!("; {} additional section(s) omitted", high_sections.len() - 8) } else { String::new() }),
+        });
+    }
     if protections.iter().any(|(name, enabled)| *enabled && name.to_ascii_lowercase().contains("aslr")) {
         out.push(ThreatSignal { severity: 1, name: "ASLR enabled".into(), evidence: "hardening context; not inherently suspicious".into() });
     }
@@ -265,6 +359,8 @@ fn threat_signals(capabilities: &[Capability], packers: &[Guess], protections: &
     correlated_signal(&mut out, capabilities, "Processes", "File downloads", 2, "Process launch with download capability", "process-launch and download capabilities coexist");
     correlated_signal(&mut out, capabilities, "Filesystem permissions", "Processes", 2, "Permission changes with process APIs", "file-permission and process-related capabilities coexist; inspect ordered runtime calls and paths");
     correlated_signal(&mut out, capabilities, "File replacement", "Processes", 2, "File replacement with process APIs", "file-rename and process-related capabilities coexist; inspect ordered runtime calls and paths");
+    correlated_signal(&mut out, capabilities, "Cryptography", "Files", 1, "Cryptography with file activity", "cryptographic and file APIs coexist; this does not establish that file data was encrypted or modified");
+    correlated_signal(&mut out, capabilities, "Cryptography", "Data removal", 2, "Cryptography with file-removal capability", "cryptographic and file-removal APIs coexist; inspect matched call sites and runtime ordering, since import presence does not establish that data was encrypted or deleted");
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.name.cmp(&b.name)));
     out
 }
@@ -367,6 +463,43 @@ fn entropy_of(b: &[u8]) -> f32 {
         let p = *v as f32 / n;
         -p * p.log2()
     }).sum()
+}
+
+fn sampled_segment_entropy(bytes: &[u8], max_sample: usize) -> (f32, usize) {
+    if bytes.len() <= max_sample {
+        return (entropy_of(bytes), bytes.len());
+    }
+    let stride = bytes.len().div_ceil(max_sample);
+    let sample = bytes.iter().step_by(stride).copied().collect::<Vec<_>>();
+    (entropy_of(&sample), sample.len())
+}
+
+fn section_entropy(bin: &Binary) -> (Vec<SegmentEntropy>, bool) {
+    const MIN_SECTION_BYTES: usize = 1024;
+    const MAX_SECTION_SAMPLE: usize = 64 * 1024;
+    const MAX_SECTIONS: usize = 128;
+
+    let mut results = Vec::new();
+    for segment in &bin.segments {
+        if segment.file_len < MIN_SECTION_BYTES as u64 { continue; }
+        let bytes = bin.segment_bytes(segment);
+        let backed_len = usize::try_from(segment.file_len).unwrap_or(0).min(bytes.len());
+        let bytes = &bytes[..backed_len];
+        if bytes.len() < MIN_SECTION_BYTES { continue; }
+        if results.len() == MAX_SECTIONS { return (results, true); }
+        let (entropy, sample_bytes) = sampled_segment_entropy(bytes, MAX_SECTION_SAMPLE);
+        results.push(SegmentEntropy {
+            name: segment.name.clone(),
+            address: segment.start,
+            file_offset: segment.file_offset,
+            backed_bytes: bytes.len() as u64,
+            sample_bytes,
+            entropy,
+            executable: segment.exec,
+            writable: segment.write,
+        });
+    }
+    (results, false)
 }
 
 // ---------------------------------------------------------------- format specific readers
@@ -634,7 +767,7 @@ fn bundle_info(path: &str) -> (Vec<String>, Vec<(String, String)>) {
 // ---------------------------------------------------------------- capabilities
 
 const CAPS: &[(&str, &[&str])] = &[
-    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "WSASend", "WSASendTo", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "InternetWriteFile", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "curl_easy_send", "CFNetwork", "CFWriteStreamWrite", "NSURLSession", "NSURLConnection", "send", "sendto", "sendmsg", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
+    ("Network", &["socket", "connect", "WSAStartup", "WSASocket", "WSASend", "WSASendTo", "InternetOpen", "InternetConnect", "InternetOpenUrl", "InternetReadFile", "InternetWriteFile", "InternetSetOption", "InternetQueryOption", "HttpOpenRequest", "HttpSendRequest", "WinHttp", "URLDownloadToFile", "getaddrinfo", "gethostbyname", "curl_easy", "curl_easy_send", "CFNetwork", "CFWriteStreamWrite", "NSURLSession", "NSURLConnection", "send", "sendto", "sendmsg", "recv", "bind", "listen", "accept", "SSL_", "inet_"]),
     ("Files", &["CreateFile", "ReadFile", "WriteFile", "DeleteFile", "FindFirstFile", "CopyFile", "MoveFile", "fopen", "fread", "fwrite", "unlink", "unlinkat", "opendir", "readdir", "stat", "NSFileManager", "open", "openat", "rename", "renameat", "renameat2", "copy_file_range", "splice", "mkdir", "shm_open", "shm_unlink", "fallocate", "ftruncate"]),
     ("Filesystem permissions", &["chmod", "fchmod", "fchmodat", "lchmod", "SetFilePermissions", "SetFileAttributes"]),
     ("File replacement", &["rename", "renameat", "renameat2", "renamex_np", "MoveFile", "MoveFileEx", "ReplaceFile"]),
@@ -642,11 +775,13 @@ const CAPS: &[(&str, &[&str])] = &[
     ("Processes", &["CreateProcess", "CreateProcessInternal", "NtCreateUserProcess", "ShellExecute", "WinExec", "execve", "execveat", "execl", "execv", "fexecve", "fork", "vfork", "posix_spawn", "posix_spawnp", "system", "popen", "NSTask", "OpenProcess", "TerminateProcess", "QueryFullProcessImageName", "GetProcessImageFileName"]),
     ("Process and thread enumeration", &["CreateToolhelp32Snapshot", "Process32First", "Process32Next", "Thread32First", "Thread32Next", "Module32First", "Module32Next", "EnumProcesses", "EnumProcessModules", "GetModuleBaseName", "GetModuleFileNameEx"]),
     ("Process status queries", &["GetExitCodeProcess", "GetExitCodeThread"]),
+    ("Access tokens and privileges", &["OpenProcessToken", "OpenThreadToken", "GetTokenInformation", "SetTokenInformation", "AdjustTokenPrivileges", "AdjustTokenGroups", "LookupPrivilegeValue", "LookupPrivilegeName", "LookupPrivilegeDisplayName", "CheckTokenMembership", "CreateRestrictedToken", "DuplicateToken", "ImpersonateLoggedOnUser", "ImpersonateSelf", "RevertToSelf", "SetThreadToken", "CreateProcessAsUser", "CreateProcessWithToken", "NtOpenProcessToken", "ZwOpenProcessToken", "NtOpenThreadToken", "ZwOpenThreadToken", "NtQueryInformationToken", "ZwQueryInformationToken", "NtSetInformationToken", "ZwSetInformationToken", "NtAdjustPrivilegesToken", "ZwAdjustPrivilegesToken", "NtDuplicateToken", "ZwDuplicateToken", "NtImpersonateThread", "ZwImpersonateThread"]),
+    ("ACL and security descriptors", &["GetNamedSecurityInfo", "SetNamedSecurityInfo", "GetSecurityInfo", "SetSecurityInfo", "SetEntriesInAcl", "AccessCheck", "PrivilegeCheck", "InitializeAcl", "AddAccessAllowedAce", "AddAccessDeniedAce", "DeleteAce", "GetAclInformation", "GetAce", "IsValidAcl", "ConvertStringSecurityDescriptor", "ConvertSecurityDescriptorToString", "ConvertStringSidToSid", "ConvertSidToStringSid", "GetFileSecurity", "SetFileSecurity", "SetKernelObjectSecurity", "NtSetSecurityObject", "ZwSetSecurityObject", "InitializeSecurityDescriptor", "GetSecurityDescriptor", "SetSecurityDescriptor", "MakeSelfRelativeSD", "MakeAbsoluteSD", "CreateWellKnownSid", "EqualSid"]),
     ("System information queries", &["NtQuerySystemInformation", "ZwQuerySystemInformation"]),
     ("Process control", &["TerminateProcess", "task_terminate", "NtSuspendProcess", "ZwSuspendProcess", "NtResumeProcess", "ZwResumeProcess", "OpenThread", "SuspendThread", "ResumeThread", "kill", "killpg", "tgkill", "pidfd_send_signal"]),
     ("File downloads", &["URLDownloadToFile", "URLDownloadToCacheFile", "InternetReadFile", "WinHttpReadData", "URLSessionDownloadTask"]),
-    ("Registry & settings", &["RegOpenKey", "RegSetValue", "RegQueryValue", "RegGetValue", "RegEnumKey", "RegEnumValue", "RegCreateKey", "RegDeleteKey", "NSUserDefaults", "CFPreferences", "GetPrivateProfile"]),
-    ("Configuration removal", &["RegDeleteKey", "RegDeleteValue", "RegDeleteTree", "DeleteValue", "DeleteKey"]),
+    ("Registry & settings", &["RegOpenKey", "RegSetValue", "RegSetKeyValue", "RegQueryValue", "RegQueryMultipleValues", "RegGetValue", "RegEnumKey", "RegEnumValue", "RegCreateKey", "RegDeleteKey", "RegOpenCurrentUser", "RegConnectRegistry", "RegQueryInfoKey", "RegFlushKey", "RegLoadKey", "RegSaveKey", "NtOpenKey", "ZwOpenKey", "NtCreateKey", "ZwCreateKey", "NtSetValueKey", "ZwSetValueKey", "NtQueryValueKey", "ZwQueryValueKey", "NtEnumerateKey", "ZwEnumerateKey", "NtEnumerateValueKey", "ZwEnumerateValueKey", "NSUserDefaults", "CFPreferences", "GetPrivateProfile"]),
+    ("Configuration removal", &["RegDeleteKey", "RegDeleteKeyEx", "RegDeleteValue", "RegDeleteTree", "NtDeleteKey", "ZwDeleteKey", "NtDeleteValueKey", "ZwDeleteValueKey", "DeleteValue", "DeleteKey"]),
     ("Persistence mechanisms", &["CreateService", "ChangeServiceConfig", "StartService", "ChangeServiceConfig2", "NtLoadDriver", "ZwLoadDriver", "RegisterTaskDefinition", "SMAppServiceRegister", "LSSharedFileListInsertItemURL"]),
     ("Credential store", &["CredRead", "CredWrite", "CredDelete", "CredEnumerate", "LsaRetrievePrivateData", "SecItemCopyMatching", "SecKeychainFindGenericPassword", "pam_get_authtok"]),
     ("Cryptography", &["Crypt", "BCrypt", "NCrypt", "EVP_", "AES_", "RSA_", "SHA256", "MD5", "CC_SHA", "CC_MD5", "CCCrypt", "SecKey", "SecRandom", "mbedtls", "sodium_", "gcry_"]),
@@ -670,7 +805,10 @@ fn capabilities(names: &[&str]) -> Vec<Capability> {
             let clean = n.trim_start_matches('_');
             if keys.iter().any(|k| {
                 // short generic words must match exactly, longer ones by prefix / containment
-                if k.len() <= 6 {
+                if *cat == "Cryptography" {
+                    let clean = clean.to_ascii_lowercase();
+                    clean == k.to_ascii_lowercase() || clean.starts_with(&k.to_ascii_lowercase())
+                } else if k.len() <= 6 {
                     clean == *k || clean.trim_end_matches(['A', 'W']) == *k
                 } else {
                     clean.starts_with(k) || clean.contains(k)
@@ -878,8 +1016,8 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
     let code_ent = bin
         .segments
         .iter()
-        .filter(|s| s.exec && s.data.len() > 4096)
-        .map(|s| entropy_of(&s.data))
+        .filter(|s| s.exec && bin.segment_bytes(s).len() > 4096)
+        .map(|s| entropy_of(bin.segment_bytes(s)))
         .fold(0.0f32, f32::max);
     if code_ent > 7.2 {
         pack.add("Code section looks encrypted or packed", 0.6, format!("Executable section entropy is {code_ent:.2} of 8"));
@@ -1006,6 +1144,7 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
     }
     let sha = sha256(&bytes);
 
+    let (section_entropy, section_entropy_truncated) = section_entropy(bin);
     let mut det = Detection {
         kind,
         os,
@@ -1030,9 +1169,13 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
         unsupported_note,
         crypto,
         threat_signals: vec![],
+        behavior_call_sites: vec![],
+        section_entropy,
+        section_entropy_truncated,
         asar: crate::source::find_asar(&bin.path).and_then(|p| crate::source::asar_info(&p)),
     };
-    det.threat_signals = threat_signals(&det.capabilities, &det.packers, &det.protections, det.overall_entropy);
+    det.threat_signals = threat_signals(&det.capabilities, &det.packers, &det.protections, det.overall_entropy, &det.section_entropy);
+    det.behavior_call_sites = behavior_call_sites(an, &det.threat_signals);
     det.main = find_main(bin, an, &det);
     det.plan = plan(bin, &det);
     det
@@ -1195,6 +1338,9 @@ fn native_conv(arch: Arch, is_pe: bool) -> Option<&'static str> {
         Arch::Mips32 | Arch::Mips64 => "MIPS o32/n64 ($a0–$a3)",
         Arch::Ppc32 | Arch::Ppc64 => "PowerPC ABI (r3–r10)",
         Arch::M68k => "Motorola 68000 ABI (d0/d1 results, stack arguments)",
+        Arch::Sparc32 => "SPARC V8 ABI (i0–i5 args, i0 result)",
+        Arch::Sparc64 => "SPARC V9 ABI (i0–i5 args, i0 result)",
+        Arch::SysZ64 => "Linux s390x ABI (r2–r6 args, r2 result)",
         _ => return None,
     })
 }
@@ -1210,7 +1356,7 @@ mod tests {
             Capability { name: "Anti-debugging", apis: vec!["IsDebuggerPresent".into()] },
             Capability { name: "Network", apis: vec!["connect".into()] },
         ];
-        let signals = threat_signals(&caps, &[], &[], 4.0);
+        let signals = threat_signals(&caps, &[], &[], 4.0, &[]);
         assert_eq!(signals[0].severity, 2);
         assert!(signals.iter().any(|s| s.name == "Process execution" && s.evidence.contains("CreateProcess")));
         assert!(signals.iter().any(|s| s.name == "Network communication"));
@@ -1221,7 +1367,7 @@ mod tests {
     fn expanded_behavior_categories_remain_visible() {
         let names = ["Processes", "Files", "System info", "Loads code at run time", "Threads & timing", "Cryptography"];
         let caps = names.iter().map(|name| Capability { name: (*name).into(), apis: vec![format!("{name}_api")] }).collect::<Vec<_>>();
-        let signals = threat_signals(&caps, &[], &[], 4.0);
+        let signals = threat_signals(&caps, &[], &[], 4.0, &[]);
         assert!(signals.iter().any(|s| s.name == "Runtime code loading"));
         assert!(signals.iter().any(|s| s.name == "Filesystem activity"));
         assert!(signals.iter().any(|s| s.name == "Broad capability profile"));
@@ -1238,7 +1384,7 @@ mod tests {
             ("RELRO".into(), false),
             ("fortify".into(), false),
         ];
-        let signals = threat_signals(&[], &[], &protections, 4.0);
+        let signals = threat_signals(&[], &[], &protections, 4.0, &[]);
         for name in ["ASLR disabled", "DEP or NX disabled", "Stack protection disabled", "Control-flow guard disabled", "RELRO disabled", "Runtime fortification unavailable"] {
             assert!(signals.iter().any(|signal| signal.name == name), "missing {name}");
         }

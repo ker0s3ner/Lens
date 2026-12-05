@@ -259,6 +259,17 @@ pub fn count_builtin_names() -> Vec<String> {
 }
 
 const LIBRARY: &str = r#"
+// ---- Linux eBPF helpers (stable helper IDs; only common base helpers are modeled)
+void *bpf_map_lookup_elem(void *map, const void *key); long bpf_map_update_elem(void *map, const void *key, const void *value, uint64_t flags); long bpf_map_delete_elem(void *map, const void *key);
+long bpf_probe_read(void *dst, uint32_t size, const void *unsafe_ptr); uint64_t bpf_ktime_get_ns(void); long bpf_trace_printk(const char *fmt, uint32_t fmt_size, ...);
+uint32_t bpf_get_prandom_u32(void); uint32_t bpf_get_smp_processor_id(void); long bpf_tail_call(void *ctx, void *map, uint32_t index);
+uint64_t bpf_get_current_pid_tgid(void); uint64_t bpf_get_current_uid_gid(void); long bpf_get_current_comm(char *buf, uint32_t size);
+long bpf_perf_event_output(void *ctx, void *map, uint64_t flags, void *data, uint32_t size); long bpf_probe_read_str(void *dst, uint32_t size, const void *unsafe_ptr);
+long bpf_skb_load_bytes(void *skb, uint32_t offset, void *to, uint32_t len); long bpf_ringbuf_output(void *ringbuf, void *data, uint64_t size, uint64_t flags);
+void *bpf_ringbuf_reserve(void *ringbuf, uint64_t size, uint64_t flags); void bpf_ringbuf_submit(void *data, uint64_t flags); void bpf_ringbuf_discard(void *data, uint64_t flags);
+uint64_t bpf_ringbuf_query(void *ringbuf, uint64_t flags);
+// ---- byte-order intrinsics used by eBPF endian-conversion instructions
+uint16_t __builtin_bswap16(uint16_t value); uint32_t __builtin_bswap32(uint32_t value); uint64_t __builtin_bswap64(uint64_t value);
 // ---- program entry
 int main(int argc, char **argv, char **envp);
 // ---- string / memory
@@ -400,6 +411,62 @@ LONG NtSetContextThread(HANDLE thread, const void *context); LONG ZwSetContextTh
 LONG NtResumeThread(HANDLE thread, DWORD *previous_suspend_count); LONG ZwResumeThread(HANDLE thread, DWORD *previous_suspend_count);
 LONG NtSuspendProcess(HANDLE process); LONG ZwSuspendProcess(HANDLE process); LONG NtResumeProcess(HANDLE process); LONG ZwResumeProcess(HANDLE process);
 DWORD WaitForMultipleObjects(DWORD count, const HANDLE *handles, BOOL waitall, DWORD ms); BOOL GetExitCodeProcess(HANDLE h, DWORD *code); BOOL GetExitCodeThread(HANDLE thread, DWORD *code);
+LONG RegOpenKeyExA(void *key, const char *subkey, DWORD options, DWORD access, void **result); LONG RegOpenKeyExW(void *key, const uint16_t *subkey, DWORD options, DWORD access, void **result);
+LONG RegCreateKeyExA(void *key, const char *subkey, DWORD reserved, char *class_name, DWORD options, DWORD access, void *security, void **result, DWORD *disposition);
+LONG RegSetValueExA(void *key, const char *value, DWORD reserved, DWORD type, const uint8_t *data, DWORD size); LONG RegQueryValueExA(void *key, const char *value, DWORD *reserved, DWORD *type, uint8_t *data, DWORD *size);
+LONG RegDeleteValueA(void *key, const char *value); LONG RegDeleteKeyA(void *key, const char *subkey); LONG RegDeleteTreeA(void *key, const char *subkey);
+LONG RegDeleteKeyExA(void *key, const char *subkey, DWORD access, DWORD reserved); LONG RegDeleteKeyExW(void *key, const uint16_t *subkey, DWORD access, DWORD reserved);
+LONG RegEnumKeyExA(void *key, DWORD index, char *name, DWORD *name_length, DWORD *reserved, char *class_name, DWORD *class_length, uint64_t *last_write_time);
+LONG RegEnumValueA(void *key, DWORD index, char *value_name, DWORD *value_name_length, DWORD *reserved, DWORD *type, uint8_t *data, DWORD *data_size);
+LONG RegGetValueA(void *key, const char *subkey, const char *value_name, DWORD flags, DWORD *type, void *data, DWORD *data_size);
+LONG RegQueryInfoKeyA(void *key, char *class_name, DWORD *class_length, DWORD *reserved, DWORD *subkeys, DWORD *max_subkey_length, DWORD *max_class_length, DWORD *values, DWORD *max_value_name_length, DWORD *max_value_data_length, DWORD *security_descriptor_size, uint64_t *last_write_time);
+LONG RegQueryInfoKeyW(void *key, uint16_t *class_name, DWORD *class_length, DWORD *reserved, DWORD *subkeys, DWORD *max_subkey_length, DWORD *max_class_length, DWORD *values, DWORD *max_value_name_length, DWORD *max_value_data_length, DWORD *security_descriptor_size, uint64_t *last_write_time);
+LONG RegSetKeyValueA(void *key, const char *subkey, const char *value_name, DWORD type, const void *data, DWORD size); LONG RegSetKeyValueW(void *key, const uint16_t *subkey, const uint16_t *value_name, DWORD type, const void *data, DWORD size);
+LONG RegOpenCurrentUser(DWORD access, void **result); LONG RegConnectRegistryA(const char *machine, void *key, void **result); LONG RegConnectRegistryW(const uint16_t *machine, void *key, void **result);
+LONG RegFlushKey(void *key); LONG RegLoadKeyA(void *key, const char *subkey, const char *file); LONG RegLoadKeyW(void *key, const uint16_t *subkey, const uint16_t *file); LONG RegSaveKeyA(void *key, const char *file, void *security); LONG RegSaveKeyW(void *key, const uint16_t *file, void *security);
+LONG NtDeleteKey(void *key); LONG ZwDeleteKey(void *key); LONG NtDeleteValueKey(void *key, void *value_name); LONG ZwDeleteValueKey(void *key, void *value_name);
+BOOL OpenProcessToken(HANDLE process, DWORD access, HANDLE *token); BOOL OpenThreadToken(HANDLE thread, DWORD access, BOOL open_as_self, HANDLE *token);
+BOOL GetTokenInformation(HANDLE token, int information_class, void *information, DWORD information_length, DWORD *return_length); BOOL SetTokenInformation(HANDLE token, int information_class, const void *information, DWORD information_length);
+BOOL AdjustTokenPrivileges(HANDLE token, BOOL disable_all, const void *new_state, DWORD buffer_length, void *previous_state, DWORD *return_length); BOOL AdjustTokenGroups(HANDLE token, BOOL reset_to_default, const void *new_state, DWORD buffer_length, void *previous_state, DWORD *return_length);
+BOOL LookupPrivilegeValueA(const char *system, const char *name, void *luid); BOOL LookupPrivilegeValueW(const uint16_t *system, const uint16_t *name, void *luid);
+BOOL LookupPrivilegeNameA(const char *system, const void *luid, char *name, DWORD *length); BOOL LookupPrivilegeNameW(const uint16_t *system, const void *luid, uint16_t *name, DWORD *length);
+BOOL LookupPrivilegeDisplayNameA(const char *system, const char *name, char *display_name, DWORD *length, DWORD *language_id); BOOL LookupPrivilegeDisplayNameW(const uint16_t *system, const uint16_t *name, uint16_t *display_name, DWORD *length, DWORD *language_id);
+BOOL CheckTokenMembership(HANDLE token, void *sid, BOOL *is_member); BOOL CheckTokenMembershipEx(HANDLE token, void *sid, DWORD flags, BOOL *is_member);
+BOOL CreateRestrictedToken(HANDLE token, DWORD flags, DWORD disabled_sid_count, const void *disabled_sids, DWORD deleted_privilege_count, const void *deleted_privileges, DWORD restricted_sid_count, const void *restricted_sids, HANDLE *new_token);
+BOOL DuplicateToken(HANDLE token, int impersonation_level, HANDLE *new_token); BOOL DuplicateTokenEx(HANDLE token, DWORD access, void *attributes, int impersonation_level, int token_type, HANDLE *new_token);
+BOOL ImpersonateLoggedOnUser(HANDLE token); BOOL ImpersonateSelf(int impersonation_level); BOOL RevertToSelf(void); BOOL SetThreadToken(HANDLE *thread, HANDLE token);
+BOOL CreateProcessAsUserA(HANDLE token, const char *application, char *command_line, void *process_attributes, void *thread_attributes, BOOL inherit_handles, DWORD flags, void *environment, const char *current_directory, void *startup_info, void *process_info);
+BOOL CreateProcessAsUserW(HANDLE token, const uint16_t *application, uint16_t *command_line, void *process_attributes, void *thread_attributes, BOOL inherit_handles, DWORD flags, void *environment, const uint16_t *current_directory, void *startup_info, void *process_info);
+BOOL CreateProcessWithTokenW(HANDLE token, DWORD logon_flags, const uint16_t *application, uint16_t *command_line, DWORD flags, void *environment, const uint16_t *current_directory, void *startup_info, void *process_info);
+LONG NtOpenProcessToken(HANDLE *token, HANDLE process, DWORD access); LONG ZwOpenProcessToken(HANDLE *token, HANDLE process, DWORD access);
+LONG NtOpenThreadToken(HANDLE thread, DWORD access, uint8_t open_as_self, HANDLE *token); LONG ZwOpenThreadToken(HANDLE thread, DWORD access, uint8_t open_as_self, HANDLE *token);
+LONG NtQueryInformationToken(HANDLE token, int information_class, void *information, DWORD information_length, DWORD *return_length); LONG ZwQueryInformationToken(HANDLE token, int information_class, void *information, DWORD information_length, DWORD *return_length);
+LONG NtSetInformationToken(HANDLE token, int information_class, const void *information, DWORD information_length); LONG ZwSetInformationToken(HANDLE token, int information_class, const void *information, DWORD information_length);
+LONG NtAdjustPrivilegesToken(HANDLE token, uint8_t disable_all, const void *new_state, DWORD buffer_length, void *previous_state, DWORD *return_length); LONG ZwAdjustPrivilegesToken(HANDLE token, uint8_t disable_all, const void *new_state, DWORD buffer_length, void *previous_state, DWORD *return_length);
+LONG NtDuplicateToken(HANDLE *new_token, HANDLE token, DWORD access, void *attributes, uint8_t effective_only, int token_type); LONG ZwDuplicateToken(HANDLE *new_token, HANDLE token, DWORD access, void *attributes, uint8_t effective_only, int token_type);
+LONG NtImpersonateThread(HANDLE thread, HANDLE target_thread, const void *security_quality_of_service); LONG ZwImpersonateThread(HANDLE thread, HANDLE target_thread, const void *security_quality_of_service);
+DWORD GetNamedSecurityInfoA(const char *name, DWORD object_type, DWORD security_info, void **owner, void **group, void **dacl, void **sacl, void **descriptor);
+DWORD GetNamedSecurityInfoW(const uint16_t *name, DWORD object_type, DWORD security_info, void **owner, void **group, void **dacl, void **sacl, void **descriptor);
+DWORD SetNamedSecurityInfoA(char *name, DWORD object_type, DWORD security_info, void *owner, void *group, void *dacl, void *sacl);
+DWORD SetNamedSecurityInfoW(uint16_t *name, DWORD object_type, DWORD security_info, void *owner, void *group, void *dacl, void *sacl);
+DWORD GetSecurityInfo(HANDLE object, DWORD object_type, DWORD security_info, void **owner, void **group, void **dacl, void **sacl, void **descriptor);
+DWORD SetSecurityInfo(HANDLE object, DWORD object_type, DWORD security_info, void *owner, void *group, void *dacl, void *sacl);
+DWORD SetEntriesInAclA(DWORD entry_count, const void *entries, void *old_acl, void **new_acl); DWORD SetEntriesInAclW(DWORD entry_count, const void *entries, void *old_acl, void **new_acl);
+BOOL AccessCheck(const void *descriptor, HANDLE token, DWORD desired_access, const void *generic_mapping, void *privilege_set, DWORD *privilege_set_length, DWORD *granted_access, BOOL *access_status);
+BOOL PrivilegeCheck(HANDLE token, void *required_privileges, BOOL *result);
+BOOL InitializeAcl(void *acl, DWORD acl_length, DWORD revision); BOOL IsValidAcl(const void *acl); BOOL GetAclInformation(const void *acl, void *information, DWORD information_length, DWORD information_class); BOOL GetAce(const void *acl, DWORD ace_index, void **ace);
+BOOL AddAccessAllowedAce(void *acl, DWORD revision, DWORD access_mask, void *sid); BOOL AddAccessDeniedAce(void *acl, DWORD revision, DWORD access_mask, void *sid);
+BOOL AddAccessAllowedAceEx(void *acl, DWORD revision, DWORD flags, DWORD access_mask, void *sid); BOOL AddAccessDeniedAceEx(void *acl, DWORD revision, DWORD flags, DWORD access_mask, void *sid); BOOL DeleteAce(void *acl, DWORD ace_index);
+BOOL ConvertStringSecurityDescriptorToSecurityDescriptorA(const char *text, DWORD revision, void **descriptor, DWORD *size); BOOL ConvertStringSecurityDescriptorToSecurityDescriptorW(const uint16_t *text, DWORD revision, void **descriptor, DWORD *size);
+BOOL ConvertSecurityDescriptorToStringSecurityDescriptorA(const void *descriptor, DWORD revision, DWORD security_info, char **text, DWORD *length); BOOL ConvertSecurityDescriptorToStringSecurityDescriptorW(const void *descriptor, DWORD revision, DWORD security_info, uint16_t **text, DWORD *length);
+BOOL ConvertStringSidToSidA(const char *text, void **sid); BOOL ConvertStringSidToSidW(const uint16_t *text, void **sid); BOOL ConvertSidToStringSidA(const void *sid, char **text); BOOL ConvertSidToStringSidW(const void *sid, uint16_t **text);
+BOOL GetFileSecurityA(const char *name, DWORD security_info, void *descriptor, DWORD length, DWORD *needed); BOOL GetFileSecurityW(const uint16_t *name, DWORD security_info, void *descriptor, DWORD length, DWORD *needed);
+BOOL SetFileSecurityA(const char *name, DWORD security_info, const void *descriptor); BOOL SetFileSecurityW(const uint16_t *name, DWORD security_info, const void *descriptor); BOOL SetKernelObjectSecurity(HANDLE object, DWORD security_info, const void *descriptor);
+LONG NtSetSecurityObject(HANDLE object, DWORD security_info, const void *descriptor); LONG ZwSetSecurityObject(HANDLE object, DWORD security_info, const void *descriptor);
+BOOL InitializeSecurityDescriptor(void *descriptor, DWORD revision); BOOL IsValidSecurityDescriptor(const void *descriptor); BOOL GetSecurityDescriptorDacl(const void *descriptor, BOOL *present, void **dacl, BOOL *defaulted); BOOL SetSecurityDescriptorDacl(void *descriptor, BOOL present, void *dacl, BOOL defaulted);
+BOOL GetSecurityDescriptorOwner(const void *descriptor, void **owner, BOOL *defaulted); BOOL GetSecurityDescriptorGroup(const void *descriptor, void **group, BOOL *defaulted); BOOL SetSecurityDescriptorOwner(void *descriptor, void *owner, BOOL defaulted); BOOL SetSecurityDescriptorGroup(void *descriptor, void *group, BOOL defaulted);
+BOOL MakeSelfRelativeSD(const void *absolute_descriptor, void *relative_descriptor, DWORD *size); BOOL MakeAbsoluteSD(const void *relative_descriptor, void *absolute_descriptor, DWORD *absolute_size, void *dacl, DWORD *dacl_size, void *sacl, DWORD *sacl_size, void *owner, DWORD *owner_size, void *group, DWORD *group_size);
+void MapGenericMask(DWORD *access_mask, const void *generic_mapping); BOOL CreateWellKnownSid(DWORD sid_type, void *domain_sid, void *sid, DWORD *sid_size); BOOL EqualSid(const void *sid1, const void *sid2);
 BOOL InitializeCriticalSection(void *cs); void EnterCriticalSection(void *cs); void LeaveCriticalSection(void *cs); void DeleteCriticalSection(void *cs);
 HANDLE CreateEvent(void *sec, BOOL manual, BOOL initial, LPCWSTR name); BOOL SetEvent(HANDLE event); BOOL ResetEvent(HANDLE event); DWORD QueueUserWorkItem(void *fn, void *ctx, DWORD flags);
 int MessageBox(HANDLE wnd, LPCWSTR text, LPCWSTR caption, UINT type); HANDLE HeapAlloc(HANDLE heap, DWORD flags, size_t n); BOOL HeapFree(HANDLE heap, DWORD flags, LPVOID p);
@@ -427,12 +494,18 @@ void *WinHttpOpenRequest(void *connection, const uint16_t *verb, const uint16_t 
 BOOL WinHttpSendRequest(void *request, const uint16_t *headers, DWORD headers_length, void *optional, DWORD optional_length, DWORD total_length, uintptr_t context);
 BOOL WinHttpReceiveResponse(void *request, void *reserved); BOOL WinHttpReadData(void *request, void *buffer, DWORD bytes_to_read, DWORD *bytes_read); BOOL WinHttpCloseHandle(void *handle);
 void *InternetOpenW(LPCWSTR agent, DWORD access_type, LPCWSTR proxy, LPCWSTR proxy_bypass, DWORD flags);
+void *InternetOpenA(LPCSTR agent, DWORD access_type, LPCSTR proxy, LPCSTR proxy_bypass, DWORD flags);
 void *InternetConnectW(void *internet, LPCWSTR server, WORD port, LPCWSTR username, LPCWSTR password, DWORD service, DWORD flags, uintptr_t context);
+void *InternetConnectA(void *internet, LPCSTR server, WORD port, LPCSTR username, LPCSTR password, DWORD service, DWORD flags, uintptr_t context);
 void *HttpOpenRequestW(void *connection, LPCWSTR verb, LPCWSTR object, LPCWSTR version, LPCWSTR referrer, const uint16_t **accept_types, DWORD flags, uintptr_t context);
+void *HttpOpenRequestA(void *connection, LPCSTR verb, LPCSTR object, LPCSTR version, LPCSTR referrer, const char **accept_types, DWORD flags, uintptr_t context);
 BOOL HttpSendRequestW(void *request, LPCWSTR headers, DWORD headers_length, void *optional, DWORD optional_length);
+BOOL HttpSendRequestA(void *request, LPCSTR headers, DWORD headers_length, void *optional, DWORD optional_length);
 void *InternetOpenUrlW(void *internet, LPCWSTR url, LPCWSTR headers, DWORD headers_length, DWORD flags, uintptr_t context);
+void *InternetOpenUrlA(void *internet, LPCSTR url, LPCSTR headers, DWORD headers_length, DWORD flags, uintptr_t context);
 BOOL InternetReadFile(void *handle, void *buffer, DWORD bytes_to_read, DWORD *bytes_read);
 BOOL InternetSetOptionW(void *handle, DWORD option, void *buffer, DWORD buffer_length); BOOL InternetQueryOptionW(void *handle, DWORD option, void *buffer, DWORD *buffer_length);
+BOOL InternetSetOptionA(void *handle, DWORD option, void *buffer, DWORD buffer_length); BOOL InternetQueryOptionA(void *handle, DWORD option, void *buffer, DWORD *buffer_length);
 BOOL InternetCloseHandle(void *handle); HRESULT URLDownloadToFileW(void *caller, LPCWSTR url, LPCWSTR file_name, DWORD reserved, void *callback);
 HRESULT URLDownloadToFileA(void *caller, const char *url, const char *file_name, DWORD reserved, void *callback);
 HRESULT URLDownloadToCacheFileA(void *caller, const char *url, char *file_name, DWORD buffer_length, DWORD reserved, void *callback);

@@ -19,6 +19,13 @@ pub enum Arch {
     Ppc32,
     Ppc64,
     M68k,
+    /// Motorola 6809 CPU family for raw firmware/code analysis.
+    M680x,
+    Sparc32,
+    Sparc64,
+    SysZ64,
+    /// 64-bit extended Berkeley Packet Filter bytecode in ELF objects.
+    Bpf,
     Other,
 }
 
@@ -28,8 +35,8 @@ impl Arch {
     }
     pub fn bits(self) -> u32 {
         match self {
-            Arch::X16 => 16,
-            Arch::X86 | Arch::Arm32 | Arch::Thumb | Arch::RiscV32 | Arch::Mips32 | Arch::Ppc32 | Arch::M68k => 32,
+            Arch::X16 | Arch::M680x => 16,
+            Arch::X86 | Arch::Arm32 | Arch::Thumb | Arch::RiscV32 | Arch::Mips32 | Arch::Ppc32 | Arch::M68k | Arch::Sparc32 => 32,
             _ => 64,
         }
     }
@@ -48,16 +55,22 @@ impl Arch {
             Arch::Ppc32 => "PowerPC",
             Arch::Ppc64 => "PowerPC 64",
             Arch::M68k => "Motorola 68000",
+            Arch::M680x => "Motorola 6809",
+            Arch::Sparc32 => "SPARC V8",
+            Arch::Sparc64 => "SPARC V9",
+            Arch::SysZ64 => "IBM SystemZ 64",
+            Arch::Bpf => "eBPF",
             Arch::Other => "unknown",
         }
     }
-    pub fn all() -> [Arch; 13] {
-        [Arch::X64, Arch::X86, Arch::X16, Arch::Arm64, Arch::Arm32, Arch::Thumb, Arch::RiscV64, Arch::RiscV32, Arch::Mips32, Arch::Mips64, Arch::Ppc32, Arch::Ppc64, Arch::M68k]
+    pub fn all() -> [Arch; 18] {
+        [Arch::X64, Arch::X86, Arch::X16, Arch::Arm64, Arch::Arm32, Arch::Thumb, Arch::RiscV64, Arch::RiscV32, Arch::Mips32, Arch::Mips64, Arch::Ppc32, Arch::Ppc64, Arch::M68k, Arch::M680x, Arch::Sparc64, Arch::Sparc32, Arch::SysZ64, Arch::Bpf]
     }
     /// Fixed instruction size, when the architecture has one.
     pub fn fixed_width(self) -> Option<u64> {
         match self {
-            Arch::Arm64 | Arch::Arm32 | Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 => Some(4),
+            Arch::Arm64 | Arch::Arm32 | Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 | Arch::Sparc32 | Arch::Sparc64 => Some(4),
+            Arch::Bpf => Some(8),
             _ => None,
         }
     }
@@ -67,10 +80,12 @@ impl Arch {
 pub struct Segment {
     pub name: String,
     pub start: u64,
-    /// Shared immutable bytes across cloned analysis snapshots; edits detach only this segment.
+    /// Owned or edited bytes. Parsed file-backed sections read from `Binary::file_data` until edited.
     pub data: Arc<Vec<u8>>,
-    /// Size in memory (may be larger than `data` for zero-filled sections).
+    /// Size in memory (may exceed file-backed bytes for zero-filled sections).
     pub size: u64,
+    /// Number of bytes backed by the source file (may be smaller than `size`).
+    pub file_len: u64,
     pub exec: bool,
     pub write: bool,
     pub file_offset: Option<u64>,
@@ -140,18 +155,22 @@ pub struct Binary {
     pub symbols: Vec<(u64, String)>,
     /// Data symbols (address, name).
     pub data_symbols: Vec<(u64, String)>,
-    /// Validated CodeView/PDB global data types (address, C-like type spelling).
+    /// Validated debug-info global data types from CodeView/PDB, DWARF/BTF, and related formats.
     pub debug_data_types: Vec<(u64, String)>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
     pub libraries: Vec<String>,
     pub file_size: u64,
+    /// Shared source image for parsed formats; file-backed segments refer into it by offset.
+    pub file_data: Arc<Vec<u8>>,
     pub notes: Vec<String>,
     /// CPU parts found in a universal (fat) Mach-O, e.g. ["x86_64", "arm64"].
     pub slices: Vec<String>,
     pub big_endian: bool,
     /// RISC-V ELF EF_RISCV_FLOAT_ABI bits (0=soft, 2=single, 4=double, 6=quad).
     pub riscv_float_abi: u8,
+    /// AArch32 ELF hard-float ABI flag; zero keeps base AAPCS core-register passing.
+    pub arm_float_abi: u8,
     /// Name of the part opened from a universal file ("" otherwise).
     pub slice: String,
     /// Where this program starts inside its file (non-zero for one part of a universal Mach-O).
@@ -166,7 +185,7 @@ pub struct Binary {
     pub debug_types: String,
     /// Struct/union/enum layouts reconstructed from DWARF member offsets.
     pub debug_structs: Vec<crate::types::StructDef>,
-    /// DWARF/PDB stack/register locals with supported x86 storage locations.
+    /// DWARF/PDB locals with supported x86 stack and architecture-mapped register locations.
     pub debug_locals: Vec<crate::dwarf::DebugLocal>,
 }
 
@@ -182,14 +201,31 @@ impl Binary {
         let end = self.segments.partition_point(|s| s.start <= a);
         self.segments[..end].iter().rev().find(|s| s.contains(a))
     }
+    /// Returns the currently visible file-backed bytes for a segment. Unmodified
+    /// parsed segments borrow the shared source image; edited/raw segments use
+    /// their copy-on-write storage.
+    pub fn segment_bytes<'a>(&'a self, segment: &'a Segment) -> &'a [u8] {
+        if !segment.data.is_empty() || segment.file_len == 0 {
+            return &segment.data;
+        }
+        let Some(offset) = segment.file_offset
+            .and_then(|offset| self.file_base.checked_add(offset))
+            .and_then(|offset| usize::try_from(offset).ok()) else {
+            return &[];
+        };
+        let Some(length) = usize::try_from(segment.file_len).ok() else { return &[]; };
+        let Some(end) = offset.checked_add(length) else { return &[]; };
+        self.file_data.get(offset..end).unwrap_or(&[])
+    }
     pub fn read(&self, a: u64, len: usize) -> &[u8] {
         if let Some(s) = self.segment_of(a) {
             let Some(off) = a.checked_sub(s.start).and_then(|off| usize::try_from(off).ok()) else {
                 return &[];
             };
-            if off < s.data.len() {
-                let end = off.saturating_add(len).min(s.data.len());
-                return &s.data[off..end];
+            let data = self.segment_bytes(s);
+            if off < data.len() {
+                let end = off.saturating_add(len).min(data.len());
+                return &data[off..end];
             }
             if off < usize::try_from(s.size).unwrap_or(usize::MAX) {
                 let remaining = usize::try_from(s.size).unwrap_or(usize::MAX) - off;
@@ -209,9 +245,10 @@ impl Binary {
         if offset >= size { return Vec::new(); }
         let count = len.min(size - offset);
         let mut bytes = vec![0; count];
-        if offset < segment.data.len() {
-            let backed = count.min(segment.data.len() - offset);
-            bytes[..backed].copy_from_slice(&segment.data[offset..offset + backed]);
+        let data = self.segment_bytes(segment);
+        if offset < data.len() {
+            let backed = count.min(data.len() - offset);
+            bytes[..backed].copy_from_slice(&data[offset..offset + backed]);
         }
         bytes
     }
@@ -227,9 +264,25 @@ impl Binary {
             return false;
         };
         let Some(write_end) = offset.checked_add(bytes.len()) else { return false };
+        let source = self.file_data.clone();
+        let file_base = self.file_base;
         let segment = &mut self.segments[index];
         if u64::try_from(write_end).map_or(true, |end| end > segment.size) { return false; }
-        if write_end > segment.data.len() && write_end > MAX_MATERIALIZED_ZERO_FILL { return false; }
+        let old_len = segment.data.len().max(usize::try_from(segment.file_len).unwrap_or(usize::MAX));
+        if write_end > old_len && write_end > MAX_MATERIALIZED_ZERO_FILL { return false; }
+        if segment.data.is_empty() && segment.file_len > 0 {
+            let Some(source_offset) = segment.file_offset
+                .and_then(|offset| file_base.checked_add(offset))
+                .and_then(|offset| usize::try_from(offset).ok()) else { return false; };
+            let Some(file_len) = usize::try_from(segment.file_len).ok() else { return false; };
+            let Some(source_end) = source_offset.checked_add(file_len) else { return false; };
+            let Some(initial) = source.get(source_offset..source_end) else { return false; };
+            let new_len = file_len.max(write_end);
+            let mut materialized = Vec::with_capacity(new_len);
+            materialized.extend_from_slice(initial);
+            materialized.resize(new_len, 0);
+            segment.data = Arc::new(materialized);
+        }
         let data = Arc::make_mut(&mut segment.data);
         if write_end > data.len() {
             data.resize(write_end, 0);
@@ -259,9 +312,10 @@ impl Binary {
         let size = usize::try_from(segment.size).ok()?;
         if offset.checked_add(w)? > size { return None; }
         let mut bytes = [0; 8];
-        if offset < segment.data.len() {
-            let backed = w.min(segment.data.len() - offset);
-            bytes[..backed].copy_from_slice(&segment.data[offset..offset + backed]);
+        let data = self.segment_bytes(segment);
+        if offset < data.len() {
+            let backed = w.min(data.len() - offset);
+            bytes[..backed].copy_from_slice(&data[offset..offset + backed]);
         }
         self.read_ptr_bytes(&bytes[..w])
     }
@@ -375,7 +429,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         format!("{inside} is a folder; opened the main program inside it: {shown}")
     });
     let path = real.to_str().ok_or("The file's path can't be read as text.")?;
-    let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?;
+    let bytes = Arc::new(std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?);
     let file_size = bytes.len() as u64;
     let file_name = std::path::Path::new(path)
         .file_name()
@@ -397,10 +451,12 @@ pub fn load(path: &str) -> Result<Binary, String> {
         exports: vec![],
         libraries: vec![],
         file_size,
+        file_data: bytes.clone(),
         notes: resolved_note.into_iter().collect(),
         slices: vec![],
         big_endian: false,
         riscv_float_abi: 0,
+        arm_float_abi: 0,
         slice: String::new(),
         file_base: 0,
         func_hints: vec![],
@@ -410,25 +466,24 @@ pub fn load(path: &str) -> Result<Binary, String> {
         debug_structs: vec![],
         debug_locals: vec![],
     };
-    match Object::parse(&bytes) {
+    match Object::parse(bytes.as_slice()) {
         Ok(Object::Elf(elf)) => {
-            load_elf(&mut bin, &elf, &bytes);
+            load_elf(&mut bin, &elf, bytes.as_slice());
         }
         Ok(Object::PE(pe)) => {
-            load_pe(&mut bin, &pe, &bytes);
+            load_pe(&mut bin, &pe, bytes.as_slice());
             if matches!(bin.arch, Arch::X64 | Arch::Arm64 | Arch::Arm32 | Arch::Thumb) {
                 bin.func_hints = crate::hints::pe_pdata(&bin, pe.image_base as u64);
             }
         }
-        Ok(Object::Mach(mach)) => load_mach(&mut bin, mach, &bytes)?,
+        Ok(Object::Mach(mach)) => load_mach(&mut bin, mach, bytes.as_slice())?,
         _ => {}
     }
     if bin.format.is_empty() {
-        // Move raw inputs into their segment so loading doesn't duplicate the entire file.
-        load_raw(&mut bin, bytes);
+        // Retain raw inputs directly in their segment without copying the source image.
+        load_raw(&mut bin);
     } else {
-        // Parsed object records borrow the source bytes; the match ends their borrow here.
-        drop(bytes);
+        // Parsed segments refer to the shared source image by file offset.
     }
     crate::dwarf::apply(&mut bin);
     bin.symbols.sort();
@@ -441,7 +496,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
 pub static RAW_PREF: std::sync::Mutex<Option<(Arch, bool, u64)>> = std::sync::Mutex::new(None);
 pub static RAW_ENTRY_PREF: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
-fn load_raw(bin: &mut Binary, bytes: Vec<u8>) {
+fn load_raw(bin: &mut Binary) {
     let pref = RAW_PREF.lock().ok().and_then(|g| *g);
     let entry = RAW_ENTRY_PREF.lock().ok().and_then(|g| *g);
     let (arch, big, base) = pref.unwrap_or((Arch::X64, false, 0));
@@ -458,11 +513,14 @@ fn load_raw(bin: &mut Binary, bytes: Vec<u8>) {
     } else {
         "The file format wasn't recognised; it was loaded as raw x86-64 code at address 0. Use Tools > Hex to Code to pick another CPU.".into()
     });
+    let raw_data = bin.file_data.clone();
+    let raw_size = raw_data.len() as u64;
     bin.segments.push(Segment {
         name: "RAW".into(),
         start: base,
-        size: bytes.len() as u64,
-        data: Arc::new(bytes),
+        size: raw_size,
+        file_len: raw_size,
+        data: raw_data,
         exec: true,
         write: false,
         file_offset: Some(0),
@@ -477,6 +535,8 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
     // ELF psABI EF_RISCV_FLOAT_ABI mask: 0 is soft-float, nonzero is a
     // floating-point register calling convention (single/double/quad).
     bin.riscv_float_abi = if elf.header.e_machine == EM_RISCV { (elf.header.e_flags & 0x6) as u8 } else { 0 };
+    // EF_ARM_ABI_FLOAT_HARD selects the VFP variant of AAPCS32.
+    bin.arm_float_abi = if elf.header.e_machine == EM_ARM && elf.header.e_flags & 0x400 != 0 { 1 } else { 0 };
     bin.format = format!(
         "ELF{} {}",
         if elf.is_64 { "64" } else { "32" },
@@ -504,6 +564,10 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         EM_PPC => bin.arch = Arch::Ppc32,
         EM_PPC64 => bin.arch = Arch::Ppc64,
         goblin::elf::header::EM_68K => { bin.arch = Arch::M68k; bin.arch_name = "Motorola 68000".into(); },
+        goblin::elf::header::EM_SPARC | goblin::elf::header::EM_SPARC32PLUS => bin.arch = Arch::Sparc32,
+        goblin::elf::header::EM_SPARCV9 => bin.arch = Arch::Sparc64,
+        goblin::elf::header::EM_S390 if elf.is_64 => bin.arch = Arch::SysZ64,
+        247 => { bin.arch = Arch::Bpf; bin.arch_name = "eBPF".into(); },
         _ => {}
     }
     bin.big_endian = !elf.little_endian;
@@ -529,20 +593,21 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             next_object_addr = start.saturating_add(sh.sh_size).saturating_add(0x1000);
             start
         } else { sh.sh_addr };
-        let (data, foff) = if sh.sh_type == SHT_NOBITS {
-            (vec![], None)
+        let (file_len, foff) = if sh.sh_type == SHT_NOBITS {
+            (0, None)
         } else {
-            let Some(data) = checked_file_range(bytes, sh.sh_offset, sh.sh_size) else {
+            let Some(_) = checked_file_range(bytes, sh.sh_offset, sh.sh_size) else {
                 note_invalid_file_range(bin, format!("Skipped ELF section `{name}` because its declared file range is outside the input."));
                 continue;
             };
-            (data.to_vec(), Some(sh.sh_offset))
+            (sh.sh_size, Some(sh.sh_offset))
         };
         bin.segments.push(Segment {
             name,
             start: start_addr,
             size: sh.sh_size,
-            data: Arc::new(data),
+            file_len,
+            data: Arc::new(Vec::new()),
             exec: sh.sh_flags as u32 & SHF_EXECINSTR != 0,
             write: sh.sh_flags as u32 & SHF_WRITE != 0,
             file_offset: foff,
@@ -558,16 +623,16 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
                 note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its file size exceeds its memory size.", ph.p_vaddr));
                 continue;
             }
-            let Some(data) = checked_file_range(bytes, ph.p_offset, ph.p_filesz) else {
+            let Some(_) = checked_file_range(bytes, ph.p_offset, ph.p_filesz) else {
                 note_invalid_file_range(bin, format!("Skipped ELF load segment at 0x{:x} because its declared file range is outside the input.", ph.p_vaddr));
                 continue;
             };
-            let data = data.to_vec();
             bin.segments.push(Segment {
                 name: format!("LOAD{}", bin.segments.len()),
                 start: ph.p_vaddr,
                 size: ph.p_memsz,
-                data: Arc::new(data),
+                file_len: ph.p_filesz,
+                data: Arc::new(Vec::new()),
                 exec: ph.is_executable(),
                 write: ph.is_write(),
                 file_offset: Some(ph.p_offset),
@@ -685,6 +750,7 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         function_hints.dedup();
         bin.func_hints = function_hints;
     }
+    crate::btf::apply(bin, elf, bytes, &section_bases);
 }
 
 fn read_elf_word(bin: &Binary, addr: u64, width: usize) -> Option<i64> {
@@ -726,6 +792,21 @@ fn object_symbol_addr(sym: &goblin::elf::sym::Sym, bases: &[Option<u64>]) -> Opt
 
 /// Applies common static relocations to the synthetic memory image for ET_REL objects.
 /// Relocations that need a linker-created GOT/PLT or paired instruction sequence are left intact.
+fn s390_relocation_width_formula(r_type: u32) -> Option<(usize, u8)> {
+    Some(match r_type {
+        1 => (1, 0),  // R_390_8
+        3 => (2, 0),  // R_390_16
+        4 => (4, 0),  // R_390_32
+        5 => (4, 1),  // R_390_PC32
+        16 => (2, 1), // R_390_PC16
+        17 => (2, 3), // R_390_PC16DBL
+        19 => (4, 4), // R_390_PC32DBL
+        22 => (8, 0), // R_390_64
+        23 => (8, 1), // R_390_PC64
+        _ => return None,
+    })
+}
+
 fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases: &[Option<u64>]) -> (usize, usize) {
     use goblin::elf::header::*;
     use goblin::elf::reloc::*;
@@ -742,7 +823,59 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
             let Some(sym) = symtab.get(rel.r_sym) else { skipped += 1; continue };
             let Some(s) = object_symbol_addr(&sym, bases) else { skipped += 1; continue };
             let place = target_base.saturating_add(rel.r_offset);
-            let (width, formula) = match (elf.header.e_machine, rel.r_type) {
+            if elf.header.e_machine == 247 {
+                match rel.r_type {
+                    // R_BPF_64_64 relocates the two immediate halves of an
+                    // LDDW instruction, commonly used for global data addresses.
+                    1 => {
+                        let Some(lo) = read_elf_word(bin, place.saturating_add(4), 4) else { skipped += 1; continue };
+                        let Some(hi) = read_elf_word(bin, place.saturating_add(12), 4) else { skipped += 1; continue };
+                        let addend = rel.r_addend.unwrap_or_else(|| (((hi as u32 as u64) << 32) | lo as u32 as u64) as i64);
+                        let value = (s as i128) + (addend as i128);
+                        let instruction = bin.read(place, 16);
+                        if !(0..=u64::MAX as i128).contains(&value)
+                            || instruction.len() < 16
+                            || instruction[0] != 0x18
+                            || instruction[8..12] != [0; 4]
+                        {
+                            skipped += 1;
+                            continue;
+                        }
+                        let value = value as u64;
+                        let (lo, hi) = (value as u32 as i64, (value >> 32) as u32 as i64);
+                        let ok = write_elf_word(bin, place.saturating_add(4), 4, lo)
+                            && write_elf_word(bin, place.saturating_add(12), 4, hi);
+                        if ok { applied += 1; } else { skipped += 1; }
+                    }
+                    // R_BPF_64_32 stores the relative instruction count in a
+                    // CALL's imm field: target = next instruction + imm * 8.
+                    10 => {
+                        let Some(encoded_addend) = read_elf_word(bin, place.saturating_add(4), 4) else { skipped += 1; continue };
+                        // A global function's -1 imm is a placeholder. For a
+                        // section-symbol relocation, imm instead carries the
+                        // target function's section-relative instruction offset.
+                        let implicit_addend = if sym.st_type() == goblin::elf::sym::STT_SECTION {
+                            (encoded_addend as i128 + 1) * 8
+                        } else { 0 };
+                        let addend = rel.r_addend.map(i128::from).unwrap_or(implicit_addend);
+                        let delta = (s as i128) + addend - (place as i128) - 8;
+                        if delta % 8 != 0 || !(i32::MIN as i128..=i32::MAX as i128).contains(&(delta / 8))
+                            || !bin.read(place, 1).first().is_some_and(|opcode| *opcode == 0x85)
+                        {
+                            skipped += 1;
+                            continue;
+                        }
+                        let ok = write_elf_word(bin, place.saturating_add(4), 4, (delta / 8) as i64);
+                        if ok { applied += 1; } else { skipped += 1; }
+                    }
+                    _ => skipped += 1,
+                }
+                continue;
+            }
+            let relocation = if elf.header.e_machine == EM_S390 {
+                s390_relocation_width_formula(rel.r_type)
+            } else {
+                Some(match (elf.header.e_machine, rel.r_type) {
                 (EM_X86_64, R_X86_64_64) => (8, 0),
                 (EM_X86_64, R_X86_64_PC32 | R_X86_64_PLT32) => (4, 1),
                 (EM_X86_64, R_X86_64_32 | R_X86_64_32S) => (4, 0),
@@ -772,8 +905,10 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
                 (EM_PPC64, R_PPC64_ADDR32) => (4, 0),
                 (EM_PPC64, R_PPC64_ADDR64) => (8, 0),
                 (EM_PPC64, R_PPC64_REL32) => (4, 1),
-                _ => { skipped += 1; continue; }
+                    _ => { skipped += 1; continue; }
+                })
             };
+            let Some((width, formula)) = relocation else { skipped += 1; continue; };
             let addend = if formula == 2 { rel.r_addend.unwrap_or(0) }
                 else { rel.r_addend.or_else(|| read_elf_word(bin, place, width)).unwrap_or(0) };
             let value = if formula == 0 || formula == 2 { (s as i128) + (addend as i128) }
@@ -788,6 +923,12 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
                         write_elf_word(bin, place, 4, patched as i32 as i64)
                     } else { false }
                 } else { false }
+            } else if matches!(formula, 3 | 4) {
+                let bits = if formula == 3 { 16 } else { 32 };
+                let shifted = value >> 1;
+                value % 2 == 0
+                    && (-(1i128 << (bits - 1))..(1i128 << (bits - 1))).contains(&shifted)
+                    && write_elf_word(bin, place, width, shifted as i64)
             } else {
                 write_elf_word(bin, place, width, value as i64)
             };
@@ -829,20 +970,17 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
     for s in &pe.sections {
         let name = s.name().unwrap_or("?").to_string();
         let vsize = (s.virtual_size.max(s.size_of_raw_data)) as u64;
-        let data = if s.size_of_raw_data == 0 {
-            Vec::new()
-        } else if let Some(data) = checked_file_range(bytes, s.pointer_to_raw_data as u64, s.size_of_raw_data as u64) {
-            data.to_vec()
-        } else {
+        if s.size_of_raw_data != 0 && checked_file_range(bytes, s.pointer_to_raw_data as u64, s.size_of_raw_data as u64).is_none() {
             note_invalid_file_range(bin, format!("Skipped PE section `{name}` because its declared file range is outside the input."));
             continue;
-        };
+        }
         let ch = s.characteristics;
         bin.segments.push(Segment {
             name,
             start: base + s.virtual_address as u64,
             size: vsize,
-            data: Arc::new(data),
+            file_len: s.size_of_raw_data as u64,
+            data: Arc::new(Vec::new()),
             exec: ch & goblin::pe::section_table::IMAGE_SCN_MEM_EXECUTE != 0,
             write: ch & goblin::pe::section_table::IMAGE_SCN_MEM_WRITE != 0,
             file_offset: Some(s.pointer_to_raw_data as u64),
@@ -1097,7 +1235,7 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
                 continue;
             }
             bin.slice = id.to_string();
-            bin.file_base = offset as u64;
+            bin.file_base = bin.file_base.saturating_add(offset as u64);
             bin.notes.push(format!("Mach-O fileset: opened embedded entry '{id}' at file offset 0x{offset:X}."));
             load_macho(bin, &child, child_slice);
             return;
@@ -1106,7 +1244,7 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
             let Some(child_slice) = slice.get(offset..) else { return };
             let Ok(child) = goblin::mach::MachO::parse(child_slice, 0) else { return };
             bin.slice = id.clone();
-            bin.file_base = offset as u64;
+            bin.file_base = bin.file_base.saturating_add(offset as u64);
             bin.notes.push(format!("Mach-O fileset: requested entry unavailable; opened fallback '{id}' at file offset 0x{offset:X}."));
             load_macho(bin, &child, child_slice);
             return;
@@ -1189,13 +1327,14 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
                     start
                 } else { sec.addr };
                 let zerofill = matches!(sec.flags & 0xff, 0x1 | 0xc | 0x12);
-                let d = if zerofill { vec![] } else { data.to_vec() };
+                let file_len = if zerofill { 0 } else { data.len() as u64 };
                 let exec = sec.flags & 0x8000_0000 != 0 || sec.flags & 0x400 != 0;
                 bin.segments.push(Segment {
                     name: format!("{segname},{sname}"),
                     start: start_addr,
                     size: sec.size,
-                    data: Arc::new(d),
+                    file_len,
+                    data: Arc::new(Vec::new()),
                     exec,
                     write: seg.initprot & 2 != 0,
                     file_offset: if zerofill { None } else { Some(sec.offset as u64) },
@@ -1263,7 +1402,7 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
         }
     }
     if let Some(unwind) = bin.segments.iter().find(|s| s.name.ends_with(",__unwind_info")) {
-        let mut starts = crate::hints::macho_unwind_info(&unwind.data, text_base, bin);
+        let mut starts = crate::hints::macho_unwind_info(bin.segment_bytes(unwind), text_base, bin);
         bin.func_hints.append(&mut starts);
         bin.func_hints.sort_unstable();
         bin.func_hints.dedup();
@@ -1558,10 +1697,12 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         exports: vec![],
         libraries: vec![],
         file_size: total,
+        file_data: Arc::new(Vec::new()),
         notes: vec![format!("Raw code loaded as {}{}.", spec.arch.name(), if spec.big { " (big-endian)" } else { "" })],
         slices: vec![],
         big_endian: spec.big,
         riscv_float_abi: 0,
+        arm_float_abi: 0,
         slice: String::new(),
         file_base: 0,
         func_hints: vec![],
@@ -1576,6 +1717,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
             name: if spec.segs.len() == 1 { "RAW".into() } else { format!("RAW{}", i + 1) },
             start: *start,
             size: data.len() as u64,
+            file_len: data.len() as u64,
             data: Arc::new(data.clone()),
             exec: true,
             write: false,
@@ -1685,5 +1827,13 @@ mod raw_tests {
         assert!(is_elf_function_type(goblin::elf::sym::STT_FUNC));
         assert!(is_elf_function_type(goblin::elf::sym::STT_GNU_IFUNC));
         assert!(!is_elf_function_type(goblin::elf::sym::STT_OBJECT));
+    }
+
+    #[test]
+    fn systemz_static_relocations_have_the_expected_fields() {
+        for (kind, expected) in [(1, (1, 0)), (3, (2, 0)), (4, (4, 0)), (5, (4, 1)), (16, (2, 1)), (17, (2, 3)), (19, (4, 4)), (22, (8, 0)), (23, (8, 1))] {
+            assert_eq!(s390_relocation_width_formula(kind), Some(expected), "R_390_{kind}");
+        }
+        assert_eq!(s390_relocation_width_formula(6), None); // GOT requires a linker-created entry.
     }
 }

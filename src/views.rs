@@ -54,7 +54,7 @@ pub fn xref_comment(l: &Loaded, addr: u64) -> Option<String> {
         }
     }
     if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| *base == addr) {
-        comments.push(format!("PDB TYPE: {ty}"));
+        comments.push(format!("DEBUG TYPE: {ty}"));
     }
     if comments.is_empty() { None } else { Some(comments.join(" · ")) }
 }

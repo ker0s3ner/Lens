@@ -791,6 +791,45 @@ struct Fmt<'a> {
     structs: &'a [crate::types::StructDef],
 }
 
+fn fixed_array_shape(ty: &str) -> Option<(String, Vec<i64>)> {
+    let open = ty.find('[')?;
+    let element = ty[..open].trim();
+    if element.is_empty() || element.contains('(') { return None; }
+    let mut suffix = ty[open..].trim();
+    let mut dimensions = Vec::new();
+    while let Some(rest) = suffix.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let count = rest[..close].trim().parse::<i64>().ok()?;
+        if count <= 0 { return None; }
+        dimensions.push(count);
+        suffix = rest[close + 1..].trim();
+    }
+    (!dimensions.is_empty() && suffix.is_empty()).then(|| (element.to_string(), dimensions))
+}
+
+fn flexible_array_element(ty: &str) -> Option<&str> {
+    let ty = unqualified_type(ty);
+    let open = ty.find('[')?;
+    (ty[open..].trim() == "[]").then(|| ty[..open].trim()).filter(|element| !element.is_empty())
+}
+
+fn fixed_array_indices(relative: i64, element_size: i64, dimensions: &[i64]) -> Option<(String, i64)> {
+    if relative < 0 || element_size <= 0 || dimensions.is_empty() { return None; }
+    let total = dimensions.iter().try_fold(1_i64, |total, count| total.checked_mul(*count))?;
+    if relative >= element_size.checked_mul(total)? { return None; }
+    let mut remaining = relative;
+    let mut path = String::new();
+    for (axis, &count) in dimensions.iter().enumerate() {
+        let stride = dimensions[axis + 1..].iter()
+            .try_fold(element_size, |stride, count| stride.checked_mul(*count))?;
+        let index = remaining / stride;
+        if index >= count { return None; }
+        remaining %= stride;
+        path.push_str(&format!("[{index}]"));
+    }
+    Some((path, remaining))
+}
+
 impl Fmt<'_> {
     fn function_proto(&self, ty: &str) -> Option<crate::protos::Proto> {
         function_pointer_proto_with_aliases(ty, self.structs)
@@ -885,6 +924,16 @@ impl Fmt<'_> {
         let pointer_type = self.expression_type(pointer)?;
         let element = self.pointer_target(&pointer_type)?;
         let qualified = unqualified_type(&element);
+        if let Some((scalar, dimensions)) = fixed_array_shape(qualified) {
+            let count = dimensions.iter().try_fold(1_i64, |count, dimension| count.checked_mul(*dimension))?;
+            let element_size = self.type_size(&scalar)?;
+            return element_size.checked_mul(count);
+        }
+        self.type_size(qualified)
+    }
+
+    fn type_size(&self, ty: &str) -> Option<i64> {
+        let qualified = unqualified_type(ty);
         let name = qualified.strip_prefix("struct ").or_else(|| qualified.strip_prefix("union ")).or_else(|| qualified.strip_prefix("enum ")).unwrap_or(qualified).trim();
         if let Some(definition) = self.structs.iter().find(|definition| definition.name == name) {
             return (definition.size > 0).then_some(definition.size as i64);
@@ -900,17 +949,39 @@ impl Fmt<'_> {
         })
     }
 
+    fn flexible_element_size(&self, owner: &crate::types::StructDef, ty: &str) -> Option<i64> {
+        let ty = unqualified_type(ty).trim();
+        let scalar = ty.trim_start_matches("unsigned ").trim_start_matches("signed ").trim();
+        match scalar {
+            "long" | "long int" => Some(owner.long_size as i64),
+            "wchar_t" => Some(owner.wchar_size as i64),
+            _ => self.type_size(ty),
+        }
+    }
+
     fn resolve_struct_path(&self, def: &crate::types::StructDef, offset: i64, depth: usize) -> Option<String> {
         if depth > self.structs.len() { return None; }
         if def.is_union && def.fields.len() > 1 { return None; }
         let mut fields = def.fields.iter().filter(|field| {
             if field.name.is_empty() { return false; }
             let end = field.off as i64 + field.size as i64;
-            offset >= field.off as i64 && offset < end
+            offset >= field.off as i64 && (offset < end || flexible_array_element(&field.ty).is_some())
         });
         let field = fields.next()?;
         if fields.next().is_some() { return None; }
         let relative = offset - field.off as i64;
+        if let Some(element_type) = flexible_array_element(&field.ty) {
+            let element_size = self.flexible_element_size(def, element_type)?;
+            if element_size <= 0 || relative < 0 { return None; }
+            let index = relative / element_size;
+            let within = relative % element_size;
+            if let Some(element_def) = self.struct_def(element_type) {
+                if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
+                    return Some(format!("{}[{index}].{path}", field.name));
+                }
+            }
+            return (within == 0).then(|| format!("{}[{index}]", field.name));
+        }
         if relative == 0 && !field.ty.contains('[') { return Some(field.name.clone()); }
         let ty = unqualified_type(&field.ty);
         let named = ty.strip_prefix("struct ").or_else(|| ty.strip_prefix("union ")).unwrap_or(ty);
@@ -921,25 +992,19 @@ impl Fmt<'_> {
                 }
             }
         }
-        let open = field.ty.rfind('[')?;
-        let close = field.ty[open..].find(']')?;
-        let count = field.ty[open + 1..open + close].parse::<i64>().ok()?;
-        if count <= 0 || field.size as i64 % count != 0 { return None; }
+        let (element_ty, dimensions) = fixed_array_shape(&field.ty)?;
+        let count = dimensions.iter().try_fold(1_i64, |count, dimension| count.checked_mul(*dimension))?;
+        if field.size as i64 % count != 0 { return None; }
         let element_size = field.size as i64 / count;
-        if element_size <= 0 { return None; }
-        let index = relative / element_size;
-        let element_ty = unqualified_type(&field.ty[..open]);
-        let element_name = element_ty.strip_prefix("struct ").or_else(|| element_ty.strip_prefix("union ")).unwrap_or(element_ty);
-        if element_size > 0 && relative % element_size >= 0 {
-            if let Some(element_def) = self.struct_def(element_name) {
-                let within = relative % element_size;
-                if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
-                    if index >= 0 && index < count { return Some(format!("{}[{}].{}", field.name, index, path)); }
-                }
+        let (indices, within) = fixed_array_indices(relative, element_size, &dimensions)?;
+        let element_type = unqualified_type(&element_ty);
+        let element_name = element_type.strip_prefix("struct ").or_else(|| element_type.strip_prefix("union ")).unwrap_or(element_type);
+        if let Some(element_def) = self.struct_def(element_name) {
+            if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
+                return Some(format!("{}{indices}.{path}", field.name));
             }
         }
-        (element_size > 0 && relative % element_size == 0 && index >= 0 && index < count)
-            .then(|| format!("{}[{index}]", field.name))
+        (within == 0).then(|| format!("{}{indices}", field.name))
     }
 
     fn resolve_struct_array_path(
@@ -952,11 +1017,25 @@ impl Fmt<'_> {
         let mut fields = def.fields.iter().filter(|field| {
             if field.name.is_empty() { return false; }
             let start = field.off as i64;
-            offset >= start && offset < start + field.size as i64
+            offset >= start && (offset < start + field.size as i64 || flexible_array_element(&field.ty).is_some())
         });
         let field = fields.next()?;
         if fields.next().is_some() { return None; }
         let relative = offset - field.off as i64;
+        if let Some(element_type) = flexible_array_element(&field.ty) {
+            let element_size = self.flexible_element_size(def, element_type)?;
+            if element_size <= 0 || relative < 0 { return None; }
+            let index_bias = relative / element_size;
+            let within = relative % element_size;
+            let element_field = if let Some(element_def) = self.struct_def(element_type) {
+                Some(self.resolve_struct_path(element_def, within, depth + 1)?)
+            } else if within == 0 {
+                None
+            } else {
+                return None;
+            };
+            return Some((field.name.clone(), element_size, index_bias, element_field));
+        }
         if let (Some(open), Some(close)) = (field.ty.rfind('['), field.ty.rfind(']')) {
             if close > open {
                 let count = field.ty[open + 1..close].trim().parse::<i64>().ok()?;
@@ -1054,6 +1133,68 @@ impl Fmt<'_> {
         }
         let base_slot = base_slot?;
         let base = &terms[base_slot].0;
+
+        let pointer_type = self.expression_type(base)?;
+        let target_type = self.pointer_target(&pointer_type)?;
+        if let Some((scalar_type, dimensions)) = fixed_array_shape(&target_type) {
+            let element_size = self.type_size(&scalar_type)?;
+            let array_size = dimensions.iter().try_fold(element_size, |size, dimension| size.checked_mul(*dimension))?;
+            if element_size > 0 && array_size > 0 && displacement % element_size == 0 {
+                let mut indices = Vec::with_capacity(dimensions.len() + 1);
+                let mut expected_strides = vec![array_size];
+                for axis in 0..dimensions.len() {
+                    expected_strides.push(dimensions[axis + 1..].iter()
+                        .try_fold(element_size, |stride, dimension| stride.checked_mul(*dimension))?);
+                }
+                let mut used = vec![false; expected_strides.len()];
+                let mut collected = vec![None::<Ex>; expected_strides.len()];
+                for (slot, (term, sign)) in terms.iter().enumerate() {
+                    if slot == base_slot { continue; }
+                    let (index, stride) = match term {
+                        Ex::Bin("*", left, right) => match (&**left, &**right) {
+                            (index, Ex::Num(stride)) => (index, *stride),
+                            (Ex::Num(stride), index) => (index, *stride),
+                            _ => return None,
+                        },
+                        Ex::Bin("<<", index, shift) => {
+                            let Ex::Num(shift) = **shift else { return None };
+                            if !(0..=31).contains(&shift) { return None; }
+                            (&**index, 1_i64 << shift as u32)
+                        }
+                        _ => return None,
+                    };
+                    let axis = expected_strides.iter().enumerate()
+                        .find_map(|(axis, expected)| (*expected == stride && !used[axis]).then_some(axis))?;
+                    if (*sign != 1 && *sign != -1)
+                        || self.expression_type(index).is_some_and(|ty| crate::types::is_pointer_type(&ty, self.structs))
+                    { return None; }
+                    used[axis] = true;
+                    let index = if *sign < 0 {
+                        Ex::Un("-", Box::new((*index).clone()))
+                    } else {
+                        (*index).clone()
+                    };
+                    collected[axis] = Some(index);
+                }
+                let mut remaining = displacement / element_size * element_size;
+                for (axis, stride) in expected_strides.iter().enumerate() {
+                    let bias = remaining / *stride;
+                    remaining %= *stride;
+                    let mut index = collected[axis].take().unwrap_or(Ex::Num(0));
+                    if bias != 0 {
+                        index = Ex::Bin("+", Box::new(index), Box::new(Ex::Num(bias)));
+                    }
+                    indices.push(index);
+                }
+                if remaining != 0 { return None; }
+                let mut rendered_base = self.at(base, 3);
+                for index in &indices[..indices.len().saturating_sub(1)] {
+                    rendered_base.push_str(&format!("[{}]", self.at(index, 99)));
+                }
+                return Some((rendered_base, self.at(indices.last()?, 99)));
+            }
+        }
+
         let mut index = None;
         for (slot, (term, sign)) in terms.iter().enumerate() {
             if slot == base_slot { continue; }
@@ -1140,17 +1281,29 @@ impl Fmt<'_> {
                 }
                 _ => return None,
             };
-            if scaled_index.is_some() || *sign != 1 && *sign != -1 || element_size != def.size as i64 {
+            if scaled_index.is_some() || *sign != 1 && *sign != -1 {
                 return None;
             }
             scaled_index = Some(((*index).clone(), *sign, element_size));
         };
-        if def.size == 0 || displacement < 0 || displacement >= def.size as i64 { return None; }
+        let flexible_offset = displacement >= 0 && def.fields.iter().any(|field| {
+            flexible_array_element(&field.ty).is_some() && displacement >= field.off as i64
+        });
+        if def.size == 0 || displacement < 0 || (displacement >= def.size as i64 && !flexible_offset) { return None; }
         let (index, sign, element_size) = scaled_index?;
         let base = &terms[base_index].0;
         let rendered_base = self.at(base, 3);
         let rendered_base = if matches!(base, Ex::Tern(_, _, _)) { format!("({rendered_base})") } else { rendered_base };
         let index = if sign < 0 { Ex::Un("-", Box::new(index)) } else { index };
+        if flexible_offset {
+            let (path, array_element_size, index_bias, element_field) = self.resolve_struct_array_path(def, displacement, 0)?;
+            if element_size != array_element_size { return None; }
+            let index = if index_bias == 0 { index } else {
+                Ex::Bin("+", Box::new(index), Box::new(Ex::Num(index_bias)))
+            };
+            let nested = element_field.map(|field| format!(".{field}")).unwrap_or_default();
+            return Some(format!("{rendered_base}->{path}[{}]{nested}", self.at(&index, 99)));
+        }
         if element_size == def.size as i64 {
             let field = self.resolve_struct_path(def, displacement, 0)?;
             return Some(format!("{rendered_base}[{}].{field}", self.at(&index, 99)));
@@ -1667,6 +1820,118 @@ fn propagate_single_predecessor_constant(outs: &mut [BlockOut], f: &Function) ->
     any_changed
 }
 
+/// Propagate safe pure expressions through forward blocks with a unique
+/// predecessor. Copy and constant cases are handled by the smaller passes;
+/// this pass carries arithmetic and cast expressions until an input or the
+/// destination is reassigned.
+fn propagate_single_predecessor_expression(outs: &mut [BlockOut], f: &Function, growth_budget: &mut usize) -> bool {
+    const MAX_SOURCE_EXPRESSION_NODES: usize = 128;
+    let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, block)| (block.start, i)).collect();
+    let mut pred_count = vec![0usize; f.blocks.len()];
+    for block in &f.blocks {
+        for (target, _) in &block.succs {
+            if let Some(&target_index) = index.get(target) { pred_count[target_index] += 1; }
+        }
+    }
+    let reaching: Vec<HashMap<String, Ex>> = outs.iter().map(reaching_merge_values).collect();
+    let mut source_order: Vec<usize> = (0..f.blocks.len()).collect();
+    source_order.sort_by_key(|&block| f.blocks[block].start);
+    let mut any_changed = false;
+
+    for source in source_order {
+        let mut source_values: Vec<_> = reaching[source].iter().collect();
+        source_values.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (dst, value) in source_values {
+            let value_size = ex_size(value);
+            if !(dst.starts_with('v') || dst.starts_with('t'))
+                || value_size <= 1
+                || value_size > MAX_SOURCE_EXPRESSION_NODES
+                || !merge_safe_expression(value)
+            { continue; }
+            let mut inputs = HashMap::new();
+            count_vars(value, &mut inputs);
+            if outs[source].defs.keys().any(|register| inputs.contains_key(&reg_name(*register))) { continue; }
+
+            for (target, _) in &f.blocks[source].succs {
+                if *target <= f.blocks[source].start { continue; }
+                let Some(&target_index) = index.get(target) else { continue };
+                if pred_count[target_index] != 1 { continue; }
+                // Register definitions have no statement-order information
+                // here, so do not substitute through a block that writes an
+                // input register.
+                if outs[target_index].defs.keys().any(|register| inputs.contains_key(&reg_name(*register))) { continue; }
+
+                let count_uses = |expression: &Ex| {
+                    let mut variables = HashMap::new();
+                    count_vars(expression, &mut variables);
+                    variables.get(dst).copied().unwrap_or(0)
+                };
+                let mut target_uses = 0usize;
+                for (_, stmt) in &outs[target_index].stmts {
+                    match stmt {
+                        Stmt::Assign(left, right) => target_uses = target_uses.saturating_add(count_uses(left)).saturating_add(count_uses(right)),
+                        Stmt::Expr(expr) => target_uses = target_uses.saturating_add(count_uses(expr)),
+                        Stmt::Comment(_) => {}
+                    }
+                }
+                target_uses = target_uses.saturating_add(
+                    outs[target_index].defs.values().fold(0usize, |total, expression| total.saturating_add(count_uses(expression)))
+                );
+                match &outs[target_index].term {
+                    Term::Ret(Some(expr)) | Term::Indirect(expr) => target_uses = target_uses.saturating_add(count_uses(expr)),
+                    Term::Cond { cond, .. } => target_uses = target_uses.saturating_add(count_uses(cond)),
+                    _ => {}
+                }
+                let expansion = target_uses.saturating_mul(value_size.saturating_sub(1));
+                if expansion == 0 || expansion > *growth_budget { continue; }
+
+                let mut stopped = false;
+                let mut changed = false;
+                for (_, stmt) in &mut outs[target_index].stmts {
+                    if writes_var(stmt, dst) || inputs.keys().any(|input| writes_var(stmt, input)) {
+                        stopped = true;
+                        break;
+                    }
+                    let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
+                    let new = match old.clone() {
+                        Stmt::Assign(left, right) => Stmt::Assign(
+                            subst(&left, &Ex::Var(dst.clone()), value),
+                            subst(&right, &Ex::Var(dst.clone()), value),
+                        ),
+                        Stmt::Expr(expr) => Stmt::Expr(subst(&expr, &Ex::Var(dst.clone()), value)),
+                        Stmt::Comment(text) => Stmt::Comment(text),
+                    };
+                    changed |= old != new;
+                    *stmt = new;
+                }
+                if !stopped {
+                    for expression in outs[target_index].defs.values_mut() {
+                        let new = subst(expression, &Ex::Var(dst.clone()), value);
+                        changed |= *expression != new;
+                        *expression = new;
+                    }
+                    let old = std::mem::replace(&mut outs[target_index].term, Term::Stop);
+                    let new = match old.clone() {
+                        Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), value))),
+                        Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), value)),
+                        Term::Cond { cond, taken, fall } => Term::Cond {
+                            cond: subst(&cond, &Ex::Var(dst.clone()), value), taken, fall,
+                        },
+                        other => other,
+                    };
+                    changed |= old != new;
+                    outs[target_index].term = new;
+                }
+                if changed {
+                    *growth_budget -= expansion;
+                    any_changed = true;
+                }
+            }
+        }
+    }
+    any_changed
+}
+
 fn merge_safe_expression(e: &Ex) -> bool {
     fn visit(e: &Ex, budget: &mut usize) -> bool {
         if *budget == 0 { return false; }
@@ -1840,9 +2105,9 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
     any_changed
 }
 
-/// Replace a two-arm phi at a direct diamond merge with a conditional
-/// expression. Incoming values and the condition must be pure and unchanged
-/// by either arm so moving their reads to the merge preserves their values.
+/// Replace a two-arm phi at a bounded linear diamond merge with a conditional
+/// expression. The arm paths must be forward, single-successor chains with no
+/// side entry, and the incoming value maps must remain valid to the merge.
 fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
     let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, block)| (block.start, i)).collect();
     let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); f.blocks.len()];
@@ -1853,9 +2118,90 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
             }
         }
     }
-    let reaching: Vec<HashMap<String, Ex>> = outs.iter().map(reaching_merge_values).collect();
+    const MAX_REACHING_VALUES_PER_BLOCK: usize = 256;
+    const MAX_REACHING_NODES_PER_FUNCTION: usize = 65_536;
+    let mut reaching = vec![HashMap::<String, Ex>::new(); outs.len()];
+    let mut remaining_source_nodes = MAX_REACHING_NODES_PER_FUNCTION;
+    let mut source_order: Vec<usize> = (0..outs.len()).collect();
+    source_order.sort_by_key(|&block| f.blocks[block].start);
+    'source_blocks: for block in source_order {
+        let mut candidates: Vec<_> = reaching_merge_values(&outs[block]).into_iter().collect();
+        candidates.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (name, value) in candidates {
+            let cost = ex_size(&value);
+            if cost > 128 || reaching[block].len() >= MAX_REACHING_VALUES_PER_BLOCK { continue; }
+            if cost > remaining_source_nodes { break 'source_blocks; }
+            remaining_source_nodes -= cost;
+            reaching[block].insert(name, value);
+        }
+    }
+    // Carry only identical, side-effect-free temporary definitions across
+    // forward CFG edges. This supplies values that reach a conditional block
+    // from an earlier basic block, while keeping loop-carried definitions out
+    // of this deliberately bounded recovery pass.
+    let mut entry_reaching = vec![HashMap::<String, Ex>::new(); f.blocks.len()];
+    let mut outgoing_reaching = vec![HashMap::<String, Ex>::new(); f.blocks.len()];
+    let mut remaining_reaching_nodes = MAX_REACHING_NODES_PER_FUNCTION;
+    let mut stop_reaching = false;
+    let mut forward_order: Vec<usize> = (0..f.blocks.len()).collect();
+    forward_order.sort_by_key(|&block| f.blocks[block].start);
+    for block in forward_order {
+        if stop_reaching { break; }
+        let predecessors = &incoming[block];
+        if !predecessors.is_empty() && predecessors.iter().all(|&pred| f.blocks[pred].start < f.blocks[block].start) {
+            let first = predecessors[0];
+            let mut names: Vec<_> = outgoing_reaching[first].keys().collect();
+            names.sort();
+            let mut entry = HashMap::new();
+            for name in names.into_iter().take(MAX_REACHING_VALUES_PER_BLOCK) {
+                let Some(value) = outgoing_reaching[first].get(name) else { continue };
+                if predecessors[1..].iter().all(|&pred| outgoing_reaching[pred].get(name) == Some(value)) {
+                    entry.insert(name.clone(), value.clone());
+                }
+            }
+            entry_reaching[block] = entry;
+        }
+
+        let written: HashSet<String> = outs[block].stmts.iter().filter_map(|(_, stmt)| match stmt {
+            Stmt::Assign(Ex::Var(name), _) => Some(name.clone()),
+            _ => None,
+        }).collect();
+        let written_registers: HashSet<String> = outs[block].defs.keys().map(|register| reg_name(*register)).collect();
+        let mut outgoing = entry_reaching[block].clone();
+        outgoing.retain(|name, value| {
+            if written.contains(name) { return false; }
+            let mut inputs = HashMap::new();
+            count_vars(value, &mut inputs);
+            !inputs.keys().any(|input| written.contains(input) || written_registers.contains(input))
+        });
+        let mut local_values: Vec<_> = reaching[block].iter().collect();
+        local_values.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (name, value) in local_values {
+            if outgoing.len() >= MAX_REACHING_VALUES_PER_BLOCK && !outgoing.contains_key(name) { continue; }
+            if ex_size(value) > 128 { continue; }
+            let mut inputs = HashMap::new();
+            count_vars(value, &mut inputs);
+            if !inputs.keys().any(|input| written_registers.contains(input)) {
+                outgoing.insert(name.clone(), value.clone());
+            }
+        }
+        let node_cost = |values: &HashMap<String, Ex>| {
+            values.values().fold(0usize, |total, value| total.saturating_add(ex_size(value)))
+        };
+        let block_cost = node_cost(&entry_reaching[block]).saturating_add(node_cost(&outgoing));
+        if block_cost > remaining_reaching_nodes {
+            entry_reaching[block].clear();
+            outgoing_reaching[block].clear();
+            stop_reaching = true;
+            continue;
+        }
+        remaining_reaching_nodes -= block_cost;
+        outgoing_reaching[block] = outgoing;
+    }
     let mut changed_any = false;
+    let mut remaining_path_checks = 8_192usize;
     for (branch, block) in f.blocks.iter().enumerate() {
+        if remaining_path_checks == 0 { break; }
         let (cond, taken, fall) = match outs[branch].term.clone() {
             Term::Cond { cond, taken, fall } => (cond, taken, fall),
             _ => continue,
@@ -1863,37 +2209,84 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
         if !merge_safe_expression(&cond) { continue; }
         let (Some(&then_index), Some(&else_index)) = (index.get(&taken), index.get(&fall)) else { continue };
         if then_index == else_index || taken <= block.start || fall <= block.start { continue; }
-        let then_targets: HashSet<u64> = f.blocks[then_index].succs.iter().map(|(target, _)| *target).collect();
-        let else_targets: HashSet<u64> = f.blocks[else_index].succs.iter().map(|(target, _)| *target).collect();
-        for (target, target_block) in f.blocks.iter().enumerate() {
-            if target_block.start <= f.blocks[then_index].start || target_block.start <= f.blocks[else_index].start
-                || incoming[target].len() != 2
-                || !incoming[target].contains(&then_index) || !incoming[target].contains(&else_index)
-                || !then_targets.contains(&target_block.start) || !else_targets.contains(&target_block.start)
-            { continue; }
+        let forward_chain = |start: usize| {
+            let mut chain = vec![start];
+            let mut seen = HashSet::from([start]);
+            while chain.len() < 33 {
+                let current = *chain.last().unwrap();
+                if f.blocks[current].succs.len() != 1 { break; }
+                let Some(&next) = f.blocks[current].succs.first().and_then(|(target, _)| index.get(target)) else { break };
+                if f.blocks[next].start <= f.blocks[current].start || !seen.insert(next) { break; }
+                chain.push(next);
+            }
+            chain
+        };
+        let then_chain = forward_chain(then_index);
+        let else_chain = forward_chain(else_index);
+        let mut merge_path: Option<(usize, usize, usize, usize)> = None;
+        for then_pos in 1..then_chain.len() {
+            for else_pos in 1..else_chain.len() {
+                if remaining_path_checks == 0 { break; }
+                remaining_path_checks -= 1;
+                let target = then_chain[then_pos];
+                if target != else_chain[else_pos] { continue; }
+                let then_path = &then_chain[..then_pos];
+                let else_path = &else_chain[..else_pos];
+                let then_pred = *then_path.last().unwrap();
+                let else_pred = *else_path.last().unwrap();
+                if then_pred == else_pred
+                    || incoming[target].len() != 2
+                    || !incoming[target].contains(&then_pred)
+                    || !incoming[target].contains(&else_pred)
+                    || then_path.iter().any(|node| else_path.contains(node))
+                { continue; }
+                let has_side_entry = |path: &[usize]| path.iter().enumerate().any(|(position, &node)| {
+                    incoming[node].len() != 1
+                        || !incoming[node].contains(if position == 0 { &branch } else { &path[position - 1] })
+                });
+                if has_side_entry(then_path) || has_side_entry(else_path) { continue; }
+                let candidate = (then_pos + else_pos, then_pos, else_pos, target);
+                if merge_path.is_none_or(|current| candidate < current) { merge_path = Some(candidate); }
+            }
+        }
+        let Some((_, then_pos, else_pos, target)) = merge_path else { continue };
+        let then_path = &then_chain[..then_pos];
+        let else_path = &else_chain[..else_pos];
+        let then_pred = *then_path.last().unwrap();
+        let else_pred = *else_path.last().unwrap();
 
             let mut candidates = HashSet::new();
-            for (dst, then_value) in &reaching[then_index] {
-                if !(dst.starts_with('v') || dst.starts_with('t')) || !candidates.insert(dst.clone()) { continue; }
-                if !merge_safe_expression(then_value) { continue; }
-                let Some(else_value) = reaching[else_index].get(dst).filter(|value| merge_safe_expression(value)) else { continue };
+            candidates.extend(outgoing_reaching[then_pred].keys().cloned());
+            candidates.extend(outgoing_reaching[else_pred].keys().cloned());
+            let mut candidates: Vec<_> = candidates.into_iter().collect();
+            candidates.sort();
+            for dst in candidates {
+                if !(dst.starts_with('v') || dst.starts_with('t')) { continue; }
+                let Some(then_value) = outgoing_reaching[then_pred].get(&dst) else { continue };
+                let Some(else_value) = outgoing_reaching[else_pred].get(&dst) else { continue };
+                if !merge_safe_expression(then_value) || !merge_safe_expression(else_value) { continue; }
                 let then_value = fold_expression(then_value.clone());
                 let else_value = fold_expression(else_value.clone());
                 if then_value == else_value { continue; }
-                let value = Ex::Tern(Box::new(cond.clone()), Box::new(then_value), Box::new(else_value));
+                let value = Ex::Tern(Box::new(cond.clone()), Box::new(then_value.clone()), Box::new(else_value.clone()));
 
-                // Re-evaluating the condition and both arm values at the merge
-                // is safe only when neither arm writes any of their inputs.
-                let mut branch_inputs = HashMap::new();
-                count_vars(&cond, &mut branch_inputs);
-                count_vars(&value, &mut branch_inputs);
-                let inputs_clobbered = [then_index, else_index].into_iter().any(|arm| {
-                    branch_inputs.keys().any(|name| {
+                // The condition is re-evaluated at the merge, so its inputs
+                // must survive every block on either arm. The outgoing value
+                // maps already kill candidates whose inputs change along an
+                // arm path.
+                let arm_writes_inputs = |path: &[usize], inputs: &HashMap<String, usize>| {
+                    path.iter().any(|&arm| inputs.keys().any(|name| {
                         outs[arm].stmts.iter().any(|(_, stmt)| writes_var(stmt, name))
                             || outs[arm].defs.keys().any(|register| reg_name(*register).as_str() == name.as_str())
-                    })
-                });
-                if inputs_clobbered { continue; }
+                    }))
+                };
+                let mut condition_inputs = HashMap::new();
+                count_vars(&cond, &mut condition_inputs);
+                if arm_writes_inputs(then_path, &condition_inputs)
+                    || arm_writes_inputs(else_path, &condition_inputs)
+                {
+                    continue;
+                }
 
                 let used = outs[target].stmts.iter().any(|(_, stmt)| match stmt {
                     Stmt::Assign(left, right) => mentions(left, &Ex::Var(dst.clone())) || mentions(right, &Ex::Var(dst.clone())),
@@ -1910,7 +2303,7 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
                 let mut stopped = false;
                 let mut changed = false;
                 for (_, stmt) in &mut outs[target].stmts {
-                    if writes_var(stmt, dst) { stopped = true; break; }
+                    if writes_var(stmt, &dst) { stopped = true; break; }
                     let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
                     let new = match old.clone() {
                         Stmt::Assign(left, right) => Stmt::Assign(
@@ -1943,7 +2336,6 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
                 }
                 changed_any |= changed;
             }
-        }
     }
     changed_any
 }
@@ -2220,7 +2612,7 @@ fn reg_by_name(n: &str) -> Option<u8> {
 }
 
 fn reg_name(i: u8) -> String {
-    if (64..96).contains(&i) {
+    if (64..128).contains(&i) {
         return format!("f{}", i - 64);
     }
     let custom = ABI.with(|a| a.borrow().as_ref().filter(|x| !x.x86).and_then(|x| x.names.get(i as usize).cloned()));
@@ -2256,6 +2648,67 @@ fn x86_dwarf_register_name(arch: crate::loader::Arch, dwarf_register: u16) -> Op
     Some(gpr.to_string())
 }
 
+/// Map DWARF register numbers to the shared pseudocode register names. The
+/// mappings below are limited to the architectural register sets Lens tracks;
+/// unsupported vector and control registers remain unnamed.
+fn dwarf_register_name(arch: crate::loader::Arch, register: u16) -> Option<String> {
+    use crate::loader::Arch;
+    match arch {
+        Arch::X64 | Arch::X86 | Arch::X16 => x86_dwarf_register_name(arch, register),
+        Arch::Arm64 => match register {
+            0..=28 => Some(format!("x{register}")),
+            29 => Some("fp".into()),
+            30 => Some("lr".into()),
+            31 => Some("sp".into()),
+            64..=95 => Some(format!("v{}", register - 64)),
+            _ => None,
+        },
+        Arch::Arm32 | Arch::Thumb => match register {
+            0..=10 => Some(format!("r{register}")),
+            11 => Some("fp".into()),
+            12 => Some("ip".into()),
+            13 => Some("sp".into()),
+            14 => Some("lr".into()),
+            15 => Some("pc".into()),
+            _ => None,
+        },
+        Arch::RiscV32 | Arch::RiscV64 => match register {
+            0..=31 => generic::abi_for(arch).names.get(register as usize).cloned(),
+            32..=63 => Some(format!("f{}", register - 32)),
+            _ => None,
+        },
+        Arch::Sparc32 | Arch::Sparc64 => (0..32).contains(&register).then(|| generic::abi_for(arch).names[register as usize].clone()),
+        Arch::SysZ64 => (0..32).contains(&register).then(|| generic::abi_for(arch).names[register as usize].clone()),
+        Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64 | Arch::M68k => {
+            if register < 32 {
+                generic::abi_for(arch).names.get(register as usize).cloned()
+            } else if matches!(arch, Arch::Mips32 | Arch::Mips64 | Arch::Ppc32 | Arch::Ppc64) && (32..64).contains(&register) {
+                Some(format!("f{}", register - 32))
+            } else {
+                None
+            }
+        }
+        Arch::Bpf => (register <= 10).then(|| format!("r{register}")),
+        Arch::M680x => None,
+        Arch::Other => None,
+    }
+}
+
+fn dwarf_frame_register(arch: crate::loader::Arch) -> Option<u16> {
+    use crate::loader::Arch;
+    match arch {
+        Arch::Arm64 => Some(29),
+        Arch::Arm32 | Arch::Thumb => Some(11),
+        Arch::RiscV32 | Arch::RiscV64 => Some(8),
+        Arch::Mips32 | Arch::Mips64 => Some(30),
+        Arch::Ppc32 | Arch::Ppc64 => Some(31),
+        Arch::M68k => Some(14),
+        Arch::Sparc32 | Arch::Sparc64 => Some(30),
+        Arch::SysZ64 => Some(11),
+        _ => None,
+    }
+}
+
 fn argument_variable(index: usize, registers: &[String]) -> String {
     registers.get(index).cloned().unwrap_or_else(|| format!("a{}", index + 1))
 }
@@ -2285,8 +2738,46 @@ enum Stmt {
 enum Flags {
     None,
     Cmp(Ex, Ex),
+    UCmp(Ex, Ex),
     /// Result of an operation: zero / sign tests apply to it.
     Op(Ex),
+    /// SPARC SMULcc/UMULcc use N/Z from the low product word and define V/C as zero.
+    SparcMultiply { result: Ex },
+    /// SPARC SDIVcc/UDIVcc use the saturated quotient for N/Z, overflow for V, and zero C.
+    SparcDivide { result: Ex, overflow: Ex },
+    /// SPARC ADDcc/SUBcc update both ICC and XCC on V9; `width` selects the
+    /// 32-bit ICC view or the 64-bit XCC view for the following branch.
+    SparcArithmetic { lhs: Ex, rhs: Ex, result: Ex, subtract: bool, carry_in: Option<Ex>, width: u8 },
+    /// SPARC logical condition-setting forms update N/Z and clear V/C.
+    SparcLogical { result: Ex, width: u8 },
+    /// SystemZ logical addition has four condition codes (zero/nonzero crossed
+    /// with carry/no-carry), which cannot be represented by a result sign test.
+    SysZLogicalAdd { lhs: Ex, rhs: Ex, result: Ex, width: u8 },
+    /// SystemZ add-with-carry includes bit 18 of the prior condition code.
+    SysZLogicalAddCarry { lhs: Ex, rhs: Ex, carry_in: Ex, result: Ex, width: u8 },
+    /// SystemZ signed arithmetic reports zero, sign, and signed overflow.
+    SysZSignedArithmetic { lhs: Ex, rhs: Ex, result: Ex, width: u8, subtract: bool },
+    /// SystemZ checked multiply reports zero/sign or a signed product overflow.
+    SysZSignedMultiply { result: Ex, width: u8, overflow: Ex },
+    /// SystemZ arithmetic left shifts report the signed result or shift overflow.
+    SysZArithmeticShiftLeft { result: Ex, width: u8, overflow: Ex },
+    /// SystemZ logical subtraction reports borrow and zero as distinct CCs.
+    SysZLogicalSub { lhs: Ex, rhs: Ex, result: Ex, width: u8 },
+    /// SystemZ subtract-with-borrow includes the inverse of bit 18 of the prior CC.
+    SysZLogicalSubBorrow { lhs: Ex, rhs: Ex, borrow_in: Ex, result: Ex, width: u8 },
+    /// SystemZ logical register instructions report only zero or nonzero.
+    SysZLogicalResult { result: Ex },
+    /// SystemZ TRT reports zero for no match, one for a match with trailing
+    /// bytes, and two for a match on the final byte.
+    SysZTranslateTest { result: Ex },
+    /// SystemZ TM-family instructions use CC0/CC1/CC3; the halfword register
+    /// forms can also use CC2 when mixed selected bits start with one.
+    SysZTestMask { result: Ex, cc2_possible: bool },
+    /// SystemZ BFP arithmetic/compare snapshots its four-way CC classification.
+    SysZFloatingCondition { code: Ex },
+    /// AArch64 conditional compares can either set flags from an add/subtract
+    /// or install the encoded fallback NZCV bits.
+    A64Nzcv { n: Ex, z: Ex, c: Ex, v: Ex },
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -2420,14 +2911,464 @@ pub struct Decompiled {
     pub return_type: Option<String>,
 }
 
+fn sysz_cc_carry_bit(fl: &Flags) -> Ex {
+    use ConditionCode as C;
+    if matches!(fl, Flags::None) {
+        return Ex::Raw("__sysz_cc_carry()".into());
+    }
+    if let Flags::SysZLogicalSub { lhs, rhs, width, .. } = fl {
+        let ty = if *width == 4 { "uint32_t" } else { "uint64_t" };
+        return Ex::Bin(">=", Box::new(Ex::Cast(ty, Box::new(lhs.clone()))), Box::new(Ex::Cast(ty, Box::new(rhs.clone()))));
+    }
+    if let Flags::SysZLogicalSubBorrow { lhs, rhs, borrow_in, width, .. } = fl {
+        let ty = if *width == 4 { "uint32_t" } else { "uint64_t" };
+        let lhs = Ex::Cast(ty, Box::new(lhs.clone()));
+        let rhs = Ex::Cast(ty, Box::new(rhs.clone()));
+        let borrowed = Ex::Bin("||", Box::new(Ex::Bin("<", Box::new(lhs.clone()), Box::new(rhs.clone()))), Box::new(Ex::Bin("&&", Box::new(borrow_in.clone()), Box::new(Ex::Bin("==", Box::new(lhs), Box::new(rhs))))));
+        return Ex::Un("!", Box::new(borrowed));
+    }
+    Ex::Bin("||", Box::new(cc_expr(C::g, fl)), Box::new(cc_expr(C::o, fl)))
+}
+
 fn cc_expr(cc: ConditionCode, fl: &Flags) -> Ex {
     use ConditionCode as C;
+    if let Flags::SparcMultiply { result } = fl {
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let negative = Ex::Bin("<", Box::new(Ex::Cast("int32_t", Box::new(result.clone()))), Box::new(Ex::Num(0)));
+        let positive = Ex::Un("!", Box::new(Ex::Bin("||", Box::new(zero.clone()), Box::new(negative.clone()))));
+        return match cc {
+            C::e => zero.clone(),
+            C::ne => Ex::Un("!", Box::new(zero.clone())),
+            C::l | C::s | C::np => negative,
+            C::g => positive,
+            C::le => Ex::Bin("||", Box::new(zero), Box::new(negative)),
+            C::ge | C::ns | C::p => Ex::Un("!", Box::new(negative)),
+            C::b => Ex::Num(0),
+            C::ae | C::no => Ex::Num(1),
+            C::be => Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0))),
+            C::a => Ex::Un("!", Box::new(Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0))))),
+            C::o => Ex::Num(0),
+            _ => Ex::Raw(format!("/* unsupported SPARC multiply condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SparcDivide { result, overflow } = fl {
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let negative = Ex::Bin("<", Box::new(Ex::Cast("int32_t", Box::new(result.clone()))), Box::new(Ex::Num(0)));
+        let less = Ex::Bin("^", Box::new(negative.clone()), Box::new(overflow.clone()));
+        let greater = Ex::Un("!", Box::new(Ex::Bin("||", Box::new(zero.clone()), Box::new(less.clone()))));
+        return match cc {
+            C::e => zero.clone(),
+            C::ne => Ex::Un("!", Box::new(zero.clone())),
+            C::l | C::np => less,
+            C::s => negative,
+            C::g => greater,
+            C::le => Ex::Bin("||", Box::new(zero), Box::new(less)),
+            C::ge => Ex::Un("!", Box::new(less)),
+            C::ns | C::p => Ex::Un("!", Box::new(negative)),
+            C::b => Ex::Num(0),
+            C::ae | C::no => Ex::Num(1),
+            C::be => Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0))),
+            C::a => Ex::Un("!", Box::new(Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0))))),
+            C::o => overflow.clone(),
+            _ => Ex::Raw(format!("/* unsupported SPARC divide condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SparcArithmetic { lhs, rhs, result, subtract, carry_in, width } = fl {
+        let unsigned_ty = if *width == 4 { "uint32_t" } else { "uint64_t" };
+        let signed_ty = if *width == 4 { "int32_t" } else { "int64_t" };
+        let lhs = Ex::Cast(unsigned_ty, Box::new(lhs.clone()));
+        let rhs = Ex::Cast(unsigned_ty, Box::new(rhs.clone()));
+        let result = Ex::Cast(unsigned_ty, Box::new(result.clone()));
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let lhs_negative = Ex::Bin("<", Box::new(Ex::Cast(signed_ty, Box::new(lhs.clone()))), Box::new(Ex::Num(0)));
+        let rhs_negative = Ex::Bin("<", Box::new(Ex::Cast(signed_ty, Box::new(rhs.clone()))), Box::new(Ex::Num(0)));
+        let result_negative = Ex::Bin("<", Box::new(Ex::Cast(signed_ty, Box::new(result.clone()))), Box::new(Ex::Num(0)));
+        let same_sign = Ex::Bin("==", Box::new(lhs_negative.clone()), Box::new(rhs_negative.clone()));
+        let different_sign = Ex::Bin("!=", Box::new(lhs_negative.clone()), Box::new(rhs_negative.clone()));
+        let result_changed_sign = Ex::Bin("!=", Box::new(lhs_negative.clone()), Box::new(result_negative.clone()));
+        let overflow = if let Some(carry_in) = carry_in {
+            Ex::Call(Box::new(var(&format!("__sparc_{}x_overflow{}", if *subtract { "sub" } else { "add" }, width * 8))), vec![lhs.clone(), rhs.clone(), carry_in.clone()])
+        } else if *subtract {
+            Ex::Bin("&&", Box::new(different_sign), Box::new(result_changed_sign))
+        } else {
+            Ex::Bin("&&", Box::new(same_sign), Box::new(result_changed_sign))
+        };
+        let carry = if *subtract {
+            let borrow = Ex::Bin("<", Box::new(lhs.clone()), Box::new(rhs.clone()));
+            if let Some(carry_in) = carry_in {
+                Ex::Bin("||", Box::new(borrow), Box::new(Ex::Bin("&&", Box::new(carry_in.clone()), Box::new(Ex::Bin("==", Box::new(lhs.clone()), Box::new(rhs.clone()))))))
+            } else { borrow }
+        } else {
+            if let Some(carry_in) = carry_in {
+                if *width == 4 {
+                    let sum = Ex::Bin("+", Box::new(Ex::Bin("+", Box::new(Ex::Cast("uint64_t", Box::new(lhs.clone()))), Box::new(Ex::Cast("uint64_t", Box::new(rhs.clone()))))), Box::new(carry_in.clone()));
+                    Ex::Bin(">", Box::new(sum), Box::new(Ex::Num(0xffff_ffff)))
+                } else {
+                    let max = Ex::Cast("uint64_t", Box::new(Ex::Num(-1)));
+                    let headroom = Ex::Bin("-", Box::new(max.clone()), Box::new(rhs.clone()));
+                    let base = Ex::Bin(">", Box::new(lhs.clone()), Box::new(headroom));
+                    let sum = Ex::Bin("+", Box::new(lhs.clone()), Box::new(rhs.clone()));
+                    Ex::Bin("||", Box::new(base), Box::new(Ex::Bin("&&", Box::new(carry_in.clone()), Box::new(Ex::Bin("==", Box::new(sum), Box::new(Ex::Cast("uint64_t", Box::new(Ex::Num(-1)))))))))
+                }
+            } else {
+                let max = if *width == 4 { Ex::Num(0xffff_ffff) } else { Ex::Cast("uint64_t", Box::new(Ex::Num(-1))) };
+                Ex::Bin(">", Box::new(lhs.clone()), Box::new(Ex::Bin("-", Box::new(max), Box::new(rhs.clone()))))
+            }
+        };
+        let less = Ex::Bin("!=", Box::new(result_negative.clone()), Box::new(overflow.clone()));
+        let equal_sign = Ex::Bin("==", Box::new(result_negative.clone()), Box::new(overflow.clone()));
+        let nonzero = Ex::Un("!", Box::new(zero.clone()));
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        return match cc {
+            C::e => zero,
+            C::ne => nonzero.clone(),
+            C::l => less.clone(),
+            C::ge => equal_sign,
+            C::le => either(zero.clone(), less),
+            C::g => both(nonzero, equal_sign),
+            C::b => carry.clone(),
+            C::ae => Ex::Un("!", Box::new(carry.clone())),
+            C::be => either(carry.clone(), zero),
+            C::a => both(Ex::Un("!", Box::new(carry)), nonzero),
+            C::s => result_negative.clone(),
+            C::ns => Ex::Un("!", Box::new(result_negative)),
+            C::o => overflow,
+            C::no => Ex::Un("!", Box::new(overflow)),
+            _ => Ex::Raw(format!("/* unsupported SPARC arithmetic condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SparcLogical { result, width } = fl {
+        let unsigned_ty = if *width == 4 { "uint32_t" } else { "uint64_t" };
+        let signed_ty = if *width == 4 { "int32_t" } else { "int64_t" };
+        let result = Ex::Cast(unsigned_ty, Box::new(result.clone()));
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let negative = Ex::Bin("<", Box::new(Ex::Cast(signed_ty, Box::new(result))), Box::new(Ex::Num(0)));
+        let nonzero = Ex::Un("!", Box::new(zero.clone()));
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        return match cc {
+            C::e => zero,
+            C::ne => nonzero.clone(),
+            C::l | C::s => negative.clone(),
+            C::ge | C::ns => Ex::Un("!", Box::new(negative.clone())),
+            C::le => either(zero.clone(), negative),
+            C::g => both(nonzero, Ex::Un("!", Box::new(negative))),
+            C::b | C::o => Ex::Num(0),
+            C::ae | C::no => Ex::Num(1),
+            C::be => zero,
+            C::a => nonzero,
+            _ => Ex::Raw(format!("/* unsupported SPARC logical condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::A64Nzcv { n, z, c, v } = fl {
+        let eqv = Ex::Bin("==", Box::new(n.clone()), Box::new(v.clone()));
+        let neqv = Ex::Bin("!=", Box::new(n.clone()), Box::new(v.clone()));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        return match cc {
+            C::e => z.clone(),
+            C::ne => Ex::Un("!", Box::new(z.clone())),
+            C::b => Ex::Un("!", Box::new(c.clone())),
+            C::ae => c.clone(),
+            C::s => n.clone(),
+            C::ns => Ex::Un("!", Box::new(n.clone())),
+            C::o => v.clone(),
+            C::no => Ex::Un("!", Box::new(v.clone())),
+            C::a => both(c.clone(), Ex::Un("!", Box::new(z.clone()))),
+            C::be => either(Ex::Un("!", Box::new(c.clone())), z.clone()),
+            C::ge => eqv.clone(),
+            C::l => neqv.clone(),
+            C::g => both(Ex::Un("!", Box::new(z.clone())), eqv),
+            C::le => either(z.clone(), neqv),
+            _ => Ex::Raw(format!("/* unsupported AArch64 condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZFloatingCondition { code } = fl {
+        let is = |value| Ex::Bin("==", Box::new(code.clone()), Box::new(Ex::Num(value)));
+        let cc0 = is(0);
+        let cc1 = is(1);
+        let cc2 = is(2);
+        let cc3 = is(3);
+        let either = |left, right| Ex::Bin("||", Box::new(left), Box::new(right));
+        return match cc {
+            C::e => cc0,
+            C::ne => Ex::Un("!", Box::new(is(0))),
+            C::l | C::b | C::s | C::np => cc1,
+            C::g | C::a => cc2,
+            C::ge | C::ae | C::ns | C::p => either(cc0, cc2),
+            C::le | C::be => either(cc0, cc1),
+            C::o => cc3,
+            C::no => Ex::Un("!", Box::new(cc3)),
+            _ => Ex::Raw(format!("/* unsupported SystemZ floating condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZTranslateTest { result } = fl {
+        let code = |value| Ex::Bin("==", Box::new(Ex::Call(Box::new(var("__sysz_trt_cc")), vec![result.clone()])), Box::new(Ex::Num(value)));
+        let cc0 = code(0);
+        let cc1 = code(1);
+        let cc2 = code(2);
+        return match cc {
+            C::e => cc0.clone(),
+            C::ne => Ex::Un("!", Box::new(cc0)),
+            C::l | C::b | C::s | C::np => cc1.clone(),
+            C::g | C::a => cc2.clone(),
+            C::ge | C::ae => Ex::Bin("||", Box::new(cc0.clone()), Box::new(cc2)),
+            C::le | C::be => Ex::Bin("||", Box::new(cc0), Box::new(cc1)),
+            C::ns | C::p => Ex::Bin("||", Box::new(cc0), Box::new(cc2)),
+            C::o => Ex::Num(0),
+            C::no => Ex::Num(1),
+            _ => Ex::Raw(format!("/* unsupported SystemZ translate-test condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZTestMask { result, cc2_possible } = fl {
+        let code = |value| Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(value)));
+        let cc0 = code(0);
+        let cc1 = code(1);
+        let cc2 = code(2);
+        let cc3 = code(3);
+        return match cc {
+            C::e => cc0.clone(),
+            C::ne => Ex::Un("!", Box::new(cc0)),
+            C::l | C::b | C::s | C::np => cc1.clone(),
+            C::g | C::a => if *cc2_possible { cc2.clone() } else { Ex::Num(0) },
+            C::ge | C::ae => if *cc2_possible { Ex::Bin("||", Box::new(cc0.clone()), Box::new(cc2)) } else { cc0.clone() },
+            C::le | C::be => Ex::Bin("||", Box::new(cc0), Box::new(cc1)),
+            C::ns | C::p => if *cc2_possible { Ex::Bin("||", Box::new(cc0.clone()), Box::new(cc2)) } else { cc0.clone() },
+            C::o => cc3,
+            C::no => Ex::Un("!", Box::new(cc3)),
+            _ => Ex::Raw(format!("/* unsupported SystemZ test-mask condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZLogicalAdd { lhs, rhs, result, width } = fl {
+        let carry = if *width == 4 {
+            let sum = bin("+", Ex::Cast("uint64_t", Box::new(lhs.clone())), Ex::Cast("uint64_t", Box::new(rhs.clone())));
+            Ex::Bin(">", Box::new(sum), Box::new(Ex::Num(0xffff_ffff)))
+        } else {
+            let max = Ex::Cast("uint64_t", Box::new(Ex::Num(-1)));
+            Ex::Bin(">", Box::new(Ex::Cast("uint64_t", Box::new(lhs.clone()))), Box::new(bin("-", max, Ex::Cast("uint64_t", Box::new(rhs.clone())))))
+        };
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let nonzero = Ex::Un("!", Box::new(zero.clone()));
+        let no_carry = Ex::Un("!", Box::new(carry.clone()));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let cc0 = both(zero.clone(), no_carry.clone());
+        let cc1 = both(nonzero.clone(), no_carry);
+        let cc2 = both(zero, carry.clone());
+        let cc3 = both(nonzero, carry);
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        return match cc {
+            C::e => cc0.clone(),
+            C::ne => Ex::Un("!", Box::new(cc0)),
+            C::l => cc1.clone(),
+            C::ge => either(cc0, cc2.clone()),
+            C::le => either(cc0, cc1),
+            C::g | C::a => cc2.clone(),
+            C::b => cc1,
+            C::ae => either(cc0.clone(), cc2),
+            C::be => either(cc0, cc1),
+            C::o => cc3.clone(),
+            C::no => Ex::Un("!", Box::new(cc3)),
+            C::s | C::np => cc1.clone(),
+            C::ns | C::p => Ex::Un("!", Box::new(cc1)),
+            _ => Ex::Raw(format!("/* unsupported SystemZ logical-add condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZLogicalSub { lhs, rhs, result, width } = fl {
+        let ty = if *width == 4 { "uint32_t" } else { "uint64_t" };
+        let borrow = Ex::Bin("<", Box::new(Ex::Cast(ty, Box::new(lhs.clone()))), Box::new(Ex::Cast(ty, Box::new(rhs.clone()))));
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let nonzero = Ex::Un("!", Box::new(zero.clone()));
+        let no_borrow = Ex::Un("!", Box::new(borrow.clone()));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let cc1 = both(borrow, nonzero.clone());
+        let cc2 = both(no_borrow.clone(), zero);
+        let cc3 = both(no_borrow, nonzero);
+        let not_equal = either(cc1.clone(), cc3.clone());
+        return match cc {
+            C::e => cc2.clone(),
+            C::ne => not_equal,
+            C::l | C::b => cc1.clone(),
+            C::ge | C::ae => Ex::Un("!", Box::new(cc1)),
+            C::le | C::be => either(cc1, cc2),
+            C::g | C::a => cc3,
+            C::o => cc3.clone(),
+            C::no => Ex::Un("!", Box::new(cc3.clone())),
+            C::s | C::np => cc1.clone(),
+            C::ns | C::p => either(cc2, cc3),
+            _ => Ex::Raw(format!("/* unsupported SystemZ logical-subtract condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZLogicalAddCarry { lhs, rhs, carry_in, result, width } = fl {
+        let ty = if *width == 4 { "uint32_t" } else { "uint64_t" };
+        let l = Ex::Cast(ty, Box::new(lhs.clone()));
+        let r = Ex::Cast(ty, Box::new(rhs.clone()));
+        let sum = Ex::Bin("+", Box::new(l.clone()), Box::new(r.clone()));
+        let max = Ex::Cast(ty, Box::new(Ex::Num(-1)));
+        let carry = if *width == 4 {
+            let wide = Ex::Bin("+", Box::new(Ex::Bin("+", Box::new(Ex::Cast("uint64_t", Box::new(l))), Box::new(Ex::Cast("uint64_t", Box::new(r))))), Box::new(carry_in.clone()));
+            Ex::Bin(">", Box::new(wide), Box::new(Ex::Num(0xffff_ffff)))
+        } else {
+            let base = Ex::Bin(">", Box::new(l), Box::new(Ex::Bin("-", Box::new(max.clone()), Box::new(r))));
+            let extra = Ex::Bin("&&", Box::new(carry_in.clone()), Box::new(Ex::Bin("==", Box::new(sum), Box::new(max))));
+            Ex::Bin("||", Box::new(base), Box::new(extra))
+        };
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let nonzero = Ex::Un("!", Box::new(zero.clone()));
+        let no_carry = Ex::Un("!", Box::new(carry.clone()));
+        let and = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let or = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let cc0 = and(zero.clone(), no_carry.clone());
+        let cc1 = and(nonzero.clone(), no_carry);
+        let cc2 = and(zero, carry.clone());
+        let cc3 = and(nonzero, carry);
+        return match cc {
+            C::e => cc0.clone(), C::ne => Ex::Un("!", Box::new(cc0)),
+            C::l | C::b | C::s | C::np => cc1.clone(),
+            C::ge | C::ae => or(cc0.clone(), cc2.clone()),
+            C::le | C::be => or(cc0, cc1),
+            C::g | C::a => cc2, C::o => cc3.clone(), C::no => Ex::Un("!", Box::new(cc3)),
+            C::ns | C::p => or(cc0, cc2),
+            _ => Ex::Raw(format!("/* unsupported SystemZ add-with-carry condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZLogicalSubBorrow { lhs, rhs, borrow_in, result, width } = fl {
+        let ty = if *width == 4 { "uint32_t" } else { "uint64_t" };
+        let lhs = Ex::Cast(ty, Box::new(lhs.clone()));
+        let rhs = Ex::Cast(ty, Box::new(rhs.clone()));
+        let borrow = Ex::Bin("||", Box::new(Ex::Bin("<", Box::new(lhs.clone()), Box::new(rhs.clone()))), Box::new(Ex::Bin("&&", Box::new(borrow_in.clone()), Box::new(Ex::Bin("==", Box::new(lhs), Box::new(rhs))))));
+        let no_borrow = Ex::Un("!", Box::new(borrow.clone()));
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let nonzero = Ex::Un("!", Box::new(zero.clone()));
+        let and = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let or = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let cc0 = and(borrow.clone(), zero);
+        let cc1 = and(borrow, nonzero.clone());
+        let cc2 = and(no_borrow.clone(), Ex::Un("!", Box::new(nonzero.clone())));
+        let cc3 = and(no_borrow, nonzero);
+        return match cc {
+            C::e => cc0.clone(), C::ne => or(cc1.clone(), cc3.clone()),
+            C::l | C::b | C::s | C::np => cc1.clone(),
+            C::ge | C::ae => Ex::Un("!", Box::new(cc1.clone())),
+            C::le | C::be => or(cc1, cc2),
+            C::g | C::a | C::o => cc3.clone(), C::no => Ex::Un("!", Box::new(cc3)),
+            C::ns | C::p => or(cc2, cc3),
+            _ => Ex::Raw(format!("/* unsupported SystemZ subtract-with-borrow condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZLogicalResult { result } = fl {
+        let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
+        let nonzero = Ex::Un("!", Box::new(zero.clone()));
+        return match cc {
+            C::e | C::ge | C::ae => zero.clone(),
+            C::ne | C::l | C::b | C::s | C::np => nonzero,
+            C::le | C::be | C::no | C::ns | C::p => Ex::Num(1),
+            C::g | C::a | C::o => Ex::Num(0),
+            _ => Ex::Raw(format!("/* unsupported SystemZ logical-result condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZSignedArithmetic { lhs, rhs, result, width, subtract } = fl {
+        let (signed_ty, unsigned_ty, sign_bit) = if *width == 4 {
+            ("int32_t", "uint32_t", Ex::Num(0x8000_0000))
+        } else {
+            ("int64_t", "uint64_t", Ex::Num(i64::MIN))
+        };
+        let lhs_bits = Ex::Cast(unsigned_ty, Box::new(lhs.clone()));
+        let rhs_bits = Ex::Cast(unsigned_ty, Box::new(rhs.clone()));
+        let result_bits = Ex::Cast(unsigned_ty, Box::new(result.clone()));
+        let overflow_bits = if *subtract {
+            bin("&", bin("&", bin("^", lhs_bits.clone(), rhs_bits.clone()), bin("^", lhs_bits, result_bits.clone())), sign_bit)
+        } else {
+            bin("&", bin("&", bin("^", lhs_bits.clone(), result_bits.clone()), bin("^", rhs_bits, result_bits.clone())), sign_bit)
+        };
+        let overflow = Ex::Bin("!=", Box::new(overflow_bits), Box::new(Ex::Num(0)));
+        let zero = Ex::Bin("==", Box::new(result_bits), Box::new(Ex::Num(0)));
+        let signed_result = Ex::Cast(signed_ty, Box::new(result.clone()));
+        let negative = Ex::Bin("<", Box::new(signed_result.clone()), Box::new(Ex::Num(0)));
+        let positive = Ex::Bin(">", Box::new(signed_result), Box::new(Ex::Num(0)));
+        let no_overflow = Ex::Un("!", Box::new(overflow.clone()));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let cc0 = both(no_overflow.clone(), zero.clone());
+        let cc1 = both(no_overflow.clone(), negative);
+        let cc2 = both(no_overflow, positive);
+        return match cc {
+            C::e => cc0.clone(),
+            C::ne => Ex::Un("!", Box::new(cc0)),
+            C::l | C::b => cc1.clone(),
+            C::ge | C::ae => either(cc0.clone(), cc2.clone()),
+            C::le | C::be => either(cc0, cc1),
+            C::g | C::a => cc2,
+            C::o => overflow,
+            C::no => Ex::Un("!", Box::new(overflow)),
+            C::s | C::np => cc1,
+            C::ns | C::p => either(cc0, cc2),
+            _ => Ex::Raw(format!("/* unsupported SystemZ arithmetic condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZSignedMultiply { result, width, overflow } = fl {
+        let (signed_ty, unsigned_ty) = if *width == 4 { ("int32_t", "uint32_t") } else { ("int64_t", "uint64_t") };
+        let result_bits = Ex::Cast(unsigned_ty, Box::new(result.clone()));
+        let zero = Ex::Bin("==", Box::new(result_bits), Box::new(Ex::Num(0)));
+        let signed_result = Ex::Cast(signed_ty, Box::new(result.clone()));
+        let negative = Ex::Bin("<", Box::new(signed_result.clone()), Box::new(Ex::Num(0)));
+        let positive = Ex::Bin(">", Box::new(signed_result), Box::new(Ex::Num(0)));
+        let no_overflow = Ex::Un("!", Box::new(overflow.clone()));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let cc0 = both(no_overflow.clone(), zero.clone());
+        let cc1 = both(no_overflow.clone(), negative);
+        let cc2 = both(no_overflow, positive);
+        return match cc {
+            C::e => cc0.clone(),
+            C::ne => Ex::Un("!", Box::new(cc0)),
+            C::l | C::b => cc1.clone(),
+            C::ge | C::ae => either(cc0.clone(), cc2.clone()),
+            C::le | C::be => either(cc0, cc1),
+            C::g | C::a => cc2,
+            C::o => overflow.clone(),
+            C::no => Ex::Un("!", Box::new(overflow.clone())),
+            C::s | C::np => cc1,
+            C::ns | C::p => either(cc0, cc2),
+            _ => Ex::Raw(format!("/* unsupported SystemZ multiply condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::SysZArithmeticShiftLeft { result, width, overflow } = fl {
+        let (signed_ty, unsigned_ty) = if *width == 4 { ("int32_t", "uint32_t") } else { ("int64_t", "uint64_t") };
+        let result_bits = Ex::Cast(unsigned_ty, Box::new(result.clone()));
+        let zero = Ex::Bin("==", Box::new(result_bits), Box::new(Ex::Num(0)));
+        let signed_result = Ex::Cast(signed_ty, Box::new(result.clone()));
+        let negative = Ex::Bin("<", Box::new(signed_result.clone()), Box::new(Ex::Num(0)));
+        let positive = Ex::Bin(">", Box::new(signed_result), Box::new(Ex::Num(0)));
+        let no_overflow = Ex::Un("!", Box::new(overflow.clone()));
+        let both = |a, b| Ex::Bin("&&", Box::new(a), Box::new(b));
+        let either = |a, b| Ex::Bin("||", Box::new(a), Box::new(b));
+        let cc0 = both(no_overflow.clone(), zero.clone());
+        let cc1 = both(no_overflow.clone(), negative);
+        let cc2 = both(no_overflow, positive);
+        return match cc {
+            C::e => cc0.clone(),
+            C::ne => Ex::Un("!", Box::new(cc0)),
+            C::l | C::b => cc1.clone(),
+            C::ge | C::ae => either(cc0.clone(), cc2.clone()),
+            C::le | C::be => either(cc0, cc1),
+            C::g | C::a => cc2,
+            C::o => overflow.clone(),
+            C::no => Ex::Un("!", Box::new(overflow.clone())),
+            C::s | C::np => cc1,
+            C::ns | C::p => either(cc0, cc2),
+            _ => Ex::Raw(format!("/* unsupported SystemZ shift-left condition {:?} */ cond", cc)),
+        };
+    }
     let (a, b): (Ex, Ex) = match fl {
-        Flags::Cmp(x, y) => (x.clone(), y.clone()),
+        Flags::Cmp(x, y) | Flags::UCmp(x, y) => (x.clone(), y.clone()),
         Flags::Op(r) => (r.clone(), Ex::Num(0)),
+        Flags::SparcMultiply { .. } | Flags::SparcDivide { .. } | Flags::SparcArithmetic { .. } | Flags::SparcLogical { .. } | Flags::SysZLogicalAdd { .. } | Flags::SysZLogicalAddCarry { .. } | Flags::SysZLogicalSubBorrow { .. } | Flags::SysZSignedArithmetic { .. } | Flags::SysZSignedMultiply { .. } | Flags::SysZArithmeticShiftLeft { .. } | Flags::SysZLogicalSub { .. } | Flags::SysZLogicalResult { .. } | Flags::SysZTranslateTest { .. } | Flags::SysZTestMask { .. } | Flags::SysZFloatingCondition { .. } | Flags::A64Nzcv { .. } => unreachable!("handled above"),
         Flags::None => return Ex::Raw(format!("/* flags {:?} */ cond", cc)),
     };
-    let is_cmp = matches!(fl, Flags::Cmp(..));
+    let is_cmp = matches!(fl, Flags::Cmp(..) | Flags::UCmp(..));
+    let unsigned = |value: Ex| Ex::Cast("uint64_t", Box::new(value));
     let op = |o: &'static str| Ex::Bin(o, Box::new(a.clone()), Box::new(b.clone()));
     match cc {
         C::e => op("=="),
@@ -2436,10 +3377,10 @@ fn cc_expr(cc: ConditionCode, fl: &Flags) -> Ex {
         C::ge => op(">="),
         C::le => op("<="),
         C::g => op(">"),
-        C::b => if is_cmp { op("<") } else { Ex::Raw("CF".into()) },
-        C::ae => if is_cmp { op(">=") } else { Ex::Un("!", Box::new(Ex::Raw("CF".into()))) },
-        C::be => if is_cmp { op("<=") } else { Ex::Raw("CF || ZF".into()) },
-        C::a => if is_cmp { op(">") } else { op("!=") },
+        C::b => if is_cmp { Ex::Bin("<", Box::new(unsigned(a.clone())), Box::new(unsigned(b.clone()))) } else { Ex::Raw("CF".into()) },
+        C::ae => if is_cmp { Ex::Bin(">=", Box::new(unsigned(a.clone())), Box::new(unsigned(b.clone()))) } else { Ex::Un("!", Box::new(Ex::Raw("CF".into()))) },
+        C::be => if is_cmp { Ex::Bin("<=", Box::new(unsigned(a.clone())), Box::new(unsigned(b.clone()))) } else { Ex::Raw("CF || ZF".into()) },
+        C::a => if is_cmp { Ex::Bin(">", Box::new(unsigned(a.clone())), Box::new(unsigned(b.clone()))) } else { op("!=") },
         C::s => Ex::Bin("<", Box::new(bin("-", a.clone(), b.clone())), Box::new(Ex::Num(0))),
         C::ns => Ex::Bin(">=", Box::new(bin("-", a.clone(), b.clone())), Box::new(Ex::Num(0))),
         C::o => Ex::Raw("OF".into()),
@@ -2472,6 +3413,8 @@ struct Dc<'a> {
 struct St {
     env: HashMap<u8, Ex>,
     flags: Flags,
+    /// SPARC floating condition codes are independent of integer ICC flags.
+    sparc_fcc: [Option<Ex>; 4],
     sp: i64,
     bp: Option<i64>,
     pending: Vec<Ex>,
@@ -2938,6 +3881,7 @@ impl<'a> Dc<'a> {
         let mut st = St {
             env: HashMap::new(),
             flags: Flags::None,
+            sparc_fcc: std::array::from_fn(|_| None),
             sp: sp_in,
             bp: bp_in,
             pending: vec![],
@@ -3751,7 +4695,39 @@ impl Emit<'_> {
         controls_condition.then_some((statement_indices, registers, steps.join(", "), condition_variables))
     }
 
-    fn simple_loop_initializer(&self, head: usize, latches: &[usize], control_variables: &[String]) -> Option<(u64, String)> {
+    fn common_loop_step(
+        &self,
+        head: usize,
+        latches: &[usize],
+        condition: &Ex,
+    ) -> Option<(Vec<(usize, usize)>, Vec<(usize, u8)>, String, Vec<String>)> {
+        let mut statement_indices = Vec::new();
+        let mut registers = Vec::new();
+        let mut control_variables = Vec::new();
+        let mut seen_controls = HashSet::new();
+        let mut common_step: Option<String> = None;
+        for &latch in latches {
+            let block = self.outs.get(latch)?;
+            if !matches!(&block.term, Term::Jmp(target) if self.idx.get(target) == Some(&head)) {
+                return None;
+            }
+            let (statements, materialized, step, controls) = self.simple_loop_step(latch, condition)?;
+            if common_step.as_ref().is_some_and(|known| known != &step) {
+                return None;
+            }
+            common_step.get_or_insert(step);
+            statement_indices.extend(statements.into_iter().map(|index| (latch, index)));
+            registers.extend(materialized.into_iter().map(|register| (latch, register)));
+            for variable in controls {
+                if seen_controls.insert(variable.clone()) {
+                    control_variables.push(variable);
+                }
+            }
+        }
+        Some((statement_indices, registers, common_step?, control_variables))
+    }
+
+    fn simple_loop_initializer(&self, head: usize, latches: &[usize], control_variables: &[String]) -> Option<(Vec<u64>, String)> {
         if head == 0 {
             return None;
         }
@@ -3772,15 +4748,22 @@ impl Emit<'_> {
         if predecessors.len() != 1 || !predecessors.contains(&preheader) {
             return None;
         }
-        let [(address, Stmt::Assign(Ex::Var(initialized), value))] = self.outs[preheader].stmts.as_slice() else {
-            return None;
-        };
-        if enum_const_int(value).is_none()
-            || !control_variables.iter().any(|variable| self.fmt.show(&var(variable)) == self.fmt.show(&var(initialized)))
-        {
-            return None;
+        let controls = control_variables.iter().map(|variable| self.fmt.show(&var(variable))).collect::<HashSet<_>>();
+        let mut addresses = Vec::new();
+        let mut clauses = Vec::new();
+        for (address, statement) in self.outs[preheader].stmts.iter().rev() {
+            let Stmt::Assign(Ex::Var(initialized), value) = statement else { break };
+            let initialized = self.fmt.show(&var(initialized));
+            if enum_const_int(value).is_some() && controls.contains(&initialized) {
+                addresses.push(*address);
+                clauses.push(format!("{initialized} = {}", self.fmt.show(value)));
+            } else {
+                break;
+            }
         }
-        Some((*address, format!("{} = {}", self.fmt.show(&var(initialized)), self.fmt.show(value))))
+        addresses.reverse();
+        clauses.reverse();
+        (!clauses.is_empty()).then(|| (addresses, clauses.join(", ")))
     }
 
     fn simple_loop_step_assignment(&self, destination: &str, value: &Ex, condition: &Ex) -> Option<(bool, String)> {
@@ -4004,19 +4987,19 @@ impl Emit<'_> {
                 self.cond_for(h).map(|cond| if repeat_taken { cond } else { negate(cond) })
             });
             if let Some(c) = header_condition.filter(|_| h < k && matches!(&latch_term, Term::Jmp(t) if self.idx.get(t) == Some(&h))) {
-                if self.stmts_empty(h) && latches.len() == 1 {
-                    if let Some((statement_indices, registers, step, control_variables)) = self.simple_loop_step(k, &c) {
+                if self.stmts_empty(h) {
+                    if let Some((statement_indices, registers, step, control_variables)) = self.common_loop_step(h, &latches, &c) {
                         let initializer = self.simple_loop_initializer(h, &latches, &control_variables);
-                        if let Some((address, _)) = &initializer {
-                            self.lines.retain(|line| line.addr != *address);
+                        if let Some((addresses, _)) = &initializer {
+                            self.lines.retain(|line| !addresses.contains(&line.addr));
                         }
                         let init = initializer.map(|(_, clause)| clause).unwrap_or_default();
                         self.line(ind, ba, format!("for ({init}; {}; {}) {{", self.fmt.show(&c), step));
                         self.suppress.insert(k);
                         let previous_suppressed_stmts = self.suppressed_stmts.clone();
                         let previous_suppressed_mat = self.suppressed_mat.clone();
-                        self.suppressed_stmts.extend(statement_indices.into_iter().map(|index| (k, index)));
-                        self.suppressed_mat.extend(registers.into_iter().map(|register| (k, register)));
+                        self.suppressed_stmts.extend(statement_indices);
+                        self.suppressed_mat.extend(registers);
                         self.done.insert(h);
                         self.emit(h + 1, k + 1, ind + 1, lp);
                         self.suppressed_stmts = previous_suppressed_stmts;
@@ -4062,8 +5045,13 @@ impl Emit<'_> {
 
     /// Structure jump-table cases made of linear basic-block chains that
     /// return, exit to one shared continuation, or fall through to the next
-    /// case. Branching and overlapping case regions keep the goto fallback.
+    /// case. Cases can also conditionally break to a shared exit or return from
+    /// a single-entry return block; other branching keeps the goto fallback.
     fn emit_flat_switch(&mut self, dispatch: usize, addr: u64, expression: &Ex, targets: &[u64], ind: usize) -> Option<usize> {
+        enum GuardedExit {
+            Break { when_taken: bool },
+            Return { when_taken: bool, block: usize, value: Option<Ex> },
+        }
         if targets.is_empty() { return None; }
         let enum_ty = self.enum_type(expression);
         let indices = self.switch_case_indices.get(&addr);
@@ -4088,6 +5076,7 @@ impl Emit<'_> {
         }
         let mut bodies: Vec<Vec<usize>> = Vec::with_capacity(cases.len());
         let mut body_owner: HashMap<usize, usize> = HashMap::new();
+        let mut conditional_exits: HashMap<usize, GuardedExit> = HashMap::new();
         let mut common_exit = None;
         for (position, (start, _)) in cases.iter().enumerate() {
             let mut body = Vec::new();
@@ -4120,6 +5109,44 @@ impl Emit<'_> {
                         if common_exit.is_some_and(|known| known != *target) { return None; }
                         common_exit = Some(*target);
                         break;
+                    }
+                    Term::Cond { taken, fall, .. } => {
+                        let next = current + 1;
+                        let taken_block = self.idx.get(taken).copied();
+                        let fall_block = self.idx.get(fall).copied();
+                        let (exit, break_when_taken) = if fall_block == Some(next) && taken_block != Some(next) {
+                            (*taken, true)
+                        } else if taken_block == Some(next) && fall_block != Some(next) {
+                            (*fall, false)
+                        } else {
+                            return None;
+                        };
+                        if case_blocks.contains(&next) {
+                            return None;
+                        }
+                        let exit_block = self.idx.get(&exit).copied();
+                        if let Some(exit_block) = exit_block.filter(|block| {
+                            *block > dispatch && !case_blocks.contains(block) && !body_owner.contains_key(block)
+                                && !self.done.contains(block) && !self.labels.contains(&self.f.blocks[*block].start)
+                                && incoming_edges.get(&exit).copied() == Some(1)
+                        }) {
+                            if let Term::Ret(value) = &self.outs[exit_block].term {
+                                conditional_exits.insert(current, GuardedExit::Return {
+                                    when_taken: break_when_taken,
+                                    block: exit_block,
+                                    value: value.clone(),
+                                });
+                                current = next;
+                                continue;
+                            }
+                        }
+                        if self.idx.get(&exit).is_some_and(|block| case_blocks.contains(block))
+                            || common_exit.is_some_and(|known| known != exit)
+                        { return None; }
+                        common_exit = Some(exit);
+                        conditional_exits.insert(current, GuardedExit::Break { when_taken: break_when_taken });
+                        current = next;
+                        continue;
                     }
                     _ => return None,
                 }
@@ -4178,6 +5205,29 @@ impl Emit<'_> {
             let body = &bodies[position];
             for body_block in body.iter().take(body.len().saturating_sub(1)) {
                 self.block_stmts(*body_block, ind + 2);
+                if let Some(action) = conditional_exits.get(body_block) {
+                    let condition = self.cond_for(*body_block)?;
+                    match action {
+                        GuardedExit::Break { when_taken } => {
+                            let condition = if *when_taken { condition } else { negate(condition) };
+                            self.line(ind + 2, self.outs[*body_block].term_addr,
+                                format!("if ({}) break;", self.fmt.show(&condition)));
+                        }
+                        GuardedExit::Return { when_taken, block, value } => {
+                            let condition = if *when_taken { condition } else { negate(condition) };
+                            self.line(ind + 2, self.outs[*body_block].term_addr,
+                                format!("if ({}) {{", self.fmt.show(&condition)));
+                            self.block_stmts(*block, ind + 3);
+                            if let Some(value) = value {
+                                self.line(ind + 3, self.outs[*block].term_addr, format!("return {};", self.fmt.show(value)));
+                            } else {
+                                self.line(ind + 3, self.outs[*block].term_addr, "return;".into());
+                            }
+                            self.line(ind + 2, self.outs[*body_block].term_addr, "}".into());
+                            self.done.insert(*block);
+                        }
+                    }
+                }
             }
             let last = *body.last()?;
             self.block_stmts(last, ind + 2);
@@ -4370,20 +5420,101 @@ fn function_return_summary_key(name: &str) -> String {
 fn float_register_types(bin: &Binary, function: &Function) -> HashMap<String, String> {
     let mips = matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64);
     let riscv = matches!(bin.arch, crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64);
-    if !mips && !riscv {
+    let sparc = matches!(bin.arch, crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64);
+    let sysz = bin.arch == crate::loader::Arch::SysZ64;
+    let aarch64 = bin.arch == crate::loader::Arch::Arm64;
+    if !mips && !riscv && !sparc && !sysz && !aarch64 {
         return HashMap::new();
     }
     let mut types = HashMap::<String, Option<&'static str>>::new();
     for block in &function.blocks {
         for addr in &block.insns {
             let Some(ins) = crate::multiarch::one(bin, *addr) else { continue };
-            let ty = if ins.mnemonic.ends_with(".s") || riscv && (ins.mnemonic.contains(".s.") || matches!(ins.mnemonic.as_str(), "flw" | "fsw" | "fmv.w.x" | "fmv.x.w")) { "float" }
-                else if ins.mnemonic.ends_with(".d") || riscv && (ins.mnemonic.contains(".d.") || matches!(ins.mnemonic.as_str(), "fld" | "fsd" | "fmv.d.x" | "fmv.x.d" | "fmvh.x.d" | "fmvp.d.x")) { "double" }
+            if aarch64 {
+                for operand in ins.ops.split(',') {
+                    let token = operand.trim().trim_start_matches('$').trim_start_matches('%');
+                    let (prefix, ty) = if token.starts_with('s') { ("s", "float") }
+                        else if token.starts_with('d') { ("d", "double") }
+                        else { continue };
+                    let Some(index) = token.strip_prefix(prefix).and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) else { continue };
+                    types.entry(format!("v{index}"))
+                        .and_modify(|current| if *current != Some(ty) { *current = None })
+                        .or_insert(Some(ty));
+                }
+                continue;
+            }
+            if sparc && matches!(ins.mnemonic.as_str(), "ld" | "ldd" | "st" | "std") {
+                let operand_index = if matches!(ins.mnemonic.as_str(), "ld" | "ldd") { 1 } else { 0 };
+                if let Some(token) = ins.ops.split(',').nth(operand_index).map(str::trim).map(|s| s.trim_start_matches('%')) {
+                    if let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 64) {
+                        let ty = if matches!(ins.mnemonic.as_str(), "ldd" | "std") { "double" } else { "float" };
+                        types.entry(format!("f{index}"))
+                            .and_modify(|current| if *current != Some(ty) { *current = None })
+                            .or_insert(Some(ty));
+                    }
+                }
+                continue;
+            }
+            if sparc {
+                if let Some((source_type, destination_type)) = generic::sparc_float_conversion_types(&ins.mnemonic) {
+                    for (operand, ty) in ins.ops.split(',').zip([source_type, destination_type]) {
+                        let token = operand.trim().trim_start_matches('%');
+                        if let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 64) {
+                            types.entry(format!("f{index}"))
+                                .and_modify(|current| if *current != Some(ty) { *current = None })
+                                .or_insert(Some(ty));
+                        }
+                    }
+                    continue;
+                }
+                if ins.mnemonic == "fsmuld" {
+                    for (operand, ty) in ins.ops.split(',').zip(["float", "float", "double"]) {
+                        let token = operand.trim().trim_start_matches('%');
+                        if let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 64) {
+                            types.entry(format!("f{index}"))
+                                .and_modify(|current| if *current != Some(ty) { *current = None })
+                                .or_insert(Some(ty));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let sparc_float = matches!(ins.mnemonic.as_str(), "fadds" | "fsubs" | "fmuls" | "fdivs" | "faddd" | "fsubd" | "fmuld" | "fdivd" | "fcmps" | "fcmpes" | "fcmpd" | "fcmped" | "fmovs" | "fmovd" | "fnegs" | "fnegd" | "fabss" | "fabsd" | "fsqrts" | "fsqrtd" | "fsmuld");
+            if sysz && matches!(ins.mnemonic.as_str(), "mdebr" | "mdeb") {
+                for (operand, ty) in ins.ops.split(',').zip(["double", "float"]) {
+                    let token = operand.trim().trim_start_matches('$').trim_start_matches('%');
+                    if let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 16) {
+                        types.entry(format!("f{index}"))
+                            .and_modify(|current| if *current != Some(ty) { *current = None })
+                            .or_insert(Some(ty));
+                    }
+                }
+                continue;
+            }
+            if sysz && ins.mnemonic == "ldebr" {
+                for (operand, ty) in ins.ops.split(',').zip(["double", "float"]) {
+                    let token = operand.trim().trim_start_matches('$').trim_start_matches('%');
+                    if let Some(index) = token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 16) {
+                        types.entry(format!("f{index}"))
+                            .and_modify(|current| if *current != Some(ty) { *current = None })
+                            .or_insert(Some(ty));
+                    }
+                }
+                continue;
+            }
+            let sysz_single = matches!(ins.mnemonic.as_str(), "aebr" | "aeb" | "sebr" | "seb" | "meebr" | "meeb" | "debr" | "deb" | "maebr" | "msebr" | "maeb" | "mseb" | "cebr" | "ceb" | "ltebr" | "lteb" | "lpebr" | "lpeb" | "lnebr" | "lneb" | "lcebr" | "lceb" | "ler" | "le" | "ley" | "ste" | "stey" | "sqebr" | "sqeb" | "cfebr" | "cfebra" | "cgebr" | "cgebra" | "cefbr" | "cefbra" | "cegbr" | "cegbra" | "celfbr" | "celgbr");
+            let sysz_double = matches!(ins.mnemonic.as_str(), "adbr" | "adb" | "sdbr" | "sdb" | "mdbr" | "mdb" | "ddbr" | "ddb" | "madbr" | "msdbr" | "madb" | "msdb" | "cdbr" | "cdb" | "ltdbr" | "ltdb" | "lpdbr" | "lpdb" | "lndbr" | "lndb" | "lcdbr" | "lcdb" | "ldr" | "ld" | "ldy" | "std" | "stdy" | "sqdbr" | "sqdb" | "cfdbr" | "cfdbra" | "cgdbr" | "cgdbra" | "cdfbr" | "cdfbra" | "cdgbr" | "cdgbra" | "cdlfbr" | "cdlgbr" | "ldgr" | "lgdr" | "ldeb");
+            let ty = if ins.mnemonic.ends_with(".s") || riscv && (ins.mnemonic.contains(".s.") || matches!(ins.mnemonic.as_str(), "flw" | "fsw" | "fmv.w.x" | "fmv.x.w")) || sparc && sparc_float && ins.mnemonic.ends_with('s') || sysz && sysz_single { "float" }
+                else if ins.mnemonic.ends_with(".d") || riscv && (ins.mnemonic.contains(".d.") || matches!(ins.mnemonic.as_str(), "fld" | "fsd" | "fmv.d.x" | "fmv.x.d" | "fmvh.x.d" | "fmvp.d.x")) || sparc && sparc_float && ins.mnemonic.ends_with('d') || sysz && sysz_double { "double" }
                 else { continue };
             for operand in ins.ops.split(',') {
-                let token = operand.trim().trim_start_matches('$');
+                let token = operand.trim().trim_start_matches('$').trim_start_matches('%');
                 let index = if mips {
                     token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32)
+                } else if sparc {
+                    token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 64)
+                } else if sysz {
+                    token.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 16)
                 } else {
                     crate::decomp::generic::rv_float_register_index(token)
                 };
@@ -4408,12 +5539,13 @@ fn decompile_inner(
     structs: &[crate::types::StructDef],
     var_type_overrides: &HashMap<String, String>,
 ) -> Decompiled {
-    let word: i64 = if bin.bitness() == 64 { 8 } else { 4 };
+    let word: i64 = if bin.arch == crate::loader::Arch::M680x { 2 } else if bin.bitness() == 64 { 8 } else { 4 };
     let x86 = bin.arch.is_x86();
     ABI.with(|a| *a.borrow_mut() = Some(if x86 { Abi { names: vec![], word_bytes: (bin.arch.bits() / 8) as u8, ret: RAX, integer_ret: RAX, sp: RSP, args: vec![], float_args: vec![], hard_float: false, float_abi: 0, caller_saved: vec![], callee_saved: vec![], x86: true } } else { generic::abi_for(bin.arch) }));
     let mut dc = Dc { bin, an, names, conv, word, fp: false, locals: BTreeMap::new(), stack_args: BTreeSet::new(), tmp: 0, dem: Default::default(), spills: BTreeSet::new(), enum_constants };
     let name = names.get(&f.start).map(|n| display_symbol(&n.0)).unwrap_or_else(|| format!("sub_{:X}", f.start));
     let own_proto = crate::protos::find(&name);
+    let fp_register_types = float_register_types(bin, f);
     if matches!(bin.arch, crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64) {
         ABI.with(|slot| {
             if let Some(abi) = slot.borrow_mut().as_mut() {
@@ -4424,6 +5556,49 @@ fn decompile_inner(
                     if own_proto.as_ref().is_some_and(|p| generic::float_abi_supports_type(abi.float_abi, &p.ret)) {
                         abi.ret = 74; // fa0
                     }
+                    // The hardware FP ABI preserves fs0-fs11 only when the
+                    // value in a register fits within ABI_FLEN. Keep unknown
+                    // or wider values caller-clobbered conservatively.
+                    for index in (8_u8..=9).chain(18..=27) {
+                        let register = 64 + index;
+                        let ty = format!("f{index}");
+                        if fp_register_types.get(&ty).is_some_and(|ty| generic::float_abi_supports_type(abi.float_abi, ty)) {
+                            abi.caller_saved.retain(|saved| *saved != register);
+                            if !abi.callee_saved.contains(&register) { abi.callee_saved.push(register); }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if bin.arch == crate::loader::Arch::Arm64 {
+        ABI.with(|slot| {
+            if let Some(abi) = slot.borrow_mut().as_mut() {
+                if own_proto.as_ref().is_some_and(|proto| generic::float_abi_supports_type(abi.float_abi, &proto.ret)) {
+                    abi.ret = abi.float_args[0];
+                }
+            }
+        });
+    }
+    if matches!(bin.arch, crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64) {
+        ABI.with(|slot| {
+            if let Some(abi) = slot.borrow_mut().as_mut() {
+                if let Some(register) = own_proto.as_ref().and_then(|proto| generic::sparc_float_return_register(bin.arch, &proto.ret)) {
+                    abi.ret = register;
+                }
+            }
+        });
+    }
+    if matches!(bin.arch, crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb) {
+        ABI.with(|slot| {
+            if let Some(abi) = slot.borrow_mut().as_mut() {
+                // EF_ARM_ABI_FLOAT_HARD indicates the VFP variant. Model the
+                // scalar single/double subset; HFA and variadic rules remain
+                // outside the current prototype mapper.
+                abi.float_abi = if bin.arm_float_abi != 0 { 0x4 } else { 0 };
+                abi.hard_float = bin.arm_float_abi != 0;
+                if abi.hard_float && own_proto.as_ref().is_some_and(|proto| generic::float_abi_supports_type(abi.float_abi, &proto.ret)) {
+                    abi.ret = abi.float_args[0]; // s0 / d0
                 }
             }
         });
@@ -4532,10 +5707,12 @@ fn decompile_inner(
     // Repeat CFG propagation until no definitions move further. One pass is
     // insufficient when block order differs from graph order or a merge
     // exposes a value that can then flow through another edge.
+    let mut expression_growth_budget = 16_384;
     loop {
         let mut changed = false;
         changed |= propagate_single_predecessor_copy(&mut outs, f);
         changed |= propagate_single_predecessor_constant(&mut outs, f);
+        changed |= propagate_single_predecessor_expression(&mut outs, f, &mut expression_growth_budget);
         changed |= propagate_convergent_copy(&mut outs, f);
         changed |= propagate_convergent_constant(&mut outs, f);
         changed |= propagate_diamond_value(&mut outs, f);
@@ -4592,10 +5769,12 @@ fn decompile_inner(
     let mut rename: HashMap<String, String> = HashMap::new();
     let arg_regs: Vec<String> = if x86 { conv.arg_regs().iter().map(|s| s.to_string()).collect() } else {
         ABI.with(|a| a.borrow().as_ref().map(|abi| {
-            if abi.hard_float {
+            if abi.hard_float || matches!(bin.arch, crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64)
+            {
                 if let Some(proto) = &own_proto {
                     return generic::typed_argument_locations(abi, &proto.params).into_iter()
                         .map(|location| match location {
+                            Some(generic::TypedArgLocation::Register(i)) if matches!(bin.arch, crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64) && (64..128).contains(&i) => format!("f{}", i - 64),
                             Some(generic::TypedArgLocation::Register(i)) if (64..96).contains(&i) => format!("f{}", i - 64),
                             Some(generic::TypedArgLocation::Register(i)) => abi.names[i as usize].clone(),
                             Some(generic::TypedArgLocation::Stack(offset)) => format!("stack_arg_{offset:X}"),
@@ -4608,38 +5787,53 @@ fn decompile_inner(
         }).unwrap_or_default())
     };
     // Match DWARF stack/register locations to Lens variables. Stack offsets are
-    // accepted only for recognized frame-pointer functions; register locals
-    // use x86 DWARF numbering. If scopes reuse storage, keep conservative names.
+    // accepted only when Lens observed the corresponding frame slot; register
+    // locals use architecture-specific DWARF numbering where Lens tracks it.
     let mut debug_local_slots = BTreeMap::<String, Option<(String, String)>>::new();
-    if x86 {
-        for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
-            let slot = match local.location {
-                crate::dwarf::DebugLocalLocation::Stack(offset) if dc.fp && offset < 0 => {
-                    let slot = format!("var_{:X}", offset.unsigned_abs());
-                    if !dc.locals.contains_key(&slot) { continue; }
-                    slot
-                }
-                crate::dwarf::DebugLocalLocation::Register(register) => {
-                    let Some(register) = x86_dwarf_register_name(bin.arch, register) else { continue; };
-                    register
-                }
-                crate::dwarf::DebugLocalLocation::Stack(_) => continue,
-            };
-            let candidate = (local.name.clone(), local.ty.clone());
-            debug_local_slots.entry(slot).and_modify(|existing| {
-                if existing.as_ref() != Some(&candidate) { *existing = None; }
-            }).or_insert(Some(candidate));
-        }
-        let reserved = ["auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool"];
-        for (slot, candidate) in &debug_local_slots {
-            let Some((name, ty)) = candidate else { continue; };
-            if name.is_empty() || !name.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-                || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) || reserved.contains(&name.as_str())
-                || ty.starts_with("fn(") || rename.values().any(|existing| existing == name)
-                || own_proto.as_ref().is_some_and(|proto| proto.params.iter().any(|(_, parameter)| parameter == name))
-            { continue; }
-            rename.insert(slot.clone(), name.clone());
-        }
+    for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
+        let slot = match local.location {
+            crate::dwarf::DebugLocalLocation::Stack(offset) if x86 && dc.fp && offset < 0 => {
+                let slot = format!("var_{:X}", offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
+            crate::dwarf::DebugLocalLocation::FrameStack { register, offset }
+                if x86 && dc.fp && offset < 0 && dwarf_register_name(bin.arch, register).as_deref() == Some("rbp") =>
+            {
+                let slot = format!("var_{:X}", offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
+            crate::dwarf::DebugLocalLocation::FrameStack { register, offset }
+                if !x86 && offset < 0 && dwarf_frame_register(bin.arch) == Some(register) =>
+            {
+                let Some(frame_offset) = sp_in.iter().copied().flatten().find_map(|(_, bp)| bp)
+                    .and_then(|base| base.checked_add(offset))
+                    .filter(|frame_offset| *frame_offset < 0) else { continue; };
+                let slot = format!("var_{:X}", frame_offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
+            crate::dwarf::DebugLocalLocation::Register(register) => {
+                let Some(register) = dwarf_register_name(bin.arch, register) else { continue; };
+                register
+            }
+            crate::dwarf::DebugLocalLocation::Stack(_) | crate::dwarf::DebugLocalLocation::FrameStack { .. } => continue,
+        };
+        let candidate = (local.name.clone(), local.ty.clone());
+        debug_local_slots.entry(slot).and_modify(|existing| {
+            if existing.as_ref() != Some(&candidate) { *existing = None; }
+        }).or_insert(Some(candidate));
+    }
+    let reserved = ["auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool"];
+    for (slot, candidate) in &debug_local_slots {
+        let Some((name, ty)) = candidate else { continue; };
+        if name.is_empty() || !name.chars().all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+            || name.chars().next().is_some_and(|ch| ch.is_ascii_digit()) || reserved.contains(&name.as_str())
+            || ty.starts_with("fn(") || rename.values().any(|existing| existing == name)
+            || own_proto.as_ref().is_some_and(|proto| proto.params.iter().any(|(_, parameter)| parameter == name))
+        { continue; }
+        rename.insert(slot.clone(), name.clone());
     }
     let debug_name_to_slot: HashMap<String, String> = debug_local_slots.iter().filter_map(|(slot, candidate)| {
         let (name, _) = candidate.as_ref()?;
@@ -4845,12 +6039,14 @@ fn decompile_inner(
         for (index, (ty, _)) in proto.params.iter().enumerate() {
             type_seeds.insert(argument_variable(index, &arg_regs), ty.trim().to_string());
         }
+        if let Some(register) = generic::sparc_float_return_register(bin.arch, &proto.ret) {
+            type_seeds.insert(format!("f{}", register - 64), proto.ret.trim().to_string());
+        }
     }
-    let fp_register_types = float_register_types(bin, f);
     for (register, ty) in &fp_register_types {
         type_seeds.entry(register.clone()).or_insert_with(|| ty.clone());
     }
-    // PDB globals are expressions in the lifted body too. Seeding their
+    // Debug-info globals are expressions in the lifted body too. Seeding their
     // recovered types lets assignments and dereferences inherit the pointee
     // or record layout instead of falling back to an untyped integer.
     for (address, ty) in &bin.debug_data_types {
@@ -5414,6 +6610,14 @@ mod tests {
     use crate::analysis::{analyze, Settings};
     use crate::loader::{raw_binary, Arch, RawSpec};
     use std::sync::{atomic::AtomicU32, Arc};
+
+    #[test]
+    fn sparc_dwarf_frame_pointer_registers_map_to_the_frame_register() {
+        for arch in [Arch::Sparc32, Arch::Sparc64] {
+            assert_eq!(dwarf_register_name(arch, 30).as_deref(), Some("fp"));
+            assert_eq!(dwarf_frame_register(arch), Some(30));
+        }
+    }
 
     #[test]
     fn pdb_no_return_names_match_pseudocode_callees_exactly() {

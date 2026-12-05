@@ -49,6 +49,10 @@ pub struct DynamicEvent {
     /// Stack words captured before a watched API call, in ascending address order.
     pub stack_words: Vec<String>,
     pub string_arguments: Vec<(String, String)>,
+    /// Bounded bytes read from buffers passed to selected watched APIs.
+    pub buffer_arguments: Vec<(String, String)>,
+    /// Bounded output bytes read after an explicitly stepped-over API call.
+    pub output_arguments: Vec<(String, String)>,
     pub api_stepped_over: bool,
     /// Return-register value captured after the analyst steps over a watched API call.
     pub return_value: Option<String>,
@@ -73,7 +77,7 @@ impl DynamicEvent {
         } else {
             ("stop", "info")
         };
-        Self { id, category: category.into(), severity: severity.into(), address: None, trace_step: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), api_stepped_over: false, return_value: None, return_outcome: None }
+        Self { id, category: category.into(), severity: severity.into(), address: None, trace_step: None, message, registers: Vec::new(), stack_words: Vec::new(), string_arguments: Vec::new(), buffer_arguments: Vec::new(), output_arguments: Vec::new(), api_stepped_over: false, return_value: None, return_outcome: None }
     }
 }
 
@@ -88,10 +92,38 @@ enum Kind {
     Stack,
     Memory,
     StringArgument { event_id: u64, name: String, wide: bool },
+    BufferArgument { event_id: u64, name: String, requested: usize, captured: usize },
+    OutputArgument { event_id: u64, name: String, captured: usize },
     Bt,
     Pc,
     Bp(u64),
     Watch(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WatchAccess {
+    Read,
+    #[default]
+    Write,
+    ReadWrite,
+}
+
+impl WatchAccess {
+    fn lldb(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Write => "Write",
+            Self::ReadWrite => "Read/write",
+        }
+    }
 }
 
 struct Req {
@@ -124,7 +156,7 @@ pub struct Dbg {
     next_event_id: u64,
     behavior_site_apis: HashMap<u64, String>,
     behavior_site_returns: HashMap<u64, u64>,
-    pending_api_return: Option<(u64, u64, Option<&'static str>, String)>,
+    pending_api_return: Option<(u64, u64, Option<&'static str>, String, Option<(String, u64, usize)>)>,
     argument_registers: Vec<String>,
     capture_string_arguments: bool,
     pub trace_enabled: bool,
@@ -147,6 +179,8 @@ pub struct DbgUi {
     pub remote: String,
     pub attach_pid: String,
     pub memory_address: String,
+    memory_watch_size: usize,
+    memory_watch_access: WatchAccess,
     pub hardware_breakpoints: bool,
     pub behavior_watch: bool,
     pub behavior_strings: bool,
@@ -269,15 +303,17 @@ fn stack_argument_location(
     if index < register_count { return None; }
     match (arch, register_count) {
         (crate::loader::Arch::X86, 0) => {
-            let mut offset = 0usize;
+            // At a function-entry breakpoint, ESP still points to the return
+            // address; the first stack argument begins immediately after it.
+            let mut offset = 4usize;
             for (ty, _) in parameters.iter().take(index) {
                 let width = x86_argument_width(ty)?;
                 offset = offset.checked_add((width + 3) & !3)?;
             }
             Some((offset, x86_argument_width(&parameters.get(index)?.0)?))
         }
-        (crate::loader::Arch::X64, 6) => Some(((index - 6) * 8, 8)), // System V caller RSP.
-        (crate::loader::Arch::X64, 4) => Some((index * 8, 8)),      // Windows shadow space.
+        (crate::loader::Arch::X64, 6) => Some((8 + (index - 6) * 8, 8)), // Return address precedes System V stack args.
+        (crate::loader::Arch::X64, 4) => Some((40 + (index - 4) * 8, 8)), // Return address and 32-byte Windows shadow space.
         (crate::loader::Arch::Arm64, 8) => Some(((index - 8) * 8, 8)),
         _ => None,
     }
@@ -327,6 +363,10 @@ fn behavior_api_category(api: &str) -> &'static str {
         "system-information"
     } else if ["regopen", "regcreate", "regset", "regquery", "reggetvalue", "regdelete", "regenum", "ntopenkey", "ntsetvalue", "ntqueryvalue", "ntdeletekey", "ntdeletevalue", "ntenumeratekey", "ntenumeratevalue"].iter().any(|name| api.contains(name)) {
         "registry"
+    } else if ["processtoken", "threadtoken", "tokeninformation", "tokenprivileges", "tokengroups", "lookupprivilege", "checktokenmembership", "createrestrictedtoken", "duplicatetoken", "impersonate", "reverttoself", "setthreadtoken", "ntadjustprivileges", "ntqueryinformationtoken", "ntsetinformationtoken", "ntduplicatetoken"].iter().any(|name| api.contains(name)) {
+        "token-security"
+    } else if ["securityinfo", "securitydescriptor", "setfilesecurity", "setkernelobjectsecurity", "setentriesinacl", "accesscheck", "privilegecheck", "initializeacl", "getaclinformation", "getace", "isvalidacl", "addaccess", "deleteace", "securityacl", "convertstringsid", "convertsid", "ntsetsecurityobject", "zwsetsecurityobject"].iter().any(|name| api.contains(name)) {
+        "access-control"
     } else if ["createservice", "changeserviceconfig", "startservice", "deleteservice", "ntloaddriver", "zwloaddriver", "registertaskdefinition", "smappserviceregister", "lssharedfilelistinsertitemurl"].iter().any(|name| api.contains(name)) {
         "persistence"
     } else if ["socket", "connect", "send", "recv", "accept", "bind", "listen", "getaddrinfo", "internet", "httpopenrequest", "httpsendrequest", "winhttp", "wininet", "urldownloadtofile", "urlopen", "dnsquery", "wsastartup", "curl", "cfnetwork", "cfwritestreamwrite", "nsurlsession", "nsurlconnection", "urlsession", "ssl_"].iter().any(|name| api.contains(name)) {
@@ -427,6 +467,10 @@ fn abi_return_register(arch: crate::loader::Arch) -> Option<&'static str> {
         crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64 => Some("v0"),
         crate::loader::Arch::Ppc32 | crate::loader::Arch::Ppc64 => Some("r3"),
         crate::loader::Arch::M68k => Some("d0"),
+        crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64 => Some("o0"),
+        crate::loader::Arch::SysZ64 => Some("r2"),
+        crate::loader::Arch::M680x => None,
+        crate::loader::Arch::Bpf => None,
         crate::loader::Arch::Other => None,
     }
 }
@@ -458,6 +502,22 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
             "reported -1; inspect errno (PTRACE_PEEK* can also return -1 as data)"
         } else {
             "reported request-specific result; PTRACE_PEEK* returns data while other requests use request-specific status"
+        }.into());
+    }
+    if matches!(name.as_str(), "ntqueryinformationprocess" | "zwqueryinformationprocess") {
+        return Some(if numeric == 0x103 {
+            "reported STATUS_PENDING; output data was not captured"
+        } else if numeric & (1u64 << 31) == 0 {
+            "reported NT success status; supported process-debug output is shown below when readable"
+        } else {
+            "reported NT failure status; output data was not read"
+        }.into());
+    }
+    if matches!(name.as_str(), "getexitcodeprocess" | "getexitcodethread") {
+        return Some(if numeric == 0 {
+            "reported API failure; process/thread exit code was not read"
+        } else {
+            "reported API success; process/thread exit code is shown below"
         }.into());
     }
     if matches!(name.as_str(), "queryfullprocessimagenamea" | "queryfullprocessimagenamew") {
@@ -589,6 +649,18 @@ fn api_return_outcome(api: &str, raw_value: &str) -> Option<String> {
     Some(outcome.to_string())
 }
 
+fn api_reported_success(api: &str, raw_value: &str) -> bool {
+    let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
+    let value = raw_value.trim().trim_start_matches('$');
+    let numeric = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .or_else(|| value.parse::<u64>().ok());
+    numeric.is_some_and(|status| {
+        if matches!(name.as_str(), "checkremotedebuggerpresent" | "getexitcodeprocess" | "getexitcodethread") { status != 0 }
+        else { status != 0x103 && status & (1u64 << 31) == 0 }
+    })
+}
+
 fn narrow_string_pointer(ty: &str) -> bool {
     let compact = ty.split_whitespace().filter(|word| !matches!(*word, "const" | "volatile" | "restrict"))
         .collect::<Vec<_>>().join("").to_ascii_lowercase();
@@ -629,6 +701,46 @@ fn parse_string_preview(lines: &[String], wide: bool) -> Option<String> {
     }
 }
 
+fn buffer_argument_indices(api: &str) -> Option<(usize, usize)> {
+    let name = api.rsplit(['!', ':']).next().unwrap_or(api)
+        .trim_start_matches('_').to_ascii_lowercase();
+    match name.as_str() {
+        "writefile" | "writefilea" | "writefilew" | "writefileex" | "writefileexa" | "writefileexw"
+        | "internetwritefile" | "winhttpwritedata" => Some((1, 2)),
+        "writeprocessmemory" => Some((2, 3)),
+        "ntwritevirtualmemory" | "zwwritevirtualmemory" => Some((2, 3)),
+        "ntwritefile" | "zwwritefile" => Some((5, 6)),
+        "regsetvalueexa" | "regsetvalueexw" | "regsetvalueex" => Some((5, 6)),
+        "regsetkeyvaluea" | "regsetkeyvaluew" => Some((4, 5)),
+        "write" | "pwrite" | "pwrite64" | "send" | "sendto" | "ssl_write" | "bio_write" => Some((1, 2)),
+        _ => None,
+    }
+}
+
+fn parse_buffer_preview(lines: &[String], limit: usize) -> Option<String> {
+    let limit = limit.min(64);
+    let bytes = parse_memory_bytes(lines, limit)?;
+    let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
+    let ascii = bytes.iter().map(|byte| if byte.is_ascii_graphic() || *byte == b' ' { *byte as char } else { '.' }).collect::<String>();
+    Some(format!("captured {} bytes: {hex} |{ascii}|", bytes.len()))
+}
+
+fn parse_memory_bytes(lines: &[String], limit: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(limit);
+    for line in lines {
+        let Some((_, values)) = line.split_once(':') else { continue };
+        for token in values.split_whitespace() {
+            let Some(hex) = token.strip_prefix("0x") else { continue };
+            if hex.is_empty() || hex.len() > 2 { continue; }
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            if bytes.len() == limit { break; }
+        }
+        if bytes.len() == limit { break; }
+    }
+    if bytes.is_empty() { return None; }
+    Some(bytes)
+}
+
 fn runtime_event_arguments(
     event: &DynamicEvent,
     annotation: Option<&RuntimeEventAnnotation>,
@@ -663,6 +775,68 @@ fn runtime_event_arguments(
         }
     }
     out
+}
+
+fn post_call_output_spec(
+    api: &str,
+    arch: crate::loader::Arch,
+    argument_registers: &[String],
+    registers: &[(String, String)],
+    stack: &[String],
+) -> Option<(String, u64, usize)> {
+    let name = api.rsplit(['!', ':']).next().unwrap_or(api).trim_start_matches('_').to_ascii_lowercase();
+    let query_process = matches!(name.as_str(), "ntqueryinformationprocess" | "zwqueryinformationprocess");
+    let check_remote = name == "checkremotedebuggerpresent";
+    let exit_code = matches!(name.as_str(), "getexitcodeprocess" | "getexitcodethread");
+    if !query_process && !check_remote && !exit_code { return None; }
+    let pointer_width = match arch {
+        crate::loader::Arch::X86 => 4,
+        crate::loader::Arch::X64 => 8,
+        _ => return None,
+    };
+    let prototype = crate::protos::find(api)?;
+    let stack_words = parse_stack_words(stack);
+    let argument = |index: usize| -> Option<u64> {
+        if let Some(register) = argument_registers.get(index) {
+            return registers.iter().find(|(name, _)| name.eq_ignore_ascii_case(register))
+                .and_then(|(_, value)| parse_register_pointer(value));
+        }
+        let (offset, width) = stack_argument_location(arch, argument_registers.len(), index, &prototype.params)?;
+        read_stack_argument(&stack_words, offset, width)
+    };
+    let (label, pointer_index, width) = if check_remote {
+        ("DebuggerPresent", 1, 4)
+    } else if exit_code {
+        (if name == "getexitcodeprocess" { "ProcessExitCode" } else { "ThreadExitCode" }, 1, 4)
+    } else {
+        let info_class = argument(1)?;
+        let (label, width) = match info_class {
+            7 => ("ProcessDebugPort", pointer_width),
+            30 => ("ProcessDebugObjectHandle", pointer_width),
+            31 => ("ProcessDebugFlags", 4),
+            _ => return None,
+        };
+        (label, 2, width)
+    };
+    let output = argument(pointer_index)?;
+    if output == 0 { return None; }
+    if query_process && usize::try_from(argument(3)?).ok()? < width { return None; }
+    Some((label.to_string(), output, width))
+}
+
+fn post_call_output_interpretation(name: &str, value: u64) -> Option<String> {
+    match name {
+        "DebuggerPresent" => Some(if value != 0 { "reported a debugger in the remote process" } else { "reported no debugger in the remote process" }.to_string()),
+        "ProcessDebugPort" => Some(if value != 0 { "reported a non-zero debug port" } else { "reported a zero debug port" }.to_string()),
+        "ProcessDebugObjectHandle" => Some(if value != 0 { "reported a non-zero debug-object handle" } else { "reported no debug-object handle" }.to_string()),
+        "ProcessDebugFlags" => Some(if value == 0 { "reported flags consistent with a debugger being present" } else { "reported flags consistent with no debugger" }.to_string()),
+        "ProcessExitCode" | "ThreadExitCode" => Some(if value == 259 {
+            "reported STILL_ACTIVE (259)".to_string()
+        } else {
+            format!("reported exit code 0x{value:X}")
+        }),
+        _ => return None,
+    }
 }
 
 fn symbolic_runtime_value(format: &str, api: &str, index: usize, value: &str) -> Option<String> {
@@ -700,6 +874,8 @@ fn runtime_event_json(
         "captured_registers": event.registers,
         "captured_stack_words": event.stack_words,
         "captured_string_arguments": event.string_arguments,
+        "captured_buffer_arguments": event.buffer_arguments,
+        "captured_output_arguments": event.output_arguments,
     })
 }
 
@@ -800,6 +976,32 @@ struct RuntimeBehaviorSequence {
     apis: Vec<String>,
 }
 
+fn runtime_behavior_sequence_label(kind: &str) -> &'static str {
+    match kind {
+        "ordered_remote_allocation_write_protection_thread_control" => "Remote allocation, write, protection, then thread control",
+        "ordered_remote_allocation_write_thread_control" => "Remote allocation, write, then thread control",
+        "ordered_memory_write_protection_thread_control" => "Memory write, protection, then thread control",
+        "ordered_memory_write_then_thread_control" => "Memory write followed by thread control",
+        "ordered_data_write_then_process_execution" => "Data write followed by process execution",
+        "ordered_data_write_then_runtime_code_loading" => "Data write followed by runtime code loading",
+        "ordered_network_activity_then_process_execution" => "Network activity followed by process execution",
+        "ordered_network_activity_then_runtime_code_loading" => "Network activity followed by runtime code loading",
+        "ordered_network_file_write_then_process_execution" => "Network activity, file write, then process execution",
+        "ordered_data_read_crypto_file_mutation" => "Read API, crypto API, then file mutation (heuristic)",
+        "ordered_file_write_permission_change_then_process_execution" => "File write, permission change, then process execution",
+        "ordered_file_write_rename_then_process_execution" => "File write, rename, then process execution",
+        "ordered_image_unmap_replacement_context_resume" => "Image unmap, replacement, context update, then resume",
+        "ordered_process_discovery_then_targeted_control" => "Process discovery followed by targeted process control",
+        "ordered_registry_key_activity_then_value_write" => "Registry key activity followed by value write",
+        "ordered_registry_key_activity_then_configuration_removal" => "Registry key activity followed by value or key removal",
+        "ordered_token_security_then_process_execution" => "Token or privilege activity followed by process creation (heuristic)",
+        "ordered_access_control_then_process_execution" => "Access-control update followed by process creation (heuristic)",
+        "ordered_service_create_then_start" => "Service creation followed by start",
+        "ordered_service_reconfigure_then_start" => "Service reconfiguration followed by start",
+        _ => "Observed ordered API activity",
+    }
+}
+
 fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequence> {
     let api_basename = |name: &str| {
         name.rsplit(['!', ':']).next().unwrap_or(name).to_ascii_lowercase()
@@ -867,7 +1069,22 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     let is_file_write = |name: &str| {
         let name = api_basename(name);
         ["writefile", "writefileex", "ntwritefile", "zwwritefile", "fwrite", "fwrite_unlocked", "write", "pwrite", "pwrite64", "writev", "pwritev", "pwritev2"]
-            .iter().any(|api| has_api_variant(&name, api))
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
+    };
+    let is_data_read = |name: &str| {
+        let name = api_basename(name);
+        ["readfile", "ntreadfile", "zwreadfile", "fread", "fread_unlocked", "read", "pread", "pread64", "readv", "preadv", "preadv2"]
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
+    };
+    let is_file_removal = |name: &str| {
+        let name = api_basename(name);
+        ["deletefile", "ntdeletefile", "zwdeletefile", "unlink", "unlinkat", "remove", "truncate", "ftruncate", "setendoffile"]
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
+    };
+    let is_crypto_operation = |name: &str| {
+        let name = api_basename(name);
+        ["cryptencrypt", "bcryptencrypt", "ncryptencrypt", "evp_encrypt", "cccrypt", "cccryptor", "mbedtls_cipher_", "crypto_secretbox", "crypto_aead_", "gcry_cipher_encrypt"]
+            .iter().any(|api| name.starts_with(api))
     };
     let is_file_permission_change = |name: &str| {
         let name = api_basename(name);
@@ -877,7 +1094,7 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     let is_file_rename = |name: &str| {
         let name = api_basename(name);
         ["rename", "renameat", "renameat2", "renamex_np", "movefile", "movefileex", "replacefile"]
-            .iter().any(|api| has_api_variant(&name, api))
+            .iter().any(|api| name == *api || has_api_variant(&name, api))
     };
     let is_service_manager_open = |name: &str| {
         let name = api_basename(name);
@@ -895,6 +1112,16 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         let name = api_basename(name);
         ["startservice"].iter().any(|api| has_api_variant(&name, api))
     };
+    let is_token_security_change = |name: &str| {
+        let name = api_basename(name);
+        ["adjusttokenprivileges", "adjusttokengroups", "settokeninformation", "ntadjustprivilegestoken", "zwadjustprivilegestoken", "ntsetinformationtoken", "zwsetinformationtoken", "impersonateloggedonuser", "impersonateself", "reverttoself", "setthreadtoken", "ntimpersonatethread", "zwimpersonatethread", "createrestrictedtoken"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_access_control_change = |name: &str| {
+        let name = api_basename(name);
+        ["setnamedsecurityinfo", "setsecurityinfo", "setfilesecurity", "setkernelobjectsecurity", "ntsetsecurityobject", "zwsetsecurityobject"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
     let is_registry_key_open = |name: &str| {
         let name = api_basename(name);
         ["regopenkey", "regcreatekey", "ntopenkey", "ntcreatekey"]
@@ -902,7 +1129,12 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
     };
     let is_registry_value_write = |name: &str| {
         let name = api_basename(name);
-        ["regsetvalue", "ntsetvaluekey"]
+        ["regsetvalue", "regsetkeyvalue", "ntsetvaluekey"]
+            .iter().any(|api| has_api_variant(&name, api))
+    };
+    let is_registry_configuration_removal = |name: &str| {
+        let name = api_basename(name);
+        ["regdeletevalue", "regdeletekey", "regdeletetree", "ntdeletekey", "ntdeletevaluekey"]
             .iter().any(|api| has_api_variant(&name, api))
     };
     let execution_kind = |name: &str| {
@@ -1002,6 +1234,50 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
         if sequences.len() >= 256 { break; }
         let Some(kind) = execution_kind(&execution.4) else { continue };
         let start = execution_index.saturating_sub(32);
+        if let Some(token_index) = calls[start..execution_index]
+            .iter()
+            .rposition(|call| is_token_security_change(&call.4))
+            .map(|offset| start + offset)
+        {
+            let token_call = &calls[token_index];
+            if execution.0.saturating_sub(token_call.0) <= 256 {
+                sequences.push(RuntimeBehaviorSequence {
+                    kind: "ordered_token_security_then_process_execution",
+                    first_step: token_call.0,
+                    last_step: execution.0,
+                    first_pc: token_call.2,
+                    last_pc: execution.2,
+                    first_call_site_pc: token_call.1,
+                    last_call_site_pc: execution.1,
+                    memory_write_api: String::new(),
+                    thread_control_api: String::new(),
+                    apis: vec![token_call.4.clone(), execution.4.clone()],
+                });
+                if sequences.len() >= 256 { break; }
+            }
+        }
+        if let Some(acl_index) = calls[start..execution_index]
+            .iter()
+            .rposition(|call| is_access_control_change(&call.4))
+            .map(|offset| start + offset)
+        {
+            let acl_call = &calls[acl_index];
+            if execution.0.saturating_sub(acl_call.0) <= 256 {
+                sequences.push(RuntimeBehaviorSequence {
+                    kind: "ordered_access_control_then_process_execution",
+                    first_step: acl_call.0,
+                    last_step: execution.0,
+                    first_pc: acl_call.2,
+                    last_pc: execution.2,
+                    first_call_site_pc: acl_call.1,
+                    last_call_site_pc: execution.1,
+                    memory_write_api: String::new(),
+                    thread_control_api: String::new(),
+                    apis: vec![acl_call.4.clone(), execution.4.clone()],
+                });
+                if sequences.len() >= 256 { break; }
+            }
+        }
         if let Some(write_index) = calls[start..execution_index]
             .iter()
             .rposition(|call| is_file_write(&call.4))
@@ -1049,6 +1325,39 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             apis: vec![network.4.clone(), execution.4.clone()],
         });
 
+    }
+    // Read calls followed by crypto and a later file mutation are useful
+    // ransomware triage context. Generic reads can target non-file handles;
+    // the bounded API order does not prove a shared target or success.
+    for (mutation_index, mutation) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_file_write(&mutation.4) && !is_file_removal(&mutation.4) && !is_file_rename(&mutation.4) { continue; }
+        let start = mutation_index.saturating_sub(32);
+        let Some(crypto_index) = calls[start..mutation_index]
+            .iter()
+            .rposition(|call| is_crypto_operation(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let Some(read_index) = calls[start..crypto_index]
+            .iter()
+            .rposition(|call| is_data_read(&call.4))
+            .map(|offset| start + offset)
+        else { continue };
+        let read = &calls[read_index];
+        let crypto = &calls[crypto_index];
+        if mutation.0.saturating_sub(read.0) > 256 || mutation.0.saturating_sub(crypto.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_data_read_crypto_file_mutation",
+            first_step: read.0,
+            last_step: mutation.0,
+            first_pc: read.2,
+            last_pc: mutation.2,
+            first_call_site_pc: read.1,
+            last_call_site_pc: mutation.1,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![read.4.clone(), crypto.4.clone(), mutation.4.clone()],
+        });
     }
     // File staging followed by a permission change and execution is useful
     // cross-platform triage context. API order does not establish file identity
@@ -1236,6 +1545,33 @@ fn observed_behavior_sequences(calls: &[RuntimeCall]) -> Vec<RuntimeBehaviorSequ
             apis: vec![key_open.4.clone(), write_call.4.clone()],
         });
     }
+    // Key activity followed by a registry removal call is useful review
+    // context; the bounded trace does not prove the same key was affected or
+    // that either API succeeded.
+    for (delete_index, delete_call) in calls.iter().enumerate() {
+        if sequences.len() >= 256 { break; }
+        if !is_registry_configuration_removal(&delete_call.4) { continue; }
+        let search_start = delete_index.saturating_sub(32);
+        let Some(key_index) = calls[search_start..delete_index]
+            .iter()
+            .rposition(|call| is_registry_key_open(&call.4))
+            .map(|offset| search_start + offset)
+        else { continue };
+        let key_open = &calls[key_index];
+        if delete_call.0.saturating_sub(key_open.0) > 256 { continue; }
+        sequences.push(RuntimeBehaviorSequence {
+            kind: "ordered_registry_key_activity_then_configuration_removal",
+            first_step: key_open.0,
+            last_step: delete_call.0,
+            first_pc: key_open.2,
+            last_pc: delete_call.2,
+            first_call_site_pc: key_open.1,
+            last_call_site_pc: delete_call.1,
+            memory_write_api: String::new(),
+            thread_control_api: String::new(),
+            apis: vec![key_open.4.clone(), delete_call.4.clone()],
+        });
+    }
     // This ordered API pattern is useful when triaging process hollowing, but
     // does not establish that the calls target one process or succeed.
     for (resume_index, resume) in calls.iter().enumerate() {
@@ -1300,10 +1636,17 @@ fn sequence_call_sites(sequence: &RuntimeBehaviorSequence, calls: &[RuntimeCall]
     sites
 }
 
+fn normalized_runtime_api_name(name: &str) -> String {
+    name.rsplit(['!', ':']).next().unwrap_or(name)
+        .trim_start_matches("__imp_").trim_start_matches("imp_").trim_start_matches('_')
+        .split('@').next().unwrap_or(name).to_ascii_lowercase()
+}
+
 fn signal_matches_callee(signal: &crate::detect::ThreatSignal, callee_name: &str) -> bool {
+    let callee = normalized_runtime_api_name(callee_name);
     signal.evidence.strip_prefix("imports:")
         .and_then(|evidence| evidence.split(';').next())
-        .map(|apis| apis.split(',').any(|api| callee_name.contains(api.trim())))
+        .map(|apis| apis.split(',').any(|api| normalized_runtime_api_name(api.trim()) == callee))
         .unwrap_or(false)
 }
 
@@ -1475,6 +1818,38 @@ impl Dbg {
         self.queue.push_back(Req { kind, cmd: cmd.to_string() });
     }
 
+    fn queue_buffer_previews(&mut self, event_id: u64, api: &str, allow_stack: bool) {
+        let Some((pointer_index, length_index)) = buffer_argument_indices(api) else { return };
+        let Some(prototype) = crate::protos::find(api) else { return };
+        let event_has_preview = self.dynamic_events.iter().find(|event| event.id == event_id)
+            .is_some_and(|event| !event.buffer_arguments.is_empty());
+        if event_has_preview { return; }
+        let pointer_name = prototype.params.get(pointer_index)
+            .map(|(_, name)| if name.trim().is_empty() { format!("arg{}", pointer_index + 1) } else { name.clone() })
+            .unwrap_or_else(|| format!("arg{}", pointer_index + 1));
+        if self.queue.iter().any(|request| matches!(
+            &request.kind,
+            Kind::BufferArgument { event_id: queued_id, name, .. }
+                if *queued_id == event_id && *name == pointer_name
+        )) { return; }
+
+        let argument_value = |index: usize| -> Option<u64> {
+            if let Some(register) = self.argument_registers.get(index) {
+                return self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register))
+                    .and_then(|(_, value)| parse_register_pointer(value));
+            }
+            if !allow_stack { return None; }
+            let (offset, width) = stack_argument_location(self.stack_arch, self.argument_registers.len(), index, &prototype.params)?;
+            read_stack_argument(&parse_stack_words(&self.stack), offset, width)
+        };
+        let Some(pointer) = argument_value(pointer_index).filter(|pointer| *pointer != 0) else { return };
+        let Some(requested) = argument_value(length_index).and_then(|value| usize::try_from(value).ok()) else { return };
+        if requested == 0 { return; }
+        let captured = requested.min(64);
+        let command = format!("memory read -f x -s 1 -c {captured} 0x{pointer:x}");
+        self.push(Kind::BufferArgument { event_id, name: pointer_name, requested, captured }, &command);
+    }
+
     fn log_console(&mut self, line: String) {
         if self.console.len() >= MAX_DEBUG_CONSOLE_LINES {
             self.console.pop_front();
@@ -1504,7 +1879,8 @@ impl Dbg {
                 let register = crate::protos::find(api).filter(|prototype| prototype.ret.trim() != "void")
                     .and_then(|_| abi_return_register(self.stack_arch));
                 let event = self.dynamic_events.iter().rev().find(|event| event.address == Some(address))?;
-                Some((event.id, return_address, register, api.clone()))
+                let output = post_call_output_spec(api, self.stack_arch, &self.argument_registers, &self.regs, &self.stack);
+                Some((event.id, return_address, register, api.clone(), output))
             })
         } else {
             None
@@ -1669,6 +2045,26 @@ impl Dbg {
         Ok(())
     }
 
+    fn set_memory_watchpoint(&mut self, address: &str, size: usize, access: WatchAccess) -> Result<(), String> {
+        if self.state != RunState::Stopped {
+            return Err("Pause the target before setting a memory watchpoint.".into());
+        }
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return Err("Memory watchpoint size must be 1, 2, 4, or 8 bytes.".into());
+        }
+        let address = address.trim().strip_prefix("0x").or_else(|| address.trim().strip_prefix("0X")).unwrap_or(address.trim());
+        if address.is_empty() || address.len() > 16 || !address.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Enter a valid hexadecimal memory address.".into());
+        }
+        let address = u64::from_str_radix(address, 16).map_err(|_| "Enter a valid hexadecimal memory address.")?;
+        if address % size as u64 != 0 {
+            return Err(format!("Align the address to the selected {size}-byte watchpoint size."));
+        }
+        let ty = match size { 1 => "unsigned char", 2 => "unsigned short", 4 => "unsigned int", _ => "unsigned long long" };
+        self.command(&format!("watchpoint set expression -w {} -s {size} -- *({ty}*)0x{address:X}", access.lldb()));
+        Ok(())
+    }
+
     /// Reads lldb's output. Returns the new program counter (static address) when the program stopped somewhere new.
     pub fn poll(&mut self) -> Option<u64> {
         let mut new_pc = None;
@@ -1741,7 +2137,7 @@ impl Dbg {
                 if let Some(pc) = lines.iter().find_map(|l| parse_hex_after(l, "= ")) {
                     self.pc = Some(pc.wrapping_sub(self.slide));
                     let trace_tracking = self.trace_enabled || self.trace_active;
-                    if self.pending_api_return.as_ref().is_some_and(|(_, expected, _, _)| self.pc != Some(*expected)) {
+                    if self.pending_api_return.as_ref().is_some_and(|(_, expected, _, _, _)| self.pc != Some(*expected)) {
                         self.pending_api_return = None;
                     }
                     if let Some(event) = self.dynamic_events.iter_mut().rev().find(|event| event.address.is_none()) {
@@ -1791,16 +2187,24 @@ impl Dbg {
                     event.registers = self.regs.clone();
                     event.id
                 });
-                if let Some((pending_event_id, expected_pc, register, api)) = self.pending_api_return.take() {
+                if let Some((pending_event_id, expected_pc, register, api, output)) = self.pending_api_return.take() {
                     if self.pc == Some(expected_pc) {
+                        let mut call_succeeded = false;
                         if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == pending_event_id) {
                             event.api_stepped_over = true;
                             if let Some(register) = register {
                                 let value = self.regs.iter().find(|(name, _)| name.eq_ignore_ascii_case(register)).map(|(_, value)| value.clone());
                                 if let Some(value) = value {
                                     event.return_outcome = api_return_outcome(&api, &value);
+                                    call_succeeded = api_reported_success(&api, &value);
                                     event.return_value = Some(value);
                                 }
+                            }
+                        }
+                        if call_succeeded {
+                            if let Some((name, address, captured)) = output {
+                            let command = format!("memory read -f x -s 1 -c {captured} 0x{address:x}");
+                            self.push(Kind::OutputArgument { event_id: pending_event_id, name, captured }, &command);
                             }
                         }
                     }
@@ -1823,6 +2227,7 @@ impl Dbg {
                                     captured += 1;
                                 }
                             }
+                            self.queue_buffer_previews(event_id, &api, false);
                         }
                     }
                 }
@@ -1835,6 +2240,30 @@ impl Dbg {
                         } else {
                             event.string_arguments.push((name, preview));
                         }
+                    }
+                }
+            }
+            Kind::BufferArgument { event_id, name, requested, captured } => {
+                if let Some(preview) = parse_buffer_preview(&lines, captured) {
+                    if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == event_id) {
+                        if let Some(existing) = event.buffer_arguments.iter_mut().find(|(parameter, _)| parameter == &name) {
+                            existing.1 = preview;
+                        } else {
+                            event.buffer_arguments.push((name, format!("requested {requested} bytes; {preview}")));
+                        }
+                    }
+                }
+            }
+            Kind::OutputArgument { event_id, name, captured } => {
+                if let Some(preview) = parse_buffer_preview(&lines, captured) {
+                    let bytes = parse_memory_bytes(&lines, captured).unwrap_or_default();
+                    let interpretation = (bytes.len() == captured).then(|| {
+                        let value = bytes.iter().enumerate().fold(0u64, |acc, (index, byte)| acc | ((*byte as u64) << (index * 8)));
+                        post_call_output_interpretation(&name, value)
+                    }).flatten();
+                    if let Some(event) = self.dynamic_events.iter_mut().find(|event| event.id == event_id) {
+                        event.output_arguments.push((name, interpretation.as_ref().map(|text| format!("{preview}; {text}")).unwrap_or(preview)));
+                        if interpretation.is_some() { event.return_outcome = interpretation; }
                     }
                 }
             }
@@ -1871,6 +2300,7 @@ impl Dbg {
                                     captured += 1;
                                 }
                             }
+                            self.queue_buffer_previews(event_id, &api, true);
                         }
                     }
                 }
@@ -2053,6 +2483,7 @@ impl LensApp {
         let mut remove_watch: Option<usize> = None;
         let mut add_watch = false;
         let mut read_memory = false;
+        let mut set_memory_watchpoint = false;
         let mut trace_instructions: Option<usize> = None;
         let mut stop_instruction_trace = false;
         let mut set_condition: Option<(u64, String)> = None;
@@ -2151,8 +2582,8 @@ impl LensApp {
                 if ui_state.behavior_watch {
                     let status = if ui_state.hardware_breakpoints { "candidates · turn off hardware mode to arm" } else { "behavior call sites ready · local launch only" };
                     ui.label(RichText::new(format!("{} {status}", behavior_sites_count)).small().color(p.muted));
-                    ui.checkbox(&mut ui_state.behavior_strings, "Preview string arguments (UTF-8 / Windows UTF-16)")
-                        .on_hover_text("When stopped before a watched API, read at most four prototype-marked character pointers: up to 96 bytes for narrow strings or 192 bytes for Windows UTF-16. Pointer contents are read only when this option is enabled.");
+                    ui.checkbox(&mut ui_state.behavior_strings, "Preview string and selected buffer arguments")
+                        .on_hover_text("When stopped before a watched API, read at most four prototype-marked character pointers (96 bytes for narrow strings or 192 bytes for UTF-16), plus up to 64 bytes from WriteFile, WriteProcessMemory, Nt/ZwWrite*, RegSetValueEx*, RegSetKeyValue*, WinINet/WinHTTP, POSIX write/pwrite/send/sendto, and OpenSSL SSL_write/BIO_write buffers. This records requested input bytes only; it does not prove that the API succeeded. Pointer contents are read only when this option is enabled.");
                 }
                 }
                 Some(d) => {
@@ -2260,7 +2691,7 @@ impl LensApp {
                                             })
                                         })
                                         .collect::<Vec<_>>();
-                                    serde_json::json!({"kind": sequence.kind, "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "first_call_site_pc": sequence.first_call_site_pc, "last_call_site_pc": sequence.last_call_site_pc, "apis": sequence.apis, "call_sites": call_sites, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})
+                                    serde_json::json!({"kind": sequence.kind, "label": runtime_behavior_sequence_label(sequence.kind), "first_step": sequence.first_step, "last_step": sequence.last_step, "first_pc": sequence.first_pc, "last_pc": sequence.last_pc, "first_call_site_pc": sequence.first_call_site_pc, "last_call_site_pc": sequence.last_call_site_pc, "apis": sequence.apis, "call_sites": call_sites, "memory_write_api": sequence.memory_write_api, "thread_control_api": sequence.thread_control_api, "heuristic": true})
                                 }).collect::<Vec<_>>();
                                 let runtime_events = d.dynamic_events.iter().map(|event| {
                                     let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
@@ -2373,7 +2804,7 @@ impl LensApp {
                             }
                             ui.label(RichText::new("Ordered call-site evidence only; this does not establish that an operation succeeded or prove malware activity.").small().color(p.muted));
                             for sequence in behavior_sequences.iter().rev().take(8) {
-                                let label = format!("steps {}–{} · {} · call at {:016X}", sequence.first_step, sequence.last_step, sequence.apis.join(" → "), sequence.last_call_site_pc);
+                                let label = format!("{} · steps {}–{} · {} · call at {:016X}", runtime_behavior_sequence_label(sequence.kind), sequence.first_step, sequence.last_step, sequence.apis.join(" → "), sequence.last_call_site_pc);
                                 if ui.add(egui::Button::new(RichText::new(label).small().color(p.edge_not))).clicked() { goto = Some(sequence.last_call_site_pc); }
                                 let call_sites = sequence_call_sites(sequence, &runtime_calls);
                                 ui.horizontal_wrapped(|ui| {
@@ -2422,9 +2853,9 @@ impl LensApp {
                             let rows = d.dynamic_events.iter().rev().map(|event| {
                                 let annotation = event.address.and_then(|address| runtime_event_lookup.get(&address));
                                 let arguments = format_runtime_arguments(&runtime_event_arguments(event, annotation, event_arch, &event_format));
-                                format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", event.id, annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), event.trace_step.map(|step| step.saturating_add(1).to_string()).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.return_outcome.as_deref().unwrap_or(""), event.message)
+                                format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", event.id, annotation.filter(|annotation| !annotation.signals.is_empty()).map(|annotation| annotation.severity.as_str()).unwrap_or(event.severity.as_str()), runtime_event_category(event, annotation), event.address.map(|address| format!("{address:016X}")).unwrap_or_default(), event.trace_step.map(|step| step.saturating_add(1).to_string()).unwrap_or_default(), annotation.map(|annotation| annotation.function.as_str()).unwrap_or(""), annotation.and_then(|annotation| annotation.api.as_deref()).unwrap_or(""), annotation.map(|annotation| annotation.signals.join(", ")).unwrap_or_default(), arguments, event.return_value.as_deref().unwrap_or(""), event.return_outcome.as_deref().unwrap_or(""), event.buffer_arguments.iter().map(|(name, preview)| format!("{name}: {preview}")).collect::<Vec<_>>().join("; "), event.message, event.output_arguments.iter().map(|(name, preview)| format!("{name}: {preview}")).collect::<Vec<_>>().join("; "))
                             }).collect::<Vec<_>>().join("\n");
-                            ui.ctx().copy_text(format!("event_id\tseverity\tcategory\taddress\ttrace_step\tfunction\tapi\theuristic_signals\targuments\treturn_value\treturn_outcome\tmessage\n{rows}"));
+                            ui.ctx().copy_text(format!("event_id\tseverity\tcategory\taddress\ttrace_step\tfunction\tapi\theuristic_signals\targuments\treturn_value\treturn_outcome\tbuffer_preview\tmessage\toutput_preview\n{rows}"));
                         }
                         if ui.small_button("Copy events JSON").clicked() {
                             let value = d.dynamic_events.iter().map(|event| {
@@ -2459,7 +2890,7 @@ impl LensApp {
                             if !arguments.is_empty() {
                                 ui.label(RichText::new(format!("   Args: {}", format_runtime_arguments(&arguments))).small().monospace().color(p.muted));
                             }
-                            if !event.registers.is_empty() || !event.stack_words.is_empty() || !event.string_arguments.is_empty() {
+                            if !event.registers.is_empty() || !event.stack_words.is_empty() || !event.string_arguments.is_empty() || !event.buffer_arguments.is_empty() || !event.output_arguments.is_empty() {
                                 egui::CollapsingHeader::new("Captured call state")
                                     .id_salt(("runtime_event_state", event.id))
                                     .show(ui, |ui| {
@@ -2472,6 +2903,12 @@ impl LensApp {
                                         }
                                         for (parameter, preview) in &event.string_arguments {
                                             ui.label(RichText::new(format!("{parameter}: \"{preview}\"")).small().monospace().color(p.muted));
+                                        }
+                                        for (parameter, preview) in &event.buffer_arguments {
+                                            ui.label(RichText::new(format!("{parameter} bytes: {preview}")).small().monospace().color(p.muted));
+                                        }
+                                        for (parameter, preview) in &event.output_arguments {
+                                            ui.label(RichText::new(format!("{parameter} after call: {preview}")).small().monospace().color(p.muted));
                                         }
                                     });
                             }
@@ -2509,6 +2946,23 @@ impl LensApp {
                         ui.label(RichText::new("MEMORY").small().color(p.faint));
                         ui.add(TextEdit::singleline(&mut ui_state.memory_address).desired_width(160.0).font(FontId::monospace(13.0)).hint_text("hex address"));
                         if ui.add_enabled(d.state == RunState::Stopped, egui::Button::new("Read 128 bytes")).clicked() { read_memory = true; }
+                        egui::ComboBox::from_id_salt("debugger_memory_watch_size")
+                            .selected_text(format!("{} bytes", match ui_state.memory_watch_size { 1 | 2 | 4 | 8 => ui_state.memory_watch_size, _ => 4 }))
+                            .show_ui(ui, |ui| {
+                                for size in [1, 2, 4, 8] {
+                                    ui.selectable_value(&mut ui_state.memory_watch_size, size, format!("{size} byte{}", if size == 1 { "" } else { "s" }));
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("debugger_memory_watch_access")
+                            .selected_text(ui_state.memory_watch_access.label())
+                            .show_ui(ui, |ui| {
+                                for access in [WatchAccess::Read, WatchAccess::Write, WatchAccess::ReadWrite] {
+                                    ui.selectable_value(&mut ui_state.memory_watch_access, access, access.label());
+                                }
+                            });
+                        if ui.add_enabled(d.state == RunState::Stopped, egui::Button::new("Break on access"))
+                            .on_hover_text("Set an LLDB hardware data watchpoint at this address. Available slots depend on the target processor.")
+                            .clicked() { set_memory_watchpoint = true; }
                     });
                     ScrollArea::vertical().id_salt("dbg_mem").max_height(100.0).show(ui, |ui| {
                         for line in &d.memory { ui.label(RichText::new(line).monospace().small()); }
@@ -2571,6 +3025,12 @@ impl LensApp {
             }
             if read_memory {
                 if let Err(error) = d.read_memory(&self.tools2.dbg.memory_address) {
+                    d.log_console(error);
+                }
+            }
+            if set_memory_watchpoint {
+                let size = match self.tools2.dbg.memory_watch_size { 1 | 2 | 4 | 8 => self.tools2.dbg.memory_watch_size, _ => 4 };
+                if let Err(error) = d.set_memory_watchpoint(&self.tools2.dbg.memory_address, size, self.tools2.dbg.memory_watch_access) {
                     d.log_console(error);
                 }
             }

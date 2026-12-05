@@ -2,6 +2,7 @@
 
 mod analysis;
 mod app;
+mod btf;
 mod code;
 mod consts;
 mod custom;
@@ -21,6 +22,7 @@ mod lang;
 mod loader;
 mod menubar;
 mod multiarch;
+mod mcp;
 mod panels;
 mod patch;
 mod pdb;
@@ -64,7 +66,7 @@ fn array_records(an: &analysis::Analysis) -> Vec<serde_json::Value> {
 fn cli(args: &[String]) -> bool {
     if let Some(a) = args.iter().position(|a| a == "--arch").and_then(|i| args.get(i + 1)) {
         let want = a.to_lowercase().replace(['-', ' '], "");
-        let want = match want.as_str() { "ppc" | "ppc32" => "powerpc".to_string(), "ppc64" => "powerpc64".to_string(), "arm" | "arm32" => "arm(32".to_string(), "thumb" | "thumb2" | "armthumb" => "armthumb".to_string(), "x64" | "amd64" => "x8664".to_string(), "i386" | "i686" => "x86".to_string(), "m68k" | "68k" | "m68000" => "motorola68000".to_string(), w => w.to_string() };
+        let want = match want.as_str() { "ppc" | "ppc32" => "powerpc".to_string(), "ppc64" => "powerpc64".to_string(), "arm" | "arm32" => "arm(32".to_string(), "thumb" | "thumb2" | "armthumb" => "armthumb".to_string(), "x64" | "amd64" => "x8664".to_string(), "i386" | "i686" => "x86".to_string(), "m68k" | "68k" | "m68000" => "motorola68000".to_string(), "m680x" | "m6809" | "6809" => "motorola6809".to_string(), "bpf" => "ebpf".to_string(), w => w.to_string() };
         let arch = loader::Arch::all().into_iter().find(|x| x.name().to_lowercase().replace([' ', '-'], "").starts_with(&want));
         let base = args.iter().position(|a| a == "--base").and_then(|i| args.get(i + 1)).and_then(|b| dialogs::parse_addr(b)).unwrap_or(0);
         if let Some(x) = arch {
@@ -93,7 +95,8 @@ fn cli(args: &[String]) -> bool {
     let patch = arg_of("--patch");
     let report = report || json_report || args.iter().any(|a| a == "--dbg-test") || script.is_some() || sig_apply || patch.is_some();
     let dec = args.iter().position(|a| a == "--decompile").and_then(|i| args.get(i + 1)).cloned();
-    if !report && dec.is_none() {
+    let disasm = arg_of("--disasm").and_then(|address| dialogs::parse_addr(&address));
+    if !report && dec.is_none() && disasm.is_none() {
         return false;
     }
     let bin = match loader::load(&file) {
@@ -103,6 +106,20 @@ fn cli(args: &[String]) -> bool {
             return true;
         }
     };
+    if let Some(mut address) = disasm {
+        let count = arg_of("--count").and_then(|value| value.parse::<usize>().ok()).unwrap_or(32).clamp(1, 4096);
+        for _ in 0..count {
+            let Some(instruction) = multiarch::one(&bin, address) else {
+                eprintln!("No instruction decoded at {address:X}");
+                break;
+            };
+            let bytes = instruction.bytes.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ");
+            println!("{address:08X}  {bytes:<24}  {} {}", instruction.mnemonic, instruction.ops);
+            let Some(next) = address.checked_add(instruction.len as u64) else { break; };
+            address = next;
+        }
+        return true;
+    }
     // Keep CLI reports aligned with the GUI: load saved annotations before
     // analysis so user-created functions, data definitions, prototypes, and
     // names all participate in the same analysis/decompiler pass.
@@ -357,7 +374,7 @@ fn cli(args: &[String]) -> bool {
                 "start": s.start,
                 "end": s.end(),
                 "size": s.size,
-                "file_bytes": s.data.len(),
+                "file_bytes": bin.segment_bytes(s).len(),
                 "executable": s.exec,
                 "writable": s.write,
                 "file_offset": s.file_offset,
@@ -384,6 +401,12 @@ fn cli(args: &[String]) -> bool {
                 "size": if *code == analysis::DEF_STRING { serde_json::Value::Null } else { serde_json::json!(code & 0x7f) },
                 "references": an.xrefs_to.get(address).map(|refs| refs.iter().map(|xref| xref.from).collect::<Vec<_>>()).unwrap_or_default(),
             })).collect::<Vec<_>>(),
+            "debug_global_data_types": bin.debug_data_types.iter().map(|(address, ty)| serde_json::json!({
+                "address": address,
+                "name": bin.data_symbols.iter().find(|(symbol_address, _)| symbol_address == address).map(|(_, name)| name),
+                "type": ty,
+            })).collect::<Vec<_>>(),
+            // Kept as an alias for clients written before the generic DWARF/BTF type import.
             "pdb_global_data_types": bin.debug_data_types.iter().map(|(address, ty)| serde_json::json!({
                 "address": address,
                 "name": bin.data_symbols.iter().find(|(symbol_address, _)| symbol_address == address).map(|(_, name)| name),
@@ -422,6 +445,17 @@ fn cli(args: &[String]) -> bool {
                 "name": signal.name,
                 "evidence": signal.evidence,
             })).collect::<Vec<_>>(),
+            "section_entropy": det.section_entropy.iter().map(|section| serde_json::json!({
+                "name": section.name,
+                "address": section.address,
+                "file_offset": section.file_offset,
+                "backed_bytes": section.backed_bytes,
+                "sample_bytes": section.sample_bytes,
+                "entropy": section.entropy,
+                "executable": section.executable,
+                "writable": section.writable,
+            })).collect::<Vec<_>>(),
+            "section_entropy_truncated": det.section_entropy_truncated,
             "strings": an.strings.len(),
             "imports": bin.imports.len(),
             "exports": bin.exports.len(),
@@ -445,6 +479,10 @@ fn cli(args: &[String]) -> bool {
         for g in &det.packers { println!("packer: {} ({:.0}%)", g.name, g.score * 100.0); }
         for (n, on) in &det.protections { println!("protection: {n} = {on}"); }
         println!("conv: {} | stripped {} | debug {} | entropy {:.2} | sha256 {}", det.conv.label(), det.stripped, det.has_debug_info, det.overall_entropy, det.sha256);
+        for section in &det.section_entropy {
+            println!("section entropy: {} at 0x{:X} = {:.2}/8 ({} of {} file-backed bytes; {}{})", section.name, section.address, section.entropy, section.sample_bytes, section.backed_bytes, if section.executable { "X" } else { "" }, if section.writable { "W" } else { "" });
+        }
+        if det.section_entropy_truncated { println!("section entropy: additional eligible sections omitted at the 128-section cap"); }
         if let Some(a) = &det.asar { println!("asar: {} files, {} js, {} bytes at {}", a.files, a.js_files, a.bytes, a.path.display()); if let Some(i) = args.iter().position(|x| x == "--extract") { if let Some(d) = args.get(i + 1) { println!("extracted {:?}", source::extract_asar(&a.path, std::path::Path::new(d))); } } }
         println!("main: {:?}", det.main.as_ref().map(|(a, h)| format!("{a:X} via {h}")));
         for c in &det.capabilities { println!("cap {}: {}", c.name, c.apis.join(", ")); }
@@ -480,6 +518,14 @@ fn cli(args: &[String]) -> bool {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "mcp") {
+        let path = args.get(1).map(String::as_str);
+        if let Err(error) = mcp::serve(path) {
+            eprintln!("Lens MCP server: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if args.first().is_some_and(|arg| arg == "--lens-native-attach-helper") {
         let pid = args.get(1).and_then(|value| value.parse::<libc::pid_t>().ok()).unwrap_or(-1);

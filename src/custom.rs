@@ -3,9 +3,9 @@
 use eframe::egui::{self, FontData, FontFamily, Key, Modifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 
 // ------------------------------------------------------------------ code size
@@ -185,6 +185,10 @@ pub struct Integration {
     /// Shell command. The question and the code are sent to it on standard input.
     /// {file}, {func} and {addr} are filled in.
     pub command: String,
+    /// Optional directory containing the built-in Claude Code or Codex CLI.
+    /// Stored separately so paths with spaces do not have to be interpolated into shell text.
+    #[serde(default)]
+    pub program_path: Option<String>,
     /// true: show what the command prints in the Assistant window. false: just start it (for opening other apps).
     #[serde(default = "yes")]
     pub capture: bool,
@@ -197,78 +201,447 @@ fn yes() -> bool {
 
 pub fn default_integrations() -> Vec<Integration> {
     vec![
-        Integration { name: "Claude Code".into(), command: "claude -p".into(), capture: true, enabled: true },
-        Integration { name: "Codex".into(), command: "codex exec".into(), capture: true, enabled: true },
-        Integration { name: "Open in Cursor".into(), command: "open -a Cursor {file}".into(), capture: false, enabled: false },
+        // The in-app chat sends the function pseudocode in its prompt, so the
+        // CLI does not need access to the user's files, shell, or MCP servers.
+        Integration { name: "Claude Code".into(), command: "claude -p --tools \"\" --strict-mcp-config --permission-mode dontAsk --output-format stream-json --verbose --include-partial-messages".into(), program_path: None, capture: true, enabled: true },
+        Integration { name: "Codex".into(), command: "codex exec --sandbox read-only --json -".into(), program_path: None, capture: true, enabled: true },
+        Integration { name: "Open in Cursor".into(), command: "open -a Cursor {file}".into(), program_path: None, capture: false, enabled: false },
     ]
+}
+
+/// Upgrade only untouched built-in command strings saved by older releases.
+pub fn upgrade_default_integration_commands(integrations: &mut [Integration]) {
+    for integration in integrations {
+        match integration.command.as_str() {
+            "claude -p" | "claude -p --tools \"\" --strict-mcp-config --permission-mode dontAsk" => integration.command = "claude -p --tools \"\" --strict-mcp-config --permission-mode dontAsk --output-format stream-json --verbose --include-partial-messages".into(),
+            "codex exec -" | "codex exec --sandbox read-only -" => integration.command = "codex exec --sandbox read-only --json -".into(),
+            _ => {}
+        }
+    }
 }
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn path_env() -> String {
+fn path_env(program_path: Option<&str>) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    let extra = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].iter().map(|s| s.to_string()).chain(
-        [".local/bin", ".claude/local", ".npm-global/bin", ".cargo/bin", "bin"].iter().map(|s| format!("{home}/{s}")),
-    );
     let cur = std::env::var("PATH").unwrap_or_default();
-    extra.chain(std::iter::once(cur)).collect::<Vec<_>>().join(":")
+    let selected_dir = program_path
+        .and_then(|path| std::path::Path::new(path).parent())
+        .filter(|dir| dir.is_dir())
+        .map(|dir| dir.to_string_lossy().into_owned());
+    let mut paths = selected_dir.into_iter().collect::<Vec<_>>();
+    paths.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].iter().map(|path| path.to_string()));
+    paths.extend([".local/bin", ".claude/local", ".npm-global/bin", ".cargo/bin", "bin"].iter().map(|path| format!("{home}/{path}")));
+    // macOS desktop launches do not inherit Terminal's PATH. Codex is often
+    // already installed inside ChatGPT.app, so add only its documented bundle
+    // locations instead of requiring a symlink or a manual executable pick.
+    #[cfg(target_os = "macos")]
+    for app_root in [format!("{home}/Applications"), "/Applications".into()] {
+        for suffix in [
+            "ChatGPT.app/Contents/Resources",
+            "ChatGPT.app/Contents/Resources/codex-cli/bin",
+            "Codex.app/Contents/Resources",
+            "Codex.app/Contents/Resources/codex-cli/bin",
+        ] {
+            let candidate = std::path::Path::new(&app_root).join(suffix);
+            if candidate.is_dir() {
+                paths.push(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    paths.push(cur);
+    paths.join(":")
 }
 
-fn command_for(tpl: &str, file: &str, func: &str, addr: &str) -> std::process::Command {
-    let cmd = tpl.replace("{file}", &shell_quote(file)).replace("{func}", &shell_quote(func)).replace("{addr}", addr);
+fn command_for(tpl: &str, file: &str, func: &str, addr: &str, program_path: Option<&str>) -> std::process::Command {
+    let command = tpl.replace("{file}", &shell_quote(file)).replace("{func}", &shell_quote(func)).replace("{addr}", addr);
+    let path = path_env(program_path);
+    // Login shell startup files can replace PATH. Reapply Lens' resolved PATH
+    // after startup so a user-selected CLI remains reachable reliably.
+    let cmd = format!("export PATH={}; {command}", shell_quote(&path));
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let mut c = std::process::Command::new(shell);
-    c.args(["-l", "-c", &cmd]).env("PATH", path_env());
+    c.args(["-l", "-c", &cmd]).env("PATH", path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
     c
 }
 
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn output_with_timeout(command: &mut std::process::Command, timeout: std::time::Duration) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let stdout = child.stdout.take().ok_or("could not capture command output")?;
+    let stderr = child.stderr.take().ok_or("could not capture command errors")?;
+    // Probe output is diagnostic only. Keep draining both pipes to avoid
+    // blocking the child, while bounding memory if a CLI emits unexpected data.
+    let stdout_reader = std::thread::spawn(move || read_bounded(stdout).0);
+    let stderr_reader = std::thread::spawn(move || read_bounded(stderr).0);
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(40)),
+            Ok(None) => {
+                kill_process_group(&mut child);
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err("timed out".into());
+            }
+            Err(error) => {
+                kill_process_group(&mut child);
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(error.to_string());
+            }
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_reader.join().unwrap_or_default(),
+        stderr: stderr_reader.join().unwrap_or_default(),
+    })
+}
+
+const ASSISTANT_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+fn read_bounded<R: Read>(mut reader: R) -> (Vec<u8>, bool) {
+    let mut output = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let keep = count.min(ASSISTANT_OUTPUT_LIMIT.saturating_sub(output.len()));
+                output.extend_from_slice(&chunk[..keep]);
+                truncated |= keep < count;
+            }
+        }
+    }
+    (output, truncated)
+}
+
+#[derive(Clone, Copy)]
+enum StreamMode {
+    Claude,
+    Codex,
+}
+
+const STREAM_TRUNCATION_NOTICE: &str = "\n\n[Response truncated at 1 MiB by Lens.]";
+
+fn append_stream_text(target: &mut String, text: &str) -> usize {
+    let remaining = ASSISTANT_OUTPUT_LIMIT.saturating_sub(target.len());
+    if text.len() <= remaining {
+        target.push_str(text);
+        return text.len();
+    }
+    let mut end = remaining.min(text.len());
+    while !text.is_char_boundary(end) { end -= 1; }
+    target.push_str(&text[..end]);
+    end
+}
+
+fn cap_stream_text(text: &str) -> (String, bool) {
+    if text.len() <= ASSISTANT_OUTPUT_LIMIT { return (text.to_string(), false); }
+    let limit = ASSISTANT_OUTPUT_LIMIT.saturating_sub(STREAM_TRUNCATION_NOTICE.len());
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) { end -= 1; }
+    let mut capped = text[..end].to_string();
+    capped.push_str(STREAM_TRUNCATION_NOTICE);
+    (capped, true)
+}
+
+fn stream_truncation_notice(text: &str) -> String {
+    let limit = ASSISTANT_OUTPUT_LIMIT.saturating_sub(STREAM_TRUNCATION_NOTICE.len());
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) { end -= 1; }
+    let mut capped = text[..end].to_string();
+    capped.push_str(STREAM_TRUNCATION_NOTICE);
+    capped
+}
+
+fn stream_event(line: &[u8], mode: StreamMode) -> Option<AssistantUpdate> {
+    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    match mode {
+        StreamMode::Claude => {
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("stream_event") {
+                let event = value.get("event")?;
+                if event.get("delta")?.get("type")?.as_str()? == "text_delta" {
+                    return Some(AssistantUpdate {
+                        replace: false,
+                        text: event.get("delta")?.get("text")?.as_str()?.to_string(),
+                    });
+                }
+            }
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("result") {
+                return value.get("result").and_then(serde_json::Value::as_str).map(|text| AssistantUpdate {
+                    replace: true,
+                    text: text.to_string(),
+                });
+            }
+            None
+        }
+        StreamMode::Codex => {
+            let item = value.get("item")?;
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("item.completed")
+                && item.get("type").and_then(serde_json::Value::as_str) == Some("agent_message")
+            {
+                return item.get("text").and_then(serde_json::Value::as_str).map(|text| AssistantUpdate {
+                    replace: true,
+                    text: text.to_string(),
+                });
+            }
+            None
+        }
+    }
+}
+
+fn read_assistant_stdout<R: Read>(mut reader: R, mode: Option<StreamMode>, updates: std::sync::mpsc::Sender<AssistantUpdate>) -> (Vec<u8>, bool, Option<String>) {
+    let mut output = Vec::new();
+    let mut truncated = false;
+    let mut line = Vec::new();
+    let mut streamed_text: Option<String> = None;
+    let mut visible_text = String::new();
+    let mut pending_delta = String::new();
+    let mut stream_truncated = false;
+    let mut last_update = std::time::Instant::now();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let count = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let keep = count.min(ASSISTANT_OUTPUT_LIMIT.saturating_sub(output.len()));
+        output.extend_from_slice(&chunk[..keep]);
+        truncated |= keep < count;
+        let Some(mode) = mode else { continue };
+        for &byte in &chunk[..count] {
+            if line.len() < ASSISTANT_OUTPUT_LIMIT { line.push(byte); }
+            if byte != b'\n' { continue; }
+            if let Some(update) = stream_event(&line, mode) {
+                if update.replace {
+                    let (text, truncated) = cap_stream_text(&update.text);
+                    visible_text = text.clone();
+                    stream_truncated |= truncated;
+                    streamed_text = Some(text.clone());
+                    pending_delta.clear();
+                    let _ = updates.send(AssistantUpdate { replace: true, text });
+                } else {
+                    let accepted = append_stream_text(&mut visible_text, &update.text);
+                    stream_truncated |= accepted < update.text.len();
+                    pending_delta.push_str(&update.text[..accepted]);
+                    if pending_delta.len() >= 128 || last_update.elapsed() >= std::time::Duration::from_millis(80) {
+                        let text = std::mem::take(&mut pending_delta);
+                        let _ = updates.send(AssistantUpdate { replace: false, text });
+                        last_update = std::time::Instant::now();
+                    }
+                }
+            }
+            line.clear();
+        }
+    }
+    if let Some(mode) = mode {
+        if !line.is_empty() {
+            if let Some(update) = stream_event(&line, mode) {
+                if update.replace {
+                    let (text, truncated) = cap_stream_text(&update.text);
+                    visible_text = text.clone();
+                    stream_truncated |= truncated;
+                    streamed_text = Some(text.clone());
+                    pending_delta.clear();
+                    let _ = updates.send(AssistantUpdate { replace: true, text });
+                } else {
+                    let accepted = append_stream_text(&mut visible_text, &update.text);
+                    stream_truncated |= accepted < update.text.len();
+                    pending_delta.push_str(&update.text[..accepted]);
+                }
+            }
+        }
+        if !pending_delta.is_empty() {
+            let text = std::mem::take(&mut pending_delta);
+            let _ = updates.send(AssistantUpdate { replace: false, text });
+        }
+        if stream_truncated {
+            if !visible_text.ends_with(STREAM_TRUNCATION_NOTICE) {
+                visible_text = stream_truncation_notice(&visible_text);
+            }
+            streamed_text = Some(visible_text.clone());
+            let _ = updates.send(AssistantUpdate { replace: true, text: visible_text.clone() });
+        }
+        if streamed_text.is_none() && !visible_text.is_empty() {
+            streamed_text = Some(visible_text);
+        }
+    }
+    (output, truncated, streamed_text)
+}
+
 /// Runs the integration on a background thread. The result is the text it printed.
+#[cfg(test)]
 pub fn run(it: &Integration, stdin_text: String, file: &str, func: &str, addr: &str) -> Receiver<Result<String, String>> {
+    spawn_assistant(it, stdin_text, file, func, addr, None).0
+}
+
+pub struct AssistantRun {
+    pub result: Receiver<Result<String, String>>,
+    pub updates: Receiver<AssistantUpdate>,
+    cancel: SyncSender<()>,
+    stopping: Arc<AtomicBool>,
+}
+
+pub struct AssistantUpdate {
+    pub replace: bool,
+    pub text: String,
+}
+
+impl AssistantRun {
+    pub fn stop(&self) {
+        if !self.stopping.swap(true, Ordering::Relaxed) {
+            let _ = self.cancel.try_send(());
+        }
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for AssistantRun {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn run_cancellable(it: &Integration, stdin_text: String, file: &str, func: &str, addr: &str) -> AssistantRun {
+    let (cancel, cancel_rx) = sync_channel(1);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let (result, updates) = spawn_assistant(it, stdin_text, file, func, addr, Some((cancel_rx, stopping.clone())));
+    AssistantRun { result, updates, cancel, stopping }
+}
+
+fn spawn_assistant(
+    it: &Integration,
+    stdin_text: String,
+    file: &str,
+    func: &str,
+    addr: &str,
+    cancellation: Option<(Receiver<()>, Arc<AtomicBool>)>,
+) -> (Receiver<Result<String, String>>, Receiver<AssistantUpdate>) {
     let (tx, rx) = channel();
-    let mut c = command_for(&it.command, file, func, addr);
+    let (update_tx, update_rx) = channel();
+    let mut c = command_for(&it.command, file, func, addr, it.program_path.as_deref());
     let capture = it.capture;
     let name = it.name.clone();
+    let stream_mode = if it.command.trim_start().starts_with("claude ") { Some(StreamMode::Claude) }
+        else if it.command.trim_start().starts_with("codex ") { Some(StreamMode::Codex) }
+        else { None };
     std::thread::spawn(move || {
-        c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        c.stdin(if capture { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+            .stdout(if capture { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+            .stderr(if capture { std::process::Stdio::piped() } else { std::process::Stdio::null() });
         let child = c.spawn();
         let r = match child {
             Err(e) => Err(format!("Couldn't start {name}: {e}")),
             Ok(mut ch) => {
-                if let Some(mut si) = ch.stdin.take() {
-                    let _ = si.write_all(stdin_text.as_bytes());
-                }
                 if !capture {
-                    // detach: apps like `open` return at once
+                    // Apps like `open` return at once; no pipes are left for them to fill.
                     match ch.wait() {
                         Ok(s) if s.success() => Ok(format!("{name} started.")),
                         Ok(s) => Err(format!("{name} exited with {s}")),
                         Err(e) => Err(e.to_string()),
                     }
                 } else {
-                    match ch.wait_with_output() {
-                        Ok(o) => {
-                            let out = String::from_utf8_lossy(&o.stdout).to_string();
-                            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                            if o.status.success() && !out.trim().is_empty() {
-                                Ok(out)
-                            } else if o.status.success() {
-                                Err(format!("{name} printed nothing. {err}"))
-                            } else if err.contains("not found") || o.status.code() == Some(127) {
-                                Err(format!("{name} isn't installed, or isn't on your PATH.\n\n{err}"))
-                            } else {
-                                Err(format!("{name} failed ({}).\n\n{err}", o.status))
+                    // Write on a separate thread while wait_with_output drains both
+                    // output pipes. A CLI may start emitting before it has consumed
+                    // all of a large function prompt; doing these in sequence can
+                    // deadlock once either OS pipe fills.
+                    let stdout_reader = ch.stdout.take().map(|stdout| {
+                        let updates = update_tx.clone();
+                        std::thread::spawn(move || read_assistant_stdout(stdout, stream_mode, updates))
+                    });
+                    let stderr_reader = ch.stderr.take().map(|stderr| std::thread::spawn(move || read_bounded(stderr)));
+                    let writer = ch.stdin.take().map(|mut si| {
+                        std::thread::spawn(move || si.write_all(stdin_text.as_bytes()))
+                    });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+                    let status = loop {
+                        if let Some((cancel, stopping)) = &cancellation {
+                            if cancel.try_recv().is_ok() {
+                                stopping.store(true, Ordering::Relaxed);
+                                kill_process_group(&mut ch);
+                                break Err("Assistant request stopped.".to_string());
                             }
                         }
-                        Err(e) => Err(e.to_string()),
+                        match ch.try_wait() {
+                            Ok(Some(status)) => break Ok(status),
+                            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+                            Ok(None) => {
+                                kill_process_group(&mut ch);
+                                break Err("Assistant request timed out after 10 minutes.".to_string());
+                            }
+                            Err(error) => {
+                                kill_process_group(&mut ch);
+                                break Err(error.to_string());
+                            }
+                        }
+                    };
+                    if let Some(writer) = writer {
+                        let _ = writer.join();
+                    }
+                    let stdout = stdout_reader.and_then(|reader| reader.join().ok());
+                    let stderr = stderr_reader.and_then(|reader| reader.join().ok());
+                    match (status, stdout, stderr) {
+                        (Ok(status), Some((stdout, stdout_truncated, streamed_text)), Some((stderr, _))) => {
+                            let was_streamed = streamed_text.is_some();
+                            let mut out = streamed_text.unwrap_or_else(|| String::from_utf8_lossy(&stdout).to_string());
+                            if stdout_truncated && !was_streamed { out.push_str("\n\n[Response truncated at 1 MiB by Lens.]" ); }
+                            let err = String::from_utf8_lossy(&stderr).trim().to_string();
+                            if status.success() && !out.trim().is_empty() {
+                                Ok(out)
+                            } else if status.success() {
+                                Err(format!("{name} printed nothing. {err}"))
+                            } else if err.contains("not found") || status.code() == Some(127) {
+                                Err(format!("{name} isn't installed, or isn't on your PATH.\n\n{err}"))
+                            } else {
+                                let details = match (out.trim(), err.as_str()) {
+                                    ("", "") => String::new(),
+                                    ("", stderr) => stderr.to_string(),
+                                    (stdout, "") => stdout.to_string(),
+                                    (stdout, stderr) => format!("{stdout}\n\n{stderr}"),
+                                };
+                                Err(format!("{name} failed ({status}).\n\n{details}"))
+                            }
+                        }
+                        (Err(error), _, _) => Err(error),
+                        _ => Err(format!("{name} output could not be collected.")),
                     }
                 }
             }
         };
         let _ = tx.send(r);
     });
-    rx
+    (rx, update_rx)
+}
+
+fn claude_logged_in(output: &[u8]) -> Option<bool> {
+    serde_json::from_slice::<serde_json::Value>(output).ok()
+        .and_then(|value| value.get("loggedIn").and_then(serde_json::Value::as_bool))
 }
 
 /// Is the first word of the command available? Used by the "Test" button.
@@ -277,9 +650,128 @@ pub fn test(it: &Integration) -> String {
     if first.is_empty() {
         return "The command is empty.".into();
     }
-    let mut c = command_for(&format!("command -v {}", shell_quote(first)), "", "", "");
-    match c.output() {
-        Ok(o) if o.status.success() => format!("Found: {}", String::from_utf8_lossy(&o.stdout).trim()),
-        _ => format!("'{first}' was not found. Install it, or give the full path."),
+    let executable = std::path::Path::new(first).file_name().and_then(|name| name.to_str()).unwrap_or(first);
+    let mut lookup = command_for(&format!("command -v {}", shell_quote(first)), "", "", "", it.program_path.as_deref());
+    let path = match output_with_timeout(&mut lookup, std::time::Duration::from_secs(3)) {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Err(_) => return "The command lookup timed out. Check the configured shell and try again.".into(),
+        _ => return format!("'{first}' was not found. Install it, or give the full path."),
+    };
+    let status = match executable {
+        "claude" => {
+            let mut probe = command_for(&format!("exec {} auth status --json", shell_quote(first)), "", "", "", it.program_path.as_deref());
+            match output_with_timeout(&mut probe, std::time::Duration::from_secs(8)) {
+                Ok(output) if output.status.success() => match claude_logged_in(&output.stdout) {
+                    Some(true) => "Signed in".to_string(),
+                    Some(false) => "Not signed in. Run `claude auth login`, then test again.".to_string(),
+                    None => "Found, but Lens could not read the sign-in status. Run `claude auth status` in Terminal.".to_string(),
+                },
+                Err(error) if error == "timed out" => "Found, but the sign-in check timed out. Run `claude auth status` in Terminal.".to_string(),
+                _ => "Found, but the sign-in check failed. Run `claude auth status` in Terminal.".to_string(),
+            }
+        }
+        "codex" => {
+            let mut probe = command_for(&format!("exec {} login status", shell_quote(first)), "", "", "", it.program_path.as_deref());
+            match output_with_timeout(&mut probe, std::time::Duration::from_secs(8)) {
+                Ok(output) if output.status.success() => "Signed in".to_string(),
+                Err(error) if error == "timed out" => "Found, but the sign-in check timed out. Run `codex login status` in Terminal.".to_string(),
+                _ => "Not signed in. Run `codex login`, then test again.".to_string(),
+            }
+        }
+        _ => "Available".to_string(),
+    };
+    match status.as_str() {
+        "Signed in" => format!("Found: {path} — signed in"),
+        "Available" => format!("Found: {path}"),
+        _ => format!("Found: {path} — {status}"),
+    }
+}
+
+/// Send a short, explicit connection prompt through a signed-in local coding CLI.
+/// This may use the user's account quota; the Settings UI exposes it separately
+/// from the credential-only check above.
+pub fn test_connection(it: &Integration) -> String {
+    let first = it.command.split_whitespace().next().unwrap_or("");
+    let executable = std::path::Path::new(first).file_name().and_then(|name| name.to_str()).unwrap_or(first);
+    let template = match executable {
+        "claude" => "claude -p --tools \"\" --strict-mcp-config --permission-mode dontAsk --output-format json {prompt}",
+        // The probe runs in a fresh temporary directory, so Codex must be
+        // allowed to start without a Git checkout. Keep its file sandbox
+        // read-only even though the prompt itself does not request tools.
+        "codex" => "codex exec --skip-git-repo-check --sandbox read-only --json {prompt}",
+        _ => return "Live response checks are available for Claude Code and Codex.".into(),
+    };
+    let readiness = test(it);
+    if !readiness.ends_with("— signed in") {
+        return readiness;
+    }
+    let prompt = shell_quote("Reply with exactly: Lens AI connection works.");
+    let command = template.replace("{prompt}", &prompt);
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos()).unwrap_or_default();
+    let working_dir = std::env::temp_dir().join(format!("lens-ai-check-{}-{nonce}", std::process::id()));
+    if let Err(error) = std::fs::create_dir(&working_dir) {
+        return format!("Couldn't prepare an isolated folder for the live check: {error}");
+    }
+    // Keep the probe away from the user's current project so project-local
+    // instructions or files cannot turn a connection check into other work.
+    let command = format!("cd {} && {command}", shell_quote(&working_dir.to_string_lossy()));
+    let mut probe = command_for(&command, "", "", "", it.program_path.as_deref());
+    let result = output_with_timeout(&mut probe, std::time::Duration::from_secs(90));
+    let _ = std::fs::remove_dir(&working_dir);
+    match result {
+        Ok(output) if output.status.success() && !output.stdout.iter().all(u8::is_ascii_whitespace) => {
+            "Connected — the assistant returned a reply.".into()
+        }
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let details = match (stdout.is_empty(), stderr.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => stderr,
+                (false, true) => stdout,
+                (false, false) => format!("{stdout}\n\n{stderr}"),
+            };
+            if output.status.success() {
+                format!("Sign-in works, but the assistant returned no reply.\n\n{details}")
+            } else {
+                format!("The live assistant request failed ({}).\n\n{details}", output.status)
+            }
+        }
+        Err(error) if error == "timed out" => "The live assistant request timed out after 90 seconds.".into(),
+        Err(error) => format!("Couldn't run the live assistant request: {error}"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{claude_logged_in, run, Integration};
+    use std::time::Duration;
+
+    #[test]
+    fn assistant_output_is_drained_while_prompt_is_written() {
+        let integration = Integration {
+            name: "pipe regression".into(),
+            command: "awk 'BEGIN { for (i = 0; i < 131072; i++) printf \"x\"; fflush() } { total += length($0) } END { print total }'".into(),
+            program_path: None,
+            capture: true,
+            enabled: true,
+        };
+        let prompt = "p".repeat(256 * 1024);
+        let result = run(&integration, prompt, "", "", "")
+            .recv_timeout(Duration::from_secs(5))
+            .expect("assistant process must not stall on full stdout and stdin pipes")
+            .expect("fixture process should succeed");
+        assert!(result.trim_end().ends_with("262144"), "unexpected captured output suffix: {}", &result[result.len().saturating_sub(32)..]);
+    }
+
+    #[test]
+    fn claude_auth_status_requires_a_true_login_flag() {
+        let logged_in = br#"{"loggedIn":true,"email":"private@example.test"}"#;
+        let logged_out = br#"{"loggedIn":false,"email":"private@example.test"}"#;
+        let malformed = br#"not json"#;
+        assert_eq!(claude_logged_in(logged_in), Some(true));
+        assert_eq!(claude_logged_in(logged_out), Some(false));
+        assert_eq!(claude_logged_in(malformed), None);
     }
 }

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lens 0.6.561 — Fourier</title><link rel="stylesheet" href="style.css"></head><body><header class="bar"><div class="wrap"><a class="mark" href="./"><img src="logo.svg" alt="">Lens</a><nav><a href="docs.html">Documentation</a><a href="releases.html">Release archive</a><a class="btn sm" href="https://github.com/ker0s3ner/Lens/releases/latest">Download</a></nav></div></header>
+<main><div class="wrap docs"><article style="grid-column:1 / -1"><p class="eyebrow">Lens release candidate</p><h1>0.6.561 — Fourier</h1><p class="lead">Typed Windows access-token analysis and dynamic privilege behavior triage.</p><p>Windows access-token and privilege APIs now have typed signatures for pseudocode and watched-call argument inspection. Static triage surfaces token security imports, and dynamic traces categorize observed token calls and correlate token-state changes followed by process creation. These are capability and timing clues; they do not prove privilege elevation, successful token changes, or causation.</p><ul>
+<li>Type <code>OpenProcessToken</code> and <code>OpenThreadToken</code> handle, access-mask, and output arguments.</li>
+<li>Type <code>GetTokenInformation</code> input class, output buffer, byte size, and returned length.</li>
+<li>Type <code>SetTokenInformation</code> input class, structure pointer, and size.</li>
+<li>Type <code>AdjustTokenPrivileges</code> state, previous-state, and length arguments.</li>
+<li>Type <code>AdjustTokenGroups</code> state, previous-state, and length arguments.</li>
+<li>Type ANSI and wide <code>LookupPrivilegeValueA/W</code> system and privilege-name pointers.</li>
+<li>Type ANSI and wide <code>LookupPrivilegeNameA/W</code> LUID and output-name buffers.</li>
+<li>Type ANSI and wide <code>LookupPrivilegeDisplayNameA/W</code> name, display buffer, size, and language output.</li>
+<li>Type <code>CheckTokenMembership</code> SID and membership output.</li>
+<li>Type <code>CheckTokenMembershipEx</code> flags and membership output.</li>
+<li>Type <code>CreateRestrictedToken</code> SID and privilege array inputs plus returned token handle.</li>
+<li>Type <code>DuplicateToken</code> impersonation level and returned token handle.</li>
+<li>Type <code>DuplicateTokenEx</code> access, security attributes, impersonation level, token type, and returned handle.</li>
+<li>Type <code>ImpersonateLoggedOnUser</code> and its token handle.</li>
+<li>Type <code>ImpersonateSelf</code> and its impersonation level.</li>
+<li>Type <code>RevertToSelf</code> and its Boolean result.</li>
+<li>Type <code>SetThreadToken</code> optional thread pointer and token handle.</li>
+<li>Type <code>CreateProcessAsUserA/W</code> and <code>CreateProcessWithTokenW</code> token, command, environment, startup, and process-information arguments.</li>
+<li>Type native <code>Nt/ZwOpenProcessToken</code> output token, process, and access arguments.</li>
+<li>Type native <code>Nt/ZwOpenThreadToken</code> thread, access, self-open flag, and output token.</li>
+<li>Type native <code>Nt/ZwQueryInformationToken</code> information class, output buffer, and lengths.</li>
+<li>Type native <code>Nt/ZwSetInformationToken</code> information class, input structure, and size.</li>
+<li>Type native <code>Nt/ZwAdjustPrivilegesToken</code> privilege state, previous-state buffer, and lengths.</li>
+<li>Type native <code>Nt/ZwDuplicateToken</code> output handle, access, object attributes, and token mode.</li>
+<li>Type native <code>Nt/ZwImpersonateThread</code> thread handles and security-quality-of-service pointer.</li>
+<li>Add a dedicated static capability group for Win32 and native token and privilege imports.</li>
+<li>Show an explainable token-operation triage signal while acknowledging legitimate security-tool use.</li>
+<li>Categorize observed token APIs under a dedicated debugger trace category.</li>
+<li>Highlight bounded token-state-change → process-creation sequences in dynamic trace review.</li>
+<li>Retain ordered API names, steps, and call-site addresses for the sequence and JSON export.</li>
+<li>Bound correlation to 32 intervening API calls and 256 trace steps.</li>
+<li>Keep sequence matching explicitly heuristic; timing does not prove a shared security context or causal relationship.</li>
+</ul><p class="note">GitHub Actions run <a href="https://github.com/ker0s3ner/Lens/actions/runs/46321607022">46321607022 passed unit, smoke, golden-analysis, and Apple Silicon packaging</a>; release publication was skipped because draft PR #26 is not merged. No local build or installation was performed. The source-based weighted estimate through 0.6.561 is 50.3% (approximate 46.8–53.8% uncertainty); this is feature coverage, not runtime equivalence.</p></article></div></main></body></html>

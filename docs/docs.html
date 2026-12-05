@@ -17,11 +17,11 @@
 <h5>Reading code</h5><a href="#views">Views</a><a href="#navigate">Navigate and annotate</a><a href="#search">Search</a><a href="#shortcuts">Keyboard shortcuts</a>
 <h5>Tools</h5><a href="#hex">Hex to code</a><a href="#patch">Patching</a><a href="#types">Structs</a><a href="#protos">Prototypes and constants</a><a href="#analysis">Analysis extras</a><a href="#sigs">Signatures</a><a href="#debug">Debugger</a><a href="#script">Scripting and plugins</a>
 <h5>Customise</h5><a href="#custom">Fonts, keys, assistants</a><a href="#menus">Menu bar</a>
-<h5>Reference</h5><a href="#formats">Supported formats</a><a href="#cli">Command line</a><a href="#settings">Settings and data</a><a href="#limits">Limitations</a><a href="#build">Building and releasing</a>
+<h5>Reference</h5><a href="#formats">Supported formats</a><a href="#cli">Command line</a><a href="#settings">Settings and data</a><a href="#limits">Limitations</a><a href="#build">Building and releasing</a><a href="https://github.com/ker0s3ner/Lens/blob/main/docs/architecture.md">Architecture</a><a href="https://github.com/ker0s3ner/Lens/blob/main/docs/release-process.md">Release process</a>
 </aside>
 <article>
 <h1>Documentation</h1>
-<p>Lens is a disassembler, decompiler and debugger for macOS. This page covers everything in the app.</p>
+<p>Lens is a disassembler, decompiler, and debugger for native programs. The current downloadable package targets Apple Silicon macOS. Analysis and debugger support vary by operating system, file format, and processor.</p>
 
 <h2 id="install">Install</h2>
 <ol><li>Download <code>Lens-macos-arm64.zip</code> from the <a href="https://github.com/ker0s3ner/Lens/releases/latest">latest release</a>.</li>
@@ -32,12 +32,14 @@
 <h2 id="open">Open a program</h2>
 <p>Drop a file onto the window, use <strong>Open a program</strong>, or press <kbd>Cmd</kbd>+<kbd>O</kbd>. Lens detects the compiler, language, packer and calling convention by itself. Universal Mach-O files ask which slice to read. Recent files appear on the start screen.</p>
 
-<h2 id="updates">Updates</h2>
-<p>Lens checks GitHub for a newer release when it starts (turn this off in Settings). You can also choose <strong>Tools &gt; Check for updates</strong>.</p>
+<h2 id="updates">Updates and release notes</h2>
+<p>Lens checks GitHub for a newer release when it starts if automatic checks are enabled. You can also choose <strong>Tools &gt; Check for updates</strong>.</p>
+<p>The first time a version starts, a centered overlay lists what is <strong>New</strong>, <strong>Fixed</strong>, and <strong>Removed</strong>. Lens remembers the dismissed version in <code>prefs.json</code>, so each version appears once. Choose <strong>Help &gt; What’s New</strong> to open the current notes again. Every release note entry must keep all three sections, including an explicit empty-state item.</p>
 <ul><li><strong>Up to date:</strong> a small card says so and fades away after a few seconds.</li>
 <li><strong>Update available:</strong> a card shows the version and what changed. Choose <strong>Download and install</strong>, or <strong>Later</strong> (a button stays in the toolbar).</li>
 <li><strong>Downloading:</strong> the card shows a progress bar with the percentage, then unpacks and verifies the signature.</li>
-<li><strong>Restarting:</strong> Lens swaps in the new version and reopens itself. Your notes, names and patches are kept.</li></ul>
+<li><strong>Restarting:</strong> Lens swaps in the new version and reopens itself. Your notes, names, settings, and patches are kept.</li></ul>
+<p>Release sections come from <code>RELEASE_NOTES.md</code>. The same versioned entry supplies the GitHub release body, first-launch overlay, and GitHub Pages archive.</p>
 
 <h2 id="views">Views</h2>
 <table><tr><th>View</th><th>What it shows</th></tr>
@@ -84,18 +86,18 @@
 <p><strong>Analysis &gt; Function Prototypes</strong> holds about 190 built-in C signatures (libc, POSIX, sockets, threads, parts of Win32 and macOS) and lets you add your own, such as <code>int check_license(const char *key, int len);</code>. The pseudocode uses them in four ways: a call gets exactly the right number of arguments, a function marked <code>noreturn</code> ends its code path, the result of a call gets its declared type (<code>char *v5;</code>), and a function that has a prototype is printed with your types and parameter names.</p>
 <p>Magic numbers in arguments are also named for the program's operating system: <code>open(path, 0x602)</code> reads <code>open(path, O_RDWR | O_CREAT | O_TRUNC)</code>, and short strings such as <code>"r"</code> are shown where a <code>char *</code> is expected. Constant names exist for open, mmap, lseek, socket, signals and the main Win32 memory and file calls.</p>
 
-<h2 id="analysis">Analysis extras</h2>
+<h2 id="analysis">Analysis and malware triage</h2>
 <p><strong>Rename variables</strong> by double-clicking one in the pseudocode; the name is remembered for that function. <strong>Switch tables</strong> are recovered across x86, ARM/Thumb, ARM64, RISC-V, MIPS and PowerPC common patterns: each case becomes an edge in the graph and a <code>case N:</code> line in a <code>switch</code> in the pseudocode. <strong>Vtable/RTTI discovery</strong> recognizes conservative executable-pointer runs and common Itanium headers. <strong>Function starts</strong> are read from Mach-O function-start tables, ELF <code>.eh_frame</code> and PE <code>.pdata</code>, so stripped programs lose fewer functions. <strong>Crypto constants</strong> (AES, SHA-1/256/512, MD5, CRC-32, Blowfish, ChaCha, Base64 and others) are found in the bytes and listed under <em>Lists &gt; Crypto</em> and in the overview. <strong>Lists</strong> shows functions, names, imports, exports, entry points, strings, sections, crypto findings and bookmarks. <strong>Compare programs</strong> diffs two versions by function. <strong>Import</strong> reads names and notes from Lens JSON, IDA <code>.idc</code> or Ghidra <code>.py</code> scripts, and <strong>Export</strong> writes IDC, Ghidra, JSON, map, listing (<code>.asm</code>) and Graphviz call-graph files. Edit &gt; Undo and Redo (Cmd+Z, Cmd+Shift+Z) cover names, notes, bookmarks, structs, functions and prototypes.</p>
 
 <h2 id="sigs">Signatures</h2>
 <p><strong>Learn signatures from a file</strong> asks you to pick an unstripped program or library, then records the first instructions of every named function in it (addresses are masked out, so relocated copies still match) and saves them to your signature folder. <strong>Recognise library functions</strong> then names matching functions in any other program, which is how stripped binaries get their library calls back. Ambiguous matches are dropped rather than guessed.</p>
 <div class="note">No signature library ships with Lens yet. Learn from an unstripped build of a library to create your own.</div>
 
-<h2 id="debug">Debugger</h2>
-<p><strong>Tools &gt; Debugger</strong> runs the program under <code>lldb</code> (included with the Xcode command line tools). Tick the confirmation box first: the debugger really runs the program.</p>
+<h2 id="debug">Debugger and dynamic traces</h2>
+<p><strong>Tools &gt; Debugger</strong> launches supported programs under LLDB or connects to supported existing processes on Linux and macOS. Confirm before launch: the debugger executes the selected program. Availability depends on the operating system and target.</p>
 <ul><li>Set breakpoints with <kbd>F2</kbd>; they show as red dots in the listing.</li>
 <li>Run, continue, step into, step over, pause and stop. The current instruction is highlighted and the registers update at every stop.</li>
-<li>Addresses are translated between the file and the running (slid) process automatically.</li></ul>
+<li>Addresses are translated between the file and the running (slid) process automatically.</li><li>Review watched API calls with arguments, observed results, trace positions, and bounded captured context.</li><li>Set aligned 1, 2, 4, or 8-byte memory read/write watchpoints where the platform supports them.</li><li>Dynamic behavior sequences retain the observed API order and trace locations. They do not prove shared object identity, successful calls, or malicious intent.</li></ul>
 <div class="note warn">Apple-protected system binaries cannot be debugged (SIP), and the program's own stdin is not connected.</div>
 
 <h2 id="script">Scripting and plugins</h2>
@@ -125,10 +127,10 @@ log("done: " + functions().len() + " functions");</code></pre>
 
 <h2 id="formats">Supported formats</h2>
 <table><tr><th>Kind</th><th>Details</th></tr>
-<tr><td>Executables</td><td>PE (.exe, .dll), ELF, Mach-O including universal binaries and .app bundles (arm64 chained-fixup imports are resolved)</td></tr>
-<tr><td>CPUs</td><td>x86, x86-64, ARM64, ARM, RISC-V (32/64), MIPS, PowerPC</td></tr>
+<tr><td>Executables</td><td>PE (.exe, .dll), ELF including initial eBPF support, and Mach-O including universal binaries and .app bundles; supported chained-fixup imports are resolved</td></tr>
+<tr><td>CPUs</td><td>x86, x86-64, ARM64, ARM, RISC-V (32/64), MIPS, PowerPC, Motorola 68000, Motorola 6809 (raw code), SPARC V8/V9, IBM SystemZ 64</td></tr>
 <tr><td>Raw code</td><td>Hex text, .bin, Intel HEX, Motorola S-record (via Hex to Code)</td></tr>
-<tr><td>Pseudocode</td><td>Full on x86; integer core on ARM64, ARM, RISC-V, MIPS and PowerPC, with unknown instructions shown as <code>__mnemonic(...)</code></td></tr></table>
+<tr><td>Pseudocode</td><td>Coverage varies by processor and instruction family. x86/x64 has the broadest coverage; ARM/Thumb, AArch64, RISC-V, MIPS, PowerPC, Motorola 68000, SPARC, SystemZ, and eBPF support selected instruction and ABI semantics. Motorola 6809 currently provides raw-code decoding and common control-flow classification only. Unknown operations remain visible as explicit intrinsics or unsupported instructions.</td></tr></table>
 
 <h2 id="cli">Command line</h2>
 <pre><code>Lens.app/Contents/MacOS/Lens [file] [options]
@@ -146,33 +148,37 @@ log("done: " + functions().len() + " functions");</code></pre>
 <p>Open Settings with <kbd>Cmd</kbd>+<kbd>,</kbd>. It has five tabs.</p>
 <ul><li><strong>Fonts.</strong> Pick the code size, a code font and an interface font from the ones installed on your Mac, or point Lens at any <code>.ttf</code> or <code>.otf</code> file. The code font should be monospaced.</li>
 <li><strong>Keys.</strong> Every shortcut in the list can be changed. Click Change, press the keys, done. Lens refuses a combination that another action already uses. Reset puts one back, Reset all puts everything back.</li>
-<li><strong>Assistants.</strong> Lens can hand the function under the cursor to another tool. Claude Code (<code>claude -p</code>) and Codex (<code>codex exec</code>) are set up for you, and you can add any command. Lens sends your question and the decompiled function to the command on standard input and shows what it prints in the Assistant window (<kbd>Cmd</kbd>+<kbd>L</kbd>). <code>{file}</code>, <code>{func}</code> and <code>{addr}</code> are filled in, so <code>open -a Cursor {file}</code> works too (untick the answer box for apps that just open). The Test button checks the command exists. Claude Code and Codex must be installed and signed in on your Mac.</li>
+<li><strong>Assistants.</strong> Lens can hand the function under the cursor to another tool. Claude Code (<code>claude -p</code>) and Codex (<code>codex exec</code>) are set up for you, and you can add any command. Lens sends your question and the decompiled function to the command on standard input and shows its answer in the Assistant window (<kbd>Cmd</kbd>+<kbd>L</kbd>); Claude Code text streams in as it is generated. <code>{file}</code>, <code>{func}</code> and <code>{addr}</code> are filled in, so <code>open -a Cursor {file}</code> works too (untick the answer box for apps that just open). Test checks command availability and sign-in; <strong>Send test prompt</strong> makes one short live request from an isolated temporary folder and may use your account usage. Use Choose… beside a built-in CLI if it is outside the usual search paths. Claude Code and Codex must be installed and signed in on your Mac.</li>
 <li><strong>Updates and General.</strong> Theme, interface size, string length and update checks.</li></ul>
 <div class="note"><b>Privacy.</b> The function text goes only to the command you configured. Lens itself sends nothing anywhere except the update check to GitHub.</div>
 <h2 id="menus">Menu bar</h2>
 <p>The macOS menu bar has File, View, Navigate, Analysis, Assistant, Window and Help. Everything in the command palette (<kbd>Cmd</kbd>+<kbd>P</kbd>) is also there, and plugins you install appear under Analysis &gt; Plugins.</p>
 <h2 id="settings">Settings and data</h2>
-<p>Everything Lens remembers is stored in <code>~/Library/Application Support/Lens</code>:</p>
+<p>Lens stores settings and annotations in its per-user application data folder. On macOS this is <code>~/Library/Application Support/Lens</code>; Linux and Windows use their standard per-user configuration locations:</p>
 <table><tr><th>Folder / file</th><th>Contents</th></tr>
-<tr><td><code>prefs.json</code></td><td>Settings and recent files</td></tr>
+<tr><td><code>prefs.json</code></td><td>Settings, recent files, and the last release-note version you dismissed</td></tr>
 <tr><td><code>notes/</code></td><td>Your names, notes, bookmarks, patches and structs, one file per program</td></tr>
 <tr><td><code>plugins/</code>, <code>scripts/</code></td><td>Rhai plugins and saved scripts</td></tr>
 <tr><td><code>sigs/</code></td><td>Learned signature files</td></tr></table>
 
 <h2 id="limits">Limitations</h2>
 <ul><li>Lens is young. Expect rough edges on very large, obfuscated or unusual binaries.</li>
-<li>Pseudocode on non-x86 CPUs covers integer code only; MIPS delay slots are not modelled; Thumb is available through Hex to Code only.</li>
-<li>No type recovery, switch-table recovery or vtable recovery yet. See the <a href="https://github.com/ker0s3ner/Lens/blob/main/ROADMAP.md">roadmap</a>.</li>
-<li>The debugger needs lldb and cannot attach to protected system binaries.</li>
-<li>Builds are Apple Silicon only and ad-hoc signed.</li></ul>
+<li>Processor support is uneven. Decoding does not guarantee complete control-flow recovery or accurate pseudocode for every instruction sequence. MIPS delay-slot cases, SPARC annulled delay slots with memory or flag side effects and register-window transitions, and SystemZ condition-code masks and architecture-specific instructions remain partially unsupported.</li>
+<li>Type, switch-table, vtable, and debug-information recovery handle documented subsets. Check the <a href="https://github.com/ker0s3ner/Lens/blob/main/ROADMAP.md">roadmap</a> before relying on an inferred result.</li>
+<li>Debugger features depend on the platform, LLDB availability, target permissions, and system protections.</li>
+<li>The current downloadable release targets Apple Silicon macOS and is ad-hoc signed. It is not notarized.</li>
+<li>Static capability indicators and dynamic event sequences are triage clues. They do not establish successful behavior or malware classification.</li></ul>
 
 <h2 id="build">Building and releasing</h2>
+<p>Release numbering follows <code>x.y.z</code>: major versions use a mathematical codename, monthly minor versions carry substantial features, and patch versions focus on fixes and quality of life. The 1.x release line uses the codename Stokes. Every version includes New, Fixed, and Removed sections.</p>
 <pre><code>cargo run --release                 # run from source
 ./scripts/bundle-macos.sh           # build dist/Lens.app and the zip
 
-# publish: bump version in Cargo.toml, commit, push, then
-git tag v0.3.0 &amp;&amp; git push origin v0.3.0</code></pre>
-<p>Pushing a <code>v*</code> tag starts the GitHub Actions workflow, which checks the tag matches <code>Cargo.toml</code>, builds on an Apple Silicon runner and attaches <code>Lens-macos-arm64.zip</code> to a release. Installed copies pick it up through the update card.</p>
+# publish: update Cargo.toml, Cargo.lock, RELEASE_NOTES.md, and Pages,
+# wait for candidate CI, then push the matching version tag
+git tag v1.0.1 &amp;&amp; git push origin v1.0.1</code></pre>
+<p>Pushing a <code>v*</code> tag starts GitHub Actions. The workflow checks the tag against <code>Cargo.toml</code>, runs the release checks, packages on an Apple Silicon runner, and publishes the matching release-note section with <code>Lens-macos-arm64.zip</code>. Read the <a href="https://github.com/ker0s3ner/Lens/blob/main/docs/release-process.md">release checklist</a> before tagging.</p>
+<p>For the source module map and data flow, read the <a href="https://github.com/ker0s3ner/Lens/blob/main/docs/architecture.md">architecture overview</a>. For the versioned notes and publication checklist, see <a href="https://github.com/ker0s3ner/Lens/blob/main/docs/release-process.md">release process</a>.</p>
 </article></div>
 <footer><div class="wrap"><div class="cols"><a href="./">Home</a><a href="https://github.com/ker0s3ner/Lens">Source on GitHub</a><a href="https://github.com/ker0s3ner/Lens/releases">Releases</a><a href="https://github.com/ker0s3ner/Lens/blob/main/ROADMAP.md">Roadmap</a><span class="r">Lens documentation</span></div></div></footer>
 <script>

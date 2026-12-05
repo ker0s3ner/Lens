@@ -64,7 +64,7 @@ pub fn scan(bin: &Binary) -> Vec<(u64, String, String)> {
     let mut out = vec![];
     for seg in &bin.segments {
         for p in PATTERNS {
-            for off in find_all(&seg.data, p.bytes, 4) {
+            for off in find_all(bin.segment_bytes(seg), p.bytes, 4) {
                 // the four-byte TEA constant is too common in data; only trust it inside code
                 if p.name == "TEA_delta" && !seg.exec {
                     continue;

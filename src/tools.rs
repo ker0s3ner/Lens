@@ -234,7 +234,7 @@ impl LensApp {
                 None => note = "Type bytes as two hex digits each, like 48 8B ?? 05.".into(),
                 Some(pat) => {
                     'outer: for s in &l.bin.segments {
-                        let d = &s.data;
+                        let d = l.bin.segment_bytes(s);
                         if d.len() < pat.len() { continue; }
                         for i in 0..=d.len() - pat.len() {
                             if pat.iter().enumerate().all(|(k, b)| b.map(|b| d[i + k] == b).unwrap_or(true)) {

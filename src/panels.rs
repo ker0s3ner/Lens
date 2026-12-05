@@ -483,8 +483,13 @@ impl LensApp {
             ui.add_space(6.0);
             match &self.state {
                 State::Ready(l) => {
-                    { let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 4.0, p.edge_taken); }
-                    ui.label(RichText::new("Ready").color(p.muted).small());
+                    if let Some(job) = &l.analysis_job {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(RichText::new(format!("Re-analysing… {} functions found ({:.0}s)", job.progress.load(Ordering::Relaxed), job.started.elapsed().as_secs_f32())).color(p.muted).small());
+                    } else {
+                        { let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 4.0, p.edge_taken); }
+                        ui.label(RichText::new("Ready").color(p.muted).small());
+                    }
                     ui.separator();
                     ui.label(RichText::new(format!("{:X}", self.nav.cursor)).monospace().small());
                     ui.label(RichText::new(l.loc(self.nav.cursor)).monospace().small().color(p.func_name));
@@ -780,6 +785,9 @@ impl eframe::App for LensApp {
         self.poll_jobs(&ctx);
         self.poll_debugger(&ctx);
         if matches!(self.state, State::Loading { .. }) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.loaded().is_some_and(|l| l.analysis_job.is_some()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let dropped: Vec<String> = ctx.input(|i| {
