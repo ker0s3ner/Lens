@@ -659,7 +659,7 @@ mod tests {
         use crate::loader::{raw_binary, RawSpec};
         use std::sync::{atomic::AtomicU32, Arc};
 
-        // cmp; be,a target; add %g3, 1, %g4 (taken path only); return %g4 on both paths
+        // cmp; bne,a target; add %g3, 1, %g4 (taken path only); return %g4 on both paths
         let bin = raw_binary(&RawSpec {
             path: "sparc-annulled-register-slot".into(), name: "sparc-annulled-register-slot".into(), arch: Arch::Sparc32,
             big: true, segs: vec![(0x1000, vec![
@@ -675,7 +675,7 @@ mod tests {
         let function = &analysis.functions[&0x1000];
         let text = render_text(&decompile(&bin, &analysis, &analysis.names, function, crate::detect::CallConv::Native("SPARC"), ""));
         assert!(!text.contains("annulled delay slot not lifted"), "register delay slot should be modeled:\n{text}");
-        assert!(text.contains("g4 = g3 + 1;"), "taken path should execute the delay instruction:\n{text}");
+        assert!(text.contains("g4 = g1 != g2 ? g3 + 1 : g4;"), "delay instruction should update g4 only when the branch is taken:\n{text}");
         assert!(text.contains("return g4;"), "fallthrough path should skip the annulled delay instruction:\n{text}");
     }
 
