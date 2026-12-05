@@ -2,7 +2,7 @@
 
 Lens is a desktop reverse-engineering workbench for inspecting native programs. It combines disassembly, control-flow views, C-like pseudocode, type and symbol editing, debugging, scripting, and malware-triage evidence in one application.
 
-**Current release:** [1.0.0 — Stokes](https://github.com/ker0s3ner/Lens/releases/tag/v1.0.0). GitHub Actions run [46364078176](https://github.com/ker0s3ner/Lens/actions/runs/46364078176) passed and published the [Apple Silicon app](https://github.com/ker0s3ner/Lens/releases/download/v1.0.0/Lens-macos-arm64.zip) (SHA-256 `9821ca0ca1a25e7bf175010218700fd772c70885f924c8f84407bdc236e5998b`).
+**Current release:** [1.1.0 — Stokes](https://github.com/ker0s3ner/Lens/releases/tag/v1.1.0). GitHub Actions run [47526280926](https://github.com/ker0s3ner/Lens/actions/runs/47526280926) passed and published the [Apple Silicon app](https://github.com/ker0s3ner/Lens/releases/download/v1.1.0/Lens-macos-arm64.zip) (SHA-256 `43f114fd6678abe053fe9607eedcf1f625de6444e1c1ef5b34fba9670fca46a7`).
 
 - [Download and full user guide](https://ker0s3ner.github.io/Lens/)
 - [Detailed application documentation](https://ker0s3ner.github.io/Lens/docs.html)
@@ -112,7 +112,7 @@ The packaged release currently targets Apple Silicon macOS. GitHub Actions runs 
 
 ## Project status
 
-Lens is an independent reverse-engineering tool and is not affiliated with Hex-Rays. The last full source-based IDA Pro feature estimate was **50.3% through 0.6.561**, with an approximate 46.8–53.8% uncertainty range. Version 1.0.0 includes later features that have not yet received a separate parity audit. This estimate describes feature coverage, not runtime equivalence, reliability, or performance.
+Lens is an independent reverse-engineering tool and is not affiliated with Hex-Rays. The 1.1.0 source-based IDA Pro feature estimate is **55.4%** (approximate 51.4–59.4% uncertainty range). This manual estimate describes feature coverage, not runtime equivalence, reliability, or performance.
 
 The largest gaps remain processor breadth, mature type reconstruction, decompiler coverage, debugging across platforms, and validation against a broad real-binary corpus. The [roadmap](ROADMAP.md) tracks those gaps and the evidence behind the estimate.
 
