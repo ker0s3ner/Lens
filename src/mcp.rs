@@ -1,8 +1,9 @@
-//! Local stdio MCP server for read-only access to Lens binary analysis.
+//! Local stdio MCP server for Lens binary analysis and per-file annotations.
 //!
 //! Run `lens mcp /path/to/program` and register that command with Codex or
 //! Claude Code. The server never starts a network listener and writes protocol
-//! messages only to stdout.
+//! messages only to stdout. Annotation tools update Lens project notes, never
+//! the executable bytes.
 
 use crate::{analysis, app, decomp, detect, loader, protos, store};
 use serde_json::{json, Value};
@@ -53,7 +54,7 @@ impl Session {
         })
     }
 
-    fn call(&self, name: &str, args: &Value) -> Result<String, String> {
+    fn call(&mut self, name: &str, args: &Value) -> Result<String, String> {
         match name {
             "lens_get_binary_info" => Ok(serde_json::to_string_pretty(&json!({
                 "file": self.bin.file_name, "path": self.bin.path, "format": self.det.kind,
@@ -76,6 +77,46 @@ impl Session {
                 let total = rows.len();
                 let rows: Vec<Value> = rows.into_iter().skip(offset).take(limit).map(|(_, row)| row).collect();
                 Ok(page_result(rows, total, offset, limit))
+            }
+            "lens_rename_function" => {
+                let address = parse_addr(args.get("address").and_then(Value::as_str).ok_or("address is required")?)?;
+                if !self.an.functions.contains_key(&address) {
+                    return Err("address is not a function start".into());
+                }
+                let name = args.get("name").and_then(Value::as_str).ok_or("name is required")?.trim();
+                if name.is_empty() || name.chars().count() > 256 || name.len() > 1024 || name.chars().any(char::is_control) {
+                    return Err("name must contain 1–256 non-control characters and at most 1024 UTF-8 bytes".into());
+                }
+                let mut updated = self.ann.clone();
+                updated.names.insert(address, name.to_string());
+                store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                let kind = if self.an.functions.get(&address).is_some_and(|function| function.kind == analysis::FuncKind::Import) {
+                    analysis::NameKind::Import
+                } else {
+                    analysis::NameKind::Function
+                };
+                self.ann = updated;
+                self.names.insert(address, (name.to_string(), kind));
+                Ok(serde_json::to_string_pretty(&json!({"address":format!("0x{address:X}"),"name":name,"saved":true})).unwrap_or_default())
+            }
+            "lens_set_comment" => {
+                let address = parse_addr(args.get("address").and_then(Value::as_str).ok_or("address is required")?)?;
+                if !self.bin.is_mapped(address) {
+                    return Err("address is not mapped in the loaded binary".into());
+                }
+                let comment = args.get("comment").and_then(Value::as_str).ok_or("comment is required")?;
+                if comment.chars().count() > 4096 || comment.len() > 16384 || comment.chars().any(|character| character == '\0' || (character.is_control() && character != '\n' && character != '\t' && character != '\r')) {
+                    return Err("comment must be at most 4096 Unicode characters and 16384 UTF-8 bytes, with no unsupported control characters".into());
+                }
+                let mut updated = self.ann.clone();
+                if comment.trim().is_empty() {
+                    updated.comments.remove(&address);
+                } else {
+                    updated.comments.insert(address, comment.to_string());
+                }
+                store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                self.ann = updated;
+                Ok(serde_json::to_string_pretty(&json!({"address":format!("0x{address:X}"),"comment":comment,"saved":true})).unwrap_or_default())
             }
             "lens_list_imports" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_lowercase();
@@ -158,6 +199,51 @@ impl Session {
                     "limit": limit,
                     "has_more": offset.saturating_add(limit) < total,
                 })).unwrap_or_default())
+            }
+            "lens_add_type" => {
+                let declaration = args.get("declaration").and_then(Value::as_str).ok_or("declaration is required")?;
+                if declaration.chars().count() > 32768 || declaration.len() > 65536 {
+                    return Err("type declaration must be at most 32768 Unicode characters and 65536 UTF-8 bytes".into());
+                }
+                let definition = crate::types::parse_c_for_binary(declaration, &self.bin, &self.types)?;
+                let mut updated = self.ann.clone();
+                if let Some(existing) = updated.structs.iter_mut().find(|existing| existing.name == definition.name) {
+                    *existing = definition.clone();
+                } else {
+                    updated.structs.push(definition.clone());
+                }
+                store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                self.ann = updated;
+                if let Some(existing) = self.types.iter_mut().find(|existing| existing.name == definition.name) {
+                    *existing = definition.clone();
+                } else {
+                    self.types.push(definition.clone());
+                }
+                self.types.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+                let kind = if definition.is_enum { "enum" } else if definition.is_union { "union" } else if definition.alias_of.is_some() { "alias" } else { "struct" };
+                Ok(serde_json::to_string_pretty(&json!({"name":definition.name,"kind":kind,"size":definition.size,"fields":definition.fields.len(),"saved":true})).unwrap_or_default())
+            }
+            "lens_apply_type" => {
+                let address = parse_addr(args.get("address").and_then(Value::as_str).ok_or("address is required")?)?;
+                if !self.bin.is_mapped(address) {
+                    return Err("address is not mapped in the loaded binary".into());
+                }
+                let type_name = args.get("type_name").and_then(Value::as_str).ok_or("type_name is required")?.trim();
+                if type_name.is_empty() || type_name.chars().count() > 256 || type_name.len() > 1024 {
+                    return Err("type_name must contain 1–256 characters and at most 1024 UTF-8 bytes".into());
+                }
+                if !self.ann.structs.iter().any(|definition| definition.name == type_name) {
+                    return Err("type_name is not a user-defined Lens type; add or import it first".into());
+                }
+                let mut updated = self.ann.clone();
+                if let Some(existing) = updated.applied.iter_mut().find(|(old_address, _)| *old_address == address) {
+                    existing.1 = type_name.to_string();
+                } else {
+                    updated.applied.push((address, type_name.to_string()));
+                }
+                store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                self.ann = updated;
+                Ok(serde_json::to_string_pretty(&json!({"address":format!("0x{address:X}"),"type_name":type_name,"saved":true})).unwrap_or_default())
             }
             "lens_decompile_function" => {
                 let addr = parse_addr(args.get("address").and_then(Value::as_str).ok_or("address is required")?)?;
@@ -355,18 +441,23 @@ fn tools() -> Value {
         {"name":"lens_list_exports","description":"List exported symbols by address, optionally filtering by name or hexadecimal address with or without a 0x prefix. The result includes page metadata.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false}},
         {"name":"lens_list_segments","description":"List mapped memory segments with address bounds, memory and file-backed sizes, and execution/write flags. The result includes page metadata.","inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false}},
         {"name":"lens_list_types","description":"List recovered debug types and user-defined types with bounded struct/union fields, enum values, aliases, sizes, and alignment. Results are paginated.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}},
+        {"name":"lens_add_type","description":"Parse a C struct, union, enum, or typedef declaration using the loaded binary's ABI and save it in Lens's local per-binary type annotations. The declaration is limited to 32768 Unicode characters and 65536 UTF-8 bytes; executable bytes are never modified.","inputSchema":{"type":"object","properties":{"declaration":{"type":"string","minLength":1,"maxLength":32768}},"required":["declaration"],"additionalProperties":false}},
+        {"name":"lens_apply_type","description":"Apply an existing user-defined Lens type at a mapped address and save it in local per-binary annotations. This affects Lens's data/type views only and never modifies executable bytes.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Mapped address in hex, with or without 0x prefix"},"type_name":{"type":"string","minLength":1,"maxLength":256}},"required":["address","type_name"],"additionalProperties":false}},
         {"name":"lens_decompile_function","description":"Decompile the function containing a hexadecimal address. Output is heuristic pseudocode; inferred names and types may be wrong. Output longer than 60,000 characters is truncated with an explicit notice.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address, with or without 0x prefix"}},"required":["address"],"additionalProperties":false}},
         {"name":"lens_disassemble","description":"Disassemble up to 200 instructions from an executable hexadecimal address, stopping at marked data and executable-segment boundaries.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address, with or without 0x prefix"},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["address"],"additionalProperties":false}},
         {"name":"lens_read_memory","description":"Read at most 4096 bytes from one mapped segment as hex and printable ASCII. Virtual zero-fill is returned as zero bytes.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address, with or without 0x prefix"},"length":{"type":"integer","minimum":1,"maximum":4096}},"required":["address","length"],"additionalProperties":false}},
         {"name":"lens_read_pointer","description":"Read one target-width, target-endian pointer from mapped memory and report whether its value points into a mapped segment.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address, with or without 0x prefix"}},"required":["address"],"additionalProperties":false}},
         {"name":"lens_search_strings","description":"Search discovered strings in the loaded binary. Results are ordered by address and returned with total, offset, limit, and has_more metadata.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"required":["query"],"additionalProperties":false}},
         {"name":"lens_get_xrefs","description":"List references to a hexadecimal address, ordered by source address and returned with page metadata.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address, with or without 0x prefix"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"required":["address"],"additionalProperties":false}},
-        {"name":"lens_get_call_graph","description":"Get direct callers and callees for the function containing a hexadecimal address. Results are ordered by address and paginated. Known prototypes and import markers are included when available.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address, with or without 0x prefix"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"required":["address"],"additionalProperties":false}}
+        {"name":"lens_get_call_graph","description":"Get direct callers and callees for the function containing a hexadecimal address. Results are ordered by address and paginated. Known prototypes and import markers are included when available.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address, with or without 0x prefix"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"required":["address"],"additionalProperties":false}},
+        {"name":"lens_rename_function","description":"Rename a function in Lens's local per-binary annotations. Names are limited to 256 Unicode characters and 1024 UTF-8 bytes. This saves project notes and does not modify executable bytes.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Function start address in hex, with or without 0x prefix"},"name":{"type":"string","minLength":1,"maxLength":256}},"required":["address","name"],"additionalProperties":false}},
+        {"name":"lens_set_comment","description":"Set or clear an analyst comment at a mapped address in Lens's local per-binary annotations. An empty comment clears it. Comments are limited to 4096 Unicode characters and 16384 UTF-8 bytes. This saves project notes and does not modify executable bytes.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Mapped address in hex, with or without 0x prefix"},"comment":{"type":"string","maxLength":4096}},"required":["address","comment"],"additionalProperties":false}}
     ]);
     if let Some(definitions) = definitions.as_array_mut() {
         for definition in definitions {
+            let write_annotation = matches!(definition.get("name").and_then(Value::as_str), Some("lens_rename_function" | "lens_set_comment" | "lens_add_type" | "lens_apply_type"));
             definition["annotations"] = json!({
-                "readOnlyHint":true,
+                "readOnlyHint":!write_annotation,
                 "destructiveHint":false,
                 "idempotentHint":true,
                 "openWorldHint":false
@@ -378,7 +469,7 @@ fn tools() -> Value {
 
 const MODERN_PROTOCOL: &str = "2026-07-28";
 const LATEST_HANDSHAKE_PROTOCOL: &str = "2025-11-25";
-const SERVER_INSTRUCTIONS: &str = "Lens provides read-only analysis tools for the binary selected at server startup. Addresses are hexadecimal. Pseudocode is heuristic; verify conclusions against disassembly.";
+const SERVER_INSTRUCTIONS: &str = "Lens provides analysis tools for the binary selected at server startup. Read tools do not alter the binary. lens_rename_function, lens_set_comment, lens_add_type, and lens_apply_type update only Lens's local per-binary annotations, never executable bytes. Addresses are hexadecimal. Pseudocode is heuristic; verify conclusions against disassembly.";
 
 fn server_info() -> Value {
     json!({"name":"lens","version":env!("CARGO_PKG_VERSION")})
@@ -394,7 +485,7 @@ fn response(id: Value, mut result: Value, modern: bool) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
-fn dispatch(session: &Session, msg: Value) -> Option<Value> {
+fn dispatch(session: &mut Session, msg: Value) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -456,7 +547,7 @@ fn dispatch(session: &Session, msg: Value) -> Option<Value> {
 
 pub fn serve(path: Option<&str>) -> Result<(), String> {
     let path = path.ok_or("usage: lens mcp <binary-path>")?;
-    let session = Session::new(path)?;
+    let mut session = Session::new(path)?;
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = Vec::new();
@@ -471,7 +562,7 @@ pub fn serve(path: Option<&str>) -> Result<(), String> {
                 continue;
             }
         };
-        if let Some(result) = dispatch(&session, value) {
+        if let Some(result) = dispatch(&mut session, value) {
             writeln!(stdout, "{result}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
         }

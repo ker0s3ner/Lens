@@ -2903,6 +2903,8 @@ pub struct DLine {
     pub text: String,
     pub addr: u64,
     pub indent: usize,
+    /// Machine instruction address that contributed this pseudocode line, when known.
+    pub pc_addr: Option<u64>,
 }
 
 pub struct Decompiled {
@@ -4620,7 +4622,7 @@ struct Emit<'a> {
 
 impl Emit<'_> {
     fn line(&mut self, ind: usize, addr: u64, text: String) {
-        self.lines.push(DLine { text, addr, indent: ind });
+        self.lines.push(DLine { text, addr, indent: ind, pc_addr: Some(addr) });
     }
 
     fn block_stmts(&mut self, b: usize, ind: usize) {
@@ -5604,7 +5606,7 @@ fn decompile_inner(
         });
     }
     if f.blocks.is_empty() {
-        return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0 }], return_type: None };
+        return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0, pc_addr: None }], return_type: None };
     }
     // frame pointer?
     if let Some(first) = f.blocks.first().filter(|_| x86) {
@@ -6132,7 +6134,7 @@ fn decompile_inner(
     }).collect();
     let mut lines: Vec<DLine> = vec![];
     if !comp_note.is_empty() {
-        lines.push(DLine { text: format!("// {comp_note}"), addr: f.start, indent: 0 });
+        lines.push(DLine { text: format!("// {comp_note}"), addr: f.start, indent: 0, pc_addr: None });
     }
     // the function's own prototype (built in or typed by the person) gives it real types and parameter names
     let own = own_proto;
@@ -6165,8 +6167,9 @@ fn decompile_inner(
         text: format!("{} {}({})", ret_ty, name, if params.is_empty() { "void".to_string() } else { params.join(", ") }),
         addr: f.start,
         indent: 0,
+        pc_addr: None,
     });
-    lines.push(DLine { text: "{".into(), addr: f.start, indent: 0 });
+    lines.push(DLine { text: "{".into(), addr: f.start, indent: 0, pc_addr: None });
     for (n, sz) in &dc.locals {
         let fallback = match sz {
             1 => "int8_t",
@@ -6186,7 +6189,7 @@ fn decompile_inner(
         } else {
             format!("{ty} {shown};")
         };
-        lines.push(DLine { text: declaration, addr: f.start, indent: 1 });
+        lines.push(DLine { text: declaration, addr: f.start, indent: 1, pc_addr: None });
     }
     // variables that are still plain registers or temps
     let mut used: BTreeSet<String> = BTreeSet::new();
@@ -6381,20 +6384,20 @@ fn decompile_inner(
     }
     typed.sort();
     for (ty, n) in &typed {
-        lines.push(DLine { text: if ty.ends_with('*') { format!("{ty}{n};") } else { format!("{ty} {n};") }, addr: f.start, indent: 1 });
+        lines.push(DLine { text: if ty.ends_with('*') { format!("{ty}{n};") } else { format!("{ty} {n};") }, addr: f.start, indent: 1, pc_addr: None });
     }
     if !decl_regs.is_empty() {
         for chunk in decl_regs.chunks(8) {
-            lines.push(DLine { text: format!("{ptype} {};", chunk.join(", ")), addr: f.start, indent: 1 });
+            lines.push(DLine { text: format!("{ptype} {};", chunk.join(", ")), addr: f.start, indent: 1, pc_addr: None });
         }
     }
     if !lines.is_empty() && lines.len() > 2 {
-        lines.push(DLine { text: String::new(), addr: f.start, indent: 0 });
+        lines.push(DLine { text: String::new(), addr: f.start, indent: 0, pc_addr: None });
     }
     // labels that were only needed for gotos: already printed in place
     let _ = labels;
     lines.extend(body);
-    lines.push(DLine { text: "}".into(), addr: f.end, indent: 0 });
+    lines.push(DLine { text: "}".into(), addr: f.end, indent: 0, pc_addr: None });
     for (from, to) in &param_names {
         if from != to {
             for l in lines.iter_mut().skip(1) {

@@ -382,14 +382,14 @@ pub fn render(d: &Decompiled, lang: Lang) -> Vec<DLine> {
         let push = |out: &mut Vec<DLine>, pending: &mut Option<usize>, indent: usize, text: String| {
             if let Some(oi) = *pending {
                 if indent <= oi && lang == Lang::Python {
-                    out.push(DLine { text: "pass".into(), addr: l.addr, indent: oi + 1 });
+                    out.push(DLine { text: "pass".into(), addr: l.addr, indent: oi + 1, pc_addr: None });
                 }
                 *pending = None;
             }
-            out.push(DLine { text, addr: l.addr, indent });
+            out.push(DLine { text, addr: l.addr, indent, pc_addr: l.pc_addr });
         };
         if t.is_empty() {
-            out.push(DLine { text: String::new(), addr: l.addr, indent: ind });
+            out.push(DLine { text: String::new(), addr: l.addr, indent: ind, pc_addr: None });
             continue;
         }
         if let Some(c) = t.strip_prefix("//") {
@@ -528,7 +528,7 @@ pub fn render(d: &Decompiled, lang: Lang) -> Vec<DLine> {
                 push(&mut out, &mut pending_open, ind, "}".into());
             } else if let Some(oi) = pending_open.take() {
                 // an empty python block still needs a body
-                out.push(DLine { text: "pass".into(), addr: l.addr, indent: oi + 1 });
+                out.push(DLine { text: "pass".into(), addr: l.addr, indent: oi + 1, pc_addr: None });
             }
             continue;
         }
@@ -618,7 +618,7 @@ pub fn render(d: &Decompiled, lang: Lang) -> Vec<DLine> {
     if lang == Lang::Python {
         // a trailing empty block
         if let Some(oi) = pending_open {
-            out.push(DLine { text: "pass".into(), addr: 0, indent: oi + 1 });
+            out.push(DLine { text: "pass".into(), addr: 0, indent: oi + 1, pc_addr: None });
         }
     }
     out

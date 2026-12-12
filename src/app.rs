@@ -165,6 +165,8 @@ pub struct Loaded {
     pub name_index: HashMap<String, u64>,
     pub pseudo: HashMap<u64, Arc<crate::decomp::Decompiled>>,
     pub dbg_pc: Option<u64>,
+    /// Exact PCs recorded by LLDB instruction stepping or stop tracing.
+    pub dbg_trace_hits: std::collections::BTreeMap<u64, u64>,
     /// A fresh analysis can take seconds on a large program. Keep the old view usable
     /// while the replacement is computed away from the egui thread.
     pub(crate) analysis_job: Option<AnalysisJob>,
@@ -606,6 +608,7 @@ impl LensApp {
                     name_index: HashMap::new(),
                     pseudo: HashMap::new(),
                     dbg_pc: None,
+                    dbg_trace_hits: std::collections::BTreeMap::new(),
                     analysis_job: None,
                     analysis_again: false,
                 };

@@ -237,14 +237,64 @@ pub fn load_annotations(path: &str, size: u64) -> Annotations {
 }
 
 pub fn save_annotations(path: &str, size: u64, a: &Annotations) {
+    let _ = save_annotations_checked(path, size, a);
+}
+
+/// Save annotations atomically and return errors to explicit automation callers.
+pub fn save_annotations_checked(path: &str, size: u64, a: &Annotations) -> Result<(), String> {
     let db = ProjectDb { schema_version: PROJECT_DB_VERSION, binary_path: path.to_string(), binary_size: size, annotations: a.clone() };
-    if let Ok(s) = serde_json::to_string_pretty(&db) {
-        let dest = ann_path(path, size);
-        let tmp = dest.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, s).is_ok() {
-            if std::fs::rename(&tmp, &dest).is_err() { let _ = std::fs::remove_file(tmp); }
-        }
+    let text = serde_json::to_string_pretty(&db).map_err(|error| format!("Couldn't encode annotations: {error}"))?;
+    let dest = ann_path(path, size);
+    let tmp = dest.with_extension(format!("json.{}.tmp", std::process::id()));
+    if let Err(error) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Couldn't write annotations: {error}"));
     }
+    std::fs::rename(&tmp, &dest).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Couldn't save annotations: {error}")
+    })
+}
+
+const LIVE_SAMPLE_PROFILE_VERSION: u32 = 1;
+
+fn live_sample_profile_path(path: &str, size: u64) -> PathBuf {
+    config_dir().join("live-profiles").join(format!("{}.json", key(path, size)))
+}
+
+/// Store the most recent bounded live sample profile for an exact binary
+/// identity. The caller owns the profile schema; this envelope prevents a
+/// profile from being silently applied to a different file at the same path.
+pub fn save_live_sample_profile(path: &str, size: u64, profile: &serde_json::Value) -> Result<(), String> {
+    let dest = live_sample_profile_path(path, size);
+    let parent = dest.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| format!("Couldn't create live profile directory: {error}"))?;
+    let envelope = serde_json::json!({
+        "schema_version": LIVE_SAMPLE_PROFILE_VERSION,
+        "binary_path": path,
+        "binary_size": size,
+        "profile": profile,
+    });
+    let text = serde_json::to_string_pretty(&envelope).map_err(|error| format!("Couldn't encode live profile: {error}"))?;
+    let tmp = dest.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|error| format!("Couldn't write live profile: {error}"))?;
+    std::fs::rename(&tmp, &dest).map_err(|error| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Couldn't save live profile: {error}")
+    })
+}
+
+/// Load a profile only when its saved path and size match the opened image.
+pub fn load_live_sample_profile(path: &str, size: u64) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(live_sample_profile_path(path, size)).ok()?;
+    let envelope = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    if envelope.get("schema_version")?.as_u64()? > LIVE_SAMPLE_PROFILE_VERSION as u64
+        || envelope.get("binary_path")?.as_str()? != path
+        || envelope.get("binary_size")?.as_u64()? != size
+    {
+        return None;
+    }
+    envelope.get("profile").cloned()
 }
 
 #[cfg(test)]

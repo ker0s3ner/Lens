@@ -12,7 +12,7 @@ use crate::app::{Action, LensApp, State};
 use eframe::egui::{self, FontId, RichText, ScrollArea, TextEdit};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::fs::File;
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
@@ -24,6 +24,20 @@ const MAX_DEBUG_WATCHES: usize = 32;
 const MAX_DEBUG_WATCH_EXPRESSION_BYTES: usize = 256;
 const MAX_DEBUG_WATCH_OUTPUT_BYTES: usize = 512;
 const MAX_DEBUG_CONSOLE_LINES: usize = 1000;
+const MAX_LIVE_SAMPLE_BYTES: usize = 128 * 1024;
+const MAX_LIVE_SAMPLE_FUNCTIONS: usize = 4096;
+const MAX_LIVE_SAMPLE_FRAMES: usize = 8192;
+const MAX_LIVE_SAMPLE_EDGES: usize = 4096;
+const MAX_LIVE_SAMPLE_THREAD_FUNCTIONS: usize = 2048;
+const MAX_LIVE_SAMPLE_WINDOWS: usize = 60;
+const MAX_LIVE_SAMPLE_WINDOW_HOTSPOTS: usize = 32;
+const MAX_LIVE_SAMPLE_WINDOW_EDGES: usize = 5;
+const MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES: usize = 12;
+// Keep a wider slice of each one-second interval so the active assembly view
+// can expose secondary hot instructions instead of only the top handful.
+const MAX_LIVE_SAMPLE_WINDOW_FRAMES: usize = 32;
+const MAX_LIVE_SAMPLE_WINDOW_THREAD_HOTSPOTS: usize = 32;
+const MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_FRAMES: usize = 32;
 type BehaviorCallSite = (u64, u64, String, Vec<String>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -141,6 +155,8 @@ pub struct Dbg {
     ready: bool,
     last_cmd: String,
     pub state: RunState,
+    local_target: bool,
+    pub target_pid: Option<String>,
     pub slide: u64,
     pub pc: Option<u64>,
     pub regs: Vec<(String, String)>,
@@ -178,6 +194,23 @@ pub struct DbgUi {
     pub args: String,
     pub remote: String,
     pub attach_pid: String,
+    attach_candidates: Vec<(String, String)>,
+    live_sample_standalone_pid: Option<String>,
+    live_sample_enabled: bool,
+    live_sample_rx: Option<Receiver<Result<String, String>>>,
+    live_sample_report: String,
+    live_sample_status: String,
+    pub(crate) live_sample_binary_path: String,
+    live_sample_totals: std::collections::BTreeMap<u64, u64>,
+    pub(crate) live_sample_frame_totals: std::collections::BTreeMap<(u64, u64), u64>,
+    live_sample_edge_totals: std::collections::BTreeMap<(u64, u64), u64>,
+    live_sample_thread_totals: std::collections::BTreeMap<(String, u64), u64>,
+    live_sample_count: u64,
+    live_sample_started_at: Option<std::time::Instant>,
+    live_sample_history: VecDeque<LiveSampleWindow>,
+    live_sample_selected_elapsed_ms: Option<u64>,
+    live_sample_profile_identity: Option<(String, u64)>,
+    live_sample_elapsed_offset_ms: u64,
     pub memory_address: String,
     memory_watch_size: usize,
     memory_watch_access: WatchAccess,
@@ -196,6 +229,591 @@ pub struct DbgUi {
     pub new_watch: String,
     pub condition: String,
     pub condition_addr: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct LiveSampleWindow {
+    elapsed_ms: u64,
+    function_hits: Vec<(u64, u64)>,
+    frame_hits: Vec<(u64, u64, u64)>,
+    edge_hits: Vec<(u64, u64, u64)>,
+    external_edge_hits: Vec<(String, String, String, u64)>,
+    thread_hits: Vec<(String, u64, u64)>,
+    other_image_hits: Vec<(String, String, String, u64)>,
+}
+
+#[derive(Default)]
+struct MappedSampleData {
+    frames: Vec<(u64, u64, u64)>,
+    adjacent_edges: Vec<(u64, u64, u64)>,
+    external_edges: Vec<(String, String, String, u64)>,
+    thread_functions: Vec<(String, u64, u64)>,
+    other_image_frames: Vec<(String, String, String, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SampledFrameKey {
+    Main(u64),
+    External(String, String),
+}
+
+/// Rank the functions that appeared among the five busiest mapped functions
+/// in each retained sample window, preserving one hit value per window.
+fn live_sample_timeline(history: &VecDeque<LiveSampleWindow>) -> Vec<(u64, Vec<u64>)> {
+    let mut totals = std::collections::BTreeMap::<u64, u64>::new();
+    for window in history {
+        for (function, hits) in &window.function_hits {
+            let total = totals.entry(*function).or_default();
+            *total = total.saturating_add(*hits);
+        }
+    }
+    let mut functions = totals.into_iter().collect::<Vec<_>>();
+    functions.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    functions.truncate(MAX_LIVE_SAMPLE_WINDOW_HOTSPOTS);
+    functions.into_iter().map(|(function, _)| {
+        let windows = history.iter().map(|window| {
+            window.function_hits.iter()
+                .find_map(|(candidate, hits)| (*candidate == function).then_some(*hits))
+                .unwrap_or(0)
+        }).collect();
+        (function, windows)
+    }).collect()
+}
+
+fn live_sample_edge_timeline(history: &VecDeque<LiveSampleWindow>) -> Vec<((u64, u64), Vec<u64>)> {
+    let mut totals = std::collections::BTreeMap::<(u64, u64), u64>::new();
+    for window in history {
+        for (caller, callee, hits) in &window.edge_hits {
+            let total = totals.entry((*caller, *callee)).or_default();
+            *total = total.saturating_add(*hits);
+        }
+    }
+    let mut edges = totals.into_iter().collect::<Vec<_>>();
+    edges.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    edges.truncate(MAX_LIVE_SAMPLE_WINDOW_EDGES);
+    edges.into_iter().map(|(edge, _)| {
+        let windows = history.iter().map(|window| {
+            window.edge_hits.iter()
+                .find_map(|(caller, callee, hits)| ((*caller, *callee) == edge).then_some(*hits))
+                .unwrap_or(0)
+        }).collect();
+        (edge, windows)
+    }).collect()
+}
+
+fn live_sample_frame_timeline(history: &VecDeque<LiveSampleWindow>) -> Vec<((u64, u64), Vec<u64>)> {
+    let mut totals = std::collections::BTreeMap::<(u64, u64), u64>::new();
+    for window in history {
+        for (pc, function, hits) in &window.frame_hits {
+            let total = totals.entry((*pc, *function)).or_default();
+            *total = total.saturating_add(*hits);
+        }
+    }
+    let mut frames = totals.into_iter().collect::<Vec<_>>();
+    frames.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    frames.truncate(MAX_LIVE_SAMPLE_WINDOW_FRAMES);
+    frames.into_iter().map(|(frame, _)| {
+        let windows = history.iter().map(|window| {
+            window.frame_hits.iter()
+                .find_map(|(pc, function, hits)| ((*pc, *function) == frame).then_some(*hits))
+                .unwrap_or(0)
+        }).collect();
+        (frame, windows)
+    }).collect()
+}
+
+fn live_sample_thread_timeline(history: &VecDeque<LiveSampleWindow>) -> Vec<((String, u64), Vec<u64>)> {
+    let mut totals = std::collections::BTreeMap::<(String, u64), u64>::new();
+    for window in history {
+        for (thread, function, hits) in &window.thread_hits {
+            let total = totals.entry((thread.clone(), *function)).or_default();
+            *total = total.saturating_add(*hits);
+        }
+    }
+    let mut functions = totals.into_iter().collect::<Vec<_>>();
+    functions.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    functions.truncate(MAX_LIVE_SAMPLE_WINDOW_THREAD_HOTSPOTS);
+    functions.into_iter().map(|(key, _)| {
+        let windows = history.iter().map(|window| {
+            window.thread_hits.iter()
+                .find_map(|(thread, function, hits)| ((thread, *function) == (&key.0, key.1)).then_some(*hits))
+                .unwrap_or(0)
+        }).collect();
+        (key, windows)
+    }).collect()
+}
+
+fn live_sample_external_timeline(history: &VecDeque<LiveSampleWindow>) -> Vec<((String, String), Vec<u64>)> {
+    let mut totals = std::collections::BTreeMap::<(String, String), u64>::new();
+    for window in history {
+        for (_, image, symbol, hits) in &window.other_image_hits {
+            if !resolved_external_sample(image, symbol) {
+                continue;
+            }
+            let total = totals.entry((image.clone(), symbol.clone())).or_default();
+            *total = total.saturating_add(*hits);
+        }
+    }
+    let mut symbols = totals.into_iter().collect::<Vec<_>>();
+    symbols.sort_by(|left, right| right.1.cmp(&left.1)
+        .then_with(|| left.0.0.cmp(&right.0.0)).then_with(|| left.0.1.cmp(&right.0.1)));
+    symbols.truncate(12);
+    symbols.into_iter().map(|(key, _)| {
+        let windows = history.iter().map(|window| {
+            window.other_image_hits.iter()
+                .filter(|(_, image, symbol, _)| {
+                    resolved_external_sample(image, symbol) && image == &key.0 && symbol == &key.1
+                })
+                .fold(0u64, |sum, (_, _, _, hits)| sum.saturating_add(*hits))
+        }).collect();
+        (key, windows)
+    }).collect()
+}
+
+fn live_sample_external_edge_timeline(history: &VecDeque<LiveSampleWindow>, main_image: &str) -> Vec<((String, String), Vec<u64>)> {
+    let mut totals = std::collections::BTreeMap::<(String, String), u64>::new();
+    for window in history {
+        for (_, caller, callee, hits) in &window.external_edge_hits {
+            let total = totals.entry((caller.clone(), callee.clone())).or_default();
+            *total = total.saturating_add(*hits);
+        }
+    }
+    let mut edges = totals.into_iter().collect::<Vec<_>>();
+    let touches_main_image = |edge: &(String, String)| {
+        edge.0.starts_with(&format!("{main_image}!")) || edge.1.starts_with(&format!("{main_image}!"))
+    };
+    edges.sort_by(|left, right| touches_main_image(&right.0).cmp(&touches_main_image(&left.0))
+        .then_with(|| right.1.cmp(&left.1))
+        .then_with(|| left.0.0.cmp(&right.0.0)).then_with(|| left.0.1.cmp(&right.0.1)));
+    edges.truncate(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES);
+    edges.into_iter().map(|(key, _)| {
+        let windows = history.iter().map(|window| {
+            window.external_edge_hits.iter()
+                .filter(|(_, caller, callee, _)| caller == &key.0 && callee == &key.1)
+                .fold(0u64, |sum, (_, _, _, hits)| sum.saturating_add(*hits))
+        }).collect();
+        (key, windows)
+    }).collect()
+}
+
+impl DbgUi {
+    fn selected_live_sample_index(&self) -> Option<usize> {
+        if self.live_sample_history.is_empty() {
+            return None;
+        }
+        self.live_sample_selected_elapsed_ms
+            .and_then(|elapsed_ms| self.live_sample_history.iter().position(|window| window.elapsed_ms == elapsed_ms))
+            .or_else(|| Some(self.live_sample_history.len() - 1))
+    }
+
+    pub(crate) fn selected_live_sample_pc_hits(&self) -> std::collections::BTreeMap<u64, u64> {
+        let Some(window) = self.selected_live_sample_index().and_then(|index| self.live_sample_history.get(index)) else {
+            return std::collections::BTreeMap::new();
+        };
+        window.frame_hits.iter().fold(std::collections::BTreeMap::new(), |mut hits, (pc, _function, count)| {
+            let total = hits.entry(*pc).or_insert(0_u64);
+            *total = total.saturating_add(*count);
+            hits
+        })
+    }
+
+    pub(crate) fn selected_live_sample_function_hits(&self) -> std::collections::BTreeMap<u64, u64> {
+        self.selected_live_sample_index()
+            .and_then(|index| self.live_sample_history.get(index))
+            .map(|window| window.function_hits.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn live_sample_pc_timeline(&self) -> std::collections::BTreeMap<u64, Vec<u64>> {
+        let mut by_pc = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+        for ((pc, _function), windows) in live_sample_frame_timeline(&self.live_sample_history) {
+            let values = by_pc.entry(pc).or_insert_with(|| vec![0; windows.len()]);
+            for (value, hits) in values.iter_mut().zip(windows) {
+                *value = value.saturating_add(hits);
+            }
+        }
+        by_pc
+    }
+}
+
+pub(crate) fn live_sample_sparkline(values: &[u64]) -> String {
+    const LEVELS: &[char] = &[' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let maximum = values.iter().copied().max().unwrap_or(0);
+    values.iter().map(|value| {
+        if *value == 0 || maximum == 0 {
+            LEVELS[0]
+        } else {
+            LEVELS[(((*value as u128 * 8) / maximum as u128).max(1).min(8)) as usize]
+        }
+    }).collect()
+}
+
+/// Find running processes whose executable name matches the binary currently
+/// open in Lens. This keeps attach discovery useful for games and other apps
+/// without turning the dialog into an unfiltered system process browser.
+fn matching_processes(program_path: &str) -> Vec<(String, String)> {
+    let Some(program_name) = std::path::Path::new(program_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return Vec::new();
+    };
+    let Ok(output) = Command::new("ps")
+        .args(["-ww", "-axo", "pid=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut processes = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+            let pid = pid.trim();
+            let command = command.trim();
+            let executable = std::path::Path::new(command)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(command);
+            (executable.eq_ignore_ascii_case(&program_name)
+                && pid.parse::<u32>().is_ok_and(|pid| pid != std::process::id()))
+                .then(|| (pid.to_owned(), command.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    processes.sort_by(|left, right| left.0.cmp(&right.0));
+    processes
+}
+
+fn record_bounded_sample_hit<K: Clone + Ord>(
+    counts: &mut std::collections::BTreeMap<K, u64>,
+    key: K,
+    hits: u64,
+    maximum_entries: usize,
+) {
+    let total = counts.entry(key).or_default();
+    *total = total.saturating_add(hits);
+    if counts.len() > maximum_entries {
+        if let Some(coldest) = counts.iter().min_by_key(|(_, count)| *count).map(|(key, _)| key.clone()) {
+            counts.remove(&coldest);
+        }
+    }
+}
+
+/// Map sampled addresses from the main Mach-O image back to known Lens
+/// functions. macOS `sample` reports both the runtime image load address and
+/// absolute sampled PCs; subtracting the runtime base preserves ASLR handling.
+fn parse_sampled_frames(
+    report: &str,
+    bin: &crate::loader::Binary,
+    analysis: &Analysis,
+) -> MappedSampleData {
+    if !bin.format.starts_with("Mach-O ") {
+        return MappedSampleData::default();
+    }
+    let Some(report_path) = report.lines().find_map(|line| {
+        line.trim().strip_prefix("Path:").map(str::trim).filter(|path| !path.is_empty())
+    }) else {
+        return MappedSampleData::default();
+    };
+    let report_path = std::path::Path::new(report_path);
+    let binary_path = std::path::Path::new(&bin.path);
+    let same_image = match (std::fs::canonicalize(report_path), std::fs::canonicalize(binary_path)) {
+        (Ok(report_path), Ok(binary_path)) => report_path == binary_path,
+        _ => report_path == binary_path,
+    };
+    if !same_image {
+        return MappedSampleData::default();
+    }
+    let Some(image_name) = std::path::Path::new(&bin.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return MappedSampleData::default();
+    };
+    let Some(runtime_base) = report.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("Load Address:")?.trim();
+        u64::from_str_radix(value.strip_prefix("0x").unwrap_or(value), 16).ok()
+    }) else {
+        return MappedSampleData::default();
+    };
+    let Some(static_base) = bin.segments.iter()
+        .filter(|segment| segment.name.starts_with("__TEXT,") && segment.exec)
+        .filter_map(|segment| segment.file_offset.and_then(|offset| segment.start.checked_sub(offset)))
+        .min()
+    else {
+        return MappedSampleData::default();
+    };
+
+    let mut in_call_graph = false;
+    let mut frame_counts = std::collections::BTreeMap::<(u64, u64), u64>::new();
+    let mut edge_counts = std::collections::BTreeMap::<(u64, u64), u64>::new();
+    let mut external_edge_counts = std::collections::BTreeMap::<(String, String, String), u64>::new();
+    let mut thread_counts = std::collections::BTreeMap::<(String, u64), u64>::new();
+    let mut other_image_counts = std::collections::BTreeMap::<(String, String, String), u64>::new();
+    let mut current_thread: Option<String> = None;
+    let mut thread_base_sample_column: Option<usize> = None;
+    let mut stack = Vec::<Option<SampledFrameKey>>::new();
+    for line in report.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Call graph:" {
+            in_call_graph = true;
+            continue;
+        }
+        if in_call_graph && trimmed == "Binary Images:" {
+            break;
+        }
+        if !in_call_graph {
+            continue;
+        }
+        if trimmed.starts_with("Thread_") || trimmed.contains(" Thread_") {
+            current_thread = trimmed.find("Thread_").map(|start| {
+                trimmed[start..].split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                    .next().unwrap_or("Thread_unknown").chars().take(64).collect()
+            });
+            thread_base_sample_column = None;
+            stack.clear();
+            continue;
+        }
+        let Some(marker @ ('+' | '!')) = trimmed.chars().next() else {
+            continue;
+        };
+        let after_marker = &trimmed[marker.len_utf8()..];
+        // `sample` prefixes tree rows with `+`/`!`; find the decimal sample
+        // count rather than assuming it is the first whitespace-delimited token.
+        let Some(sample_token) = after_marker.split_whitespace().find(|token| token.parse::<u64>().is_ok()) else {
+            stack.clear();
+            continue;
+        };
+        let sample_count = sample_token.parse::<u64>().unwrap_or(0);
+        let sample_column = after_marker.find(sample_token).unwrap_or(0);
+        let base_column = *thread_base_sample_column.get_or_insert(sample_column);
+        let depth_delta = sample_column.saturating_sub(base_column);
+        let depth = if sample_column >= base_column && depth_delta % 2 == 0 {
+            let depth = depth_delta / 2;
+            if stack.len() <= depth {
+                stack.resize(depth + 1, None);
+            } else {
+                stack.truncate(depth + 1);
+            }
+            Some(depth)
+        } else {
+            // `sample` aligns split hot branches in fixed-width columns. Use
+            // each row's sample-count column to recover their common stack
+            // depth instead of discarding rows whose prefix contains `!`,
+            // `:`, or `|` tree markers.
+            stack.clear();
+            None
+        };
+        let Some(runtime_pc) = line.rsplit_once('[')
+            .and_then(|(_, tail)| tail.split(']').next())
+            .map(str::trim)
+            .and_then(|address| u64::from_str_radix(address.strip_prefix("0x").unwrap_or(address), 16).ok())
+        else {
+            if let Some(depth) = depth { stack[depth] = None; }
+            continue;
+        };
+        let is_main_image = line.to_ascii_lowercase().contains(&format!("(in {image_name})"));
+        let external_frame = if !is_main_image {
+            sampled_external_symbol(trimmed)
+        } else {
+            None
+        };
+        if let Some((image, symbol)) = &external_frame {
+                let thread = current_thread.clone().unwrap_or_else(|| "Thread_unknown".into());
+                let hits = other_image_counts.entry((thread, image.clone(), symbol.clone())).or_default();
+                *hits = hits.saturating_add(sample_count);
+        }
+        let mapped = if is_main_image {
+            runtime_pc.checked_sub(runtime_base)
+                .and_then(|offset| static_base.checked_add(offset))
+                .filter(|static_pc| bin.segment_of(*static_pc).is_some_and(|segment| segment.exec))
+                .and_then(|static_pc| analysis.function_containing(static_pc).map(|function| (static_pc, function.start)))
+        } else {
+            None
+        };
+        if let Some((static_pc, function)) = mapped {
+            let hits = frame_counts.entry((static_pc, function)).or_default();
+            *hits = hits.saturating_add(sample_count);
+            if let Some(thread) = &current_thread {
+                let thread_hits = thread_counts.entry((thread.clone(), function)).or_default();
+                *thread_hits = thread_hits.saturating_add(sample_count);
+            }
+            if let Some(depth) = depth {
+                if depth > 0 {
+                    if let Some(Some(caller)) = stack.get(depth - 1) {
+                        if let SampledFrameKey::Main(caller_function) = caller {
+                            let edge_hits = edge_counts.entry((*caller_function, function)).or_default();
+                            *edge_hits = edge_hits.saturating_add(sample_count);
+                        } else {
+                            let thread = current_thread.clone().unwrap_or_else(|| "Thread_unknown".into());
+                            let caller = sampled_frame_label(caller, &image_name, analysis);
+                            let callee = format!("{image_name}!{}", sampled_function_name(function, analysis));
+                            let edge_hits = external_edge_counts.entry((thread, caller, callee)).or_default();
+                            *edge_hits = edge_hits.saturating_add(sample_count);
+                        }
+                    }
+                }
+                stack[depth] = Some(SampledFrameKey::Main(function));
+            }
+        } else if let (Some(depth), Some((image, symbol))) = (depth, external_frame) {
+            if depth > 0 {
+                if let Some(Some(caller)) = stack.get(depth - 1) {
+                    let thread = current_thread.clone().unwrap_or_else(|| "Thread_unknown".into());
+                    let caller = sampled_frame_label(caller, &image_name, analysis);
+                    let callee = format!("{image}!{symbol}");
+                    let edge_hits = external_edge_counts.entry((thread, caller, callee)).or_default();
+                    *edge_hits = edge_hits.saturating_add(sample_count);
+                }
+            }
+            stack[depth] = Some(SampledFrameKey::External(image, symbol));
+        } else if let Some(depth) = depth {
+            stack[depth] = None;
+        }
+    }
+    let mut external_edges = external_edge_counts.into_iter()
+        .map(|((thread, caller, callee), hits)| (thread, caller, callee, hits))
+        .collect::<Vec<_>>();
+    let touches_main_image = |edge: &(String, String, String, u64)| {
+        edge.1.starts_with(&format!("{image_name}!")) || edge.2.starts_with(&format!("{image_name}!"))
+    };
+    external_edges.sort_by(|left, right| touches_main_image(right).cmp(&touches_main_image(left))
+        .then_with(|| right.3.cmp(&left.3))
+        .then_with(|| left.0.cmp(&right.0)).then_with(|| left.1.cmp(&right.1)).then_with(|| left.2.cmp(&right.2)));
+    external_edges.truncate(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES);
+    let mut other_image_frames = other_image_counts.into_iter()
+        .map(|((thread, image, symbol), hits)| (thread, image, symbol, hits))
+        .collect::<Vec<_>>();
+    other_image_frames.sort_by(|left, right| right.3.cmp(&left.3)
+        .then_with(|| left.0.cmp(&right.0)).then_with(|| left.1.cmp(&right.1)).then_with(|| left.2.cmp(&right.2)));
+    other_image_frames.truncate(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_FRAMES);
+    MappedSampleData {
+        frames: frame_counts.into_iter().map(|((pc, function), hits)| (pc, function, hits)).collect(),
+        adjacent_edges: edge_counts.into_iter().map(|((caller, callee), hits)| (caller, callee, hits)).collect(),
+        external_edges,
+        thread_functions: thread_counts.into_iter().map(|((thread, function), hits)| (thread, function, hits)).collect(),
+        other_image_frames,
+    }
+}
+
+fn sampled_function_name(function: u64, analysis: &Analysis) -> String {
+    analysis.names.get(&function).map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{function:X}"))
+}
+
+fn sampled_frame_label(frame: &SampledFrameKey, main_image: &str, analysis: &Analysis) -> String {
+    match frame {
+        SampledFrameKey::Main(function) => format!("{main_image}!{}", sampled_function_name(*function, analysis)),
+        SampledFrameKey::External(image, symbol) => format!("{image}!{symbol}"),
+    }
+}
+
+fn main_function_for_sampled_edge(
+    caller: &str,
+    callee: &str,
+    main_image: &str,
+    names: &HashMap<u64, (String, NameKind)>,
+) -> Option<u64> {
+    [caller, callee].into_iter().find_map(|frame| {
+        let (image, name) = frame.split_once('!')?;
+        if image != main_image { return None; }
+        if let Some(address) = name.strip_prefix("sub_").and_then(|hex| u64::from_str_radix(hex, 16).ok()) {
+            return Some(address);
+        }
+        names.iter().find_map(|(&address, (candidate, _))| (candidate == name).then_some(address))
+    })
+}
+
+fn sampled_external_symbol(line: &str) -> Option<(String, String)> {
+    let (prefix, image_tail) = line.split_once("(in ")?;
+    let image = image_tail.split(')').next()?.trim();
+    if !resolved_external_sample(image, "resolved") {
+        return None;
+    }
+    let mut saw_count = false;
+    let mut symbol_parts = Vec::new();
+    for token in prefix.split_whitespace() {
+        if !saw_count && token.parse::<u64>().is_ok() {
+            saw_count = true;
+            continue;
+        }
+        if saw_count {
+            // Some `sample` formats include the raw frame address before
+            // the symbol; keep the display focused on the image and name.
+            if !token.starts_with("0x") && !token.starts_with("0X") {
+                symbol_parts.push(token);
+            }
+        }
+    }
+    if !saw_count || symbol_parts.is_empty() {
+        return None;
+    }
+    let image: String = image.chars().take(96).collect();
+    let symbol: String = symbol_parts.join(" ").chars().take(192).collect();
+    resolved_external_sample(&image, &symbol).then_some((image, symbol))
+}
+
+fn resolved_external_sample(image: &str, symbol: &str) -> bool {
+    let image = image.trim();
+    let symbol = symbol.trim();
+    !image.is_empty()
+        && !image.eq_ignore_ascii_case("???")
+        && !image.to_ascii_lowercase().contains("unknown binary")
+        && !symbol.is_empty()
+        && !symbol.chars().all(|character| character == '?')
+}
+
+/// Capture one bounded macOS stack-sampling report without issuing an LLDB
+/// pause. `sample` runs off the UI thread and writes to a unique temporary
+/// file because the system utility does not reliably stream its report to stdout.
+#[cfg(target_os = "macos")]
+fn start_live_sample(pid: String) -> Receiver<Result<String, String>> {
+    let (tx, rx) = channel();
+    let worker_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("lens-live-sample".into())
+        .spawn(move || {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let report_path = std::env::temp_dir().join(format!("lens-sample-{}-{nonce}.txt", pid));
+            let result = Command::new("/usr/bin/sample")
+                .args([pid.as_str(), "1", "10", "-mayDie", "-file"])
+                .arg(&report_path)
+                .output()
+                .map_err(|error| format!("Couldn't start macOS sample: {error}"))
+                .and_then(|output| {
+                    if !output.status.success() {
+                        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                        return Err(if detail.is_empty() {
+                            format!("macOS sample exited with {}", output.status)
+                        } else {
+                            detail
+                        });
+                    }
+                    let file = File::open(&report_path)
+                        .map_err(|error| format!("Couldn't open the sample report: {error}"))?;
+                    let mut bytes = Vec::with_capacity(MAX_LIVE_SAMPLE_BYTES + 1);
+                    file.take((MAX_LIVE_SAMPLE_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| format!("Couldn't read the sample report: {error}"))?;
+                    let truncated = bytes.len() > MAX_LIVE_SAMPLE_BYTES;
+                    let mut report = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_LIVE_SAMPLE_BYTES)]).into_owned();
+                    if truncated {
+                        report.push_str("\n\n[Report truncated at 128 KiB by Lens.]");
+                    }
+                    Ok(report)
+                });
+            let _ = std::fs::remove_file(&report_path);
+            let _ = worker_tx.send(result);
+        });
+    if let Err(error) = spawned {
+        let _ = tx.send(Err(format!("Couldn't start the sampling worker: {error}")));
+    }
+    rx
 }
 
 impl Drop for Dbg {
@@ -223,6 +841,13 @@ mod tests {
 
 fn clean(line: &str) -> String {
     line.replace("(lldb) ", "").trim_end().to_string()
+}
+
+fn lldb_process_pid(lines: &[String]) -> Option<String> {
+    lines.iter().find_map(|line| {
+        let value = line.trim().strip_prefix("Process ")?.split_whitespace().next()?;
+        value.parse::<libc::pid_t>().ok().filter(|pid| *pid > 0).map(|pid| pid.to_string())
+    })
 }
 
 fn bounded_watch_output(lines: &[String]) -> String {
@@ -1772,6 +2397,8 @@ impl Dbg {
             ready: false,
             last_cmd: String::new(),
             state: RunState::Starting,
+            local_target: remote.is_empty(),
+            target_pid: if remote.is_empty() && !attach_pid.is_empty() { Some(attach_pid.to_owned()) } else { None },
             slide: 0,
             pc: None,
             regs: vec![],
@@ -2116,6 +2743,9 @@ impl Dbg {
             }
             Kind::Launch | Kind::Resume | Kind::TraceStep => {
                 self.log_console_lines(lines.iter().cloned());
+                if self.local_target && self.target_pid.is_none() {
+                    self.target_pid = lldb_process_pid(&lines);
+                }
                 if let Some(reason) = lines.iter().find(|line| line.contains("stop reason")) {
                     self.retain_dynamic_event(reason.clone());
                 }
@@ -2361,6 +2991,20 @@ impl LensApp {
         let capture_strings = self.tools2.dbg.behavior_watch && self.tools2.dbg.behavior_strings;
         match Dbg::start(&path, arch, &args, &remote, &pid, hardware, &bps, &conditions, &behavior_sites, l.bin.arch, &argument_registers, capture_strings) {
             Ok(d) => {
+                self.tools2.dbg.live_sample_standalone_pid = None;
+                self.tools2.dbg.live_sample_enabled = false;
+                self.tools2.dbg.live_sample_rx = None;
+                self.tools2.dbg.live_sample_report.clear();
+                self.tools2.dbg.live_sample_status.clear();
+                self.tools2.dbg.live_sample_binary_path = path.clone();
+                self.tools2.dbg.live_sample_totals.clear();
+                self.tools2.dbg.live_sample_frame_totals.clear();
+                self.tools2.dbg.live_sample_edge_totals.clear();
+                self.tools2.dbg.live_sample_thread_totals.clear();
+                self.tools2.dbg.live_sample_count = 0;
+                self.tools2.dbg.live_sample_started_at = None;
+                self.tools2.dbg.live_sample_history.clear();
+                self.tools2.dbg.live_sample_selected_elapsed_ms = None;
                 self.dbg = Some(d);
                 if watch_requested && !local_launch {
                     self.logm("Behavior API watchpoints require a local launch; no automatic breakpoints were added.");
@@ -2377,23 +3021,259 @@ impl LensApp {
     }
 
     pub fn poll_debugger(&mut self, ctx: &egui::Context) {
+        if let Some((path, size)) = self.loaded().map(|loaded| (loaded.bin.path.clone(), loaded.bin.file_size)) {
+            let identity = (path.clone(), size);
+            if self.tools2.dbg.live_sample_profile_identity.as_ref() != Some(&identity) {
+                self.tools2.dbg.live_sample_profile_identity = Some(identity);
+                self.tools2.dbg.live_sample_binary_path = path.clone();
+                self.tools2.dbg.live_sample_report.clear();
+                self.tools2.dbg.live_sample_totals.clear();
+                self.tools2.dbg.live_sample_frame_totals.clear();
+                self.tools2.dbg.live_sample_edge_totals.clear();
+                self.tools2.dbg.live_sample_thread_totals.clear();
+                self.tools2.dbg.live_sample_history.clear();
+                self.tools2.dbg.live_sample_selected_elapsed_ms = None;
+                self.tools2.dbg.live_sample_count = 0;
+                self.tools2.dbg.live_sample_started_at = None;
+                self.tools2.dbg.live_sample_elapsed_offset_ms = 0;
+                self.tools2.dbg.live_sample_standalone_pid = None;
+                self.tools2.dbg.live_sample_enabled = false;
+                if let Some(profile) = crate::store::load_live_sample_profile(&path, size) {
+                    let read_hits = |name: &str| -> std::collections::BTreeMap<u64, u64> {
+                        profile.get(name).and_then(serde_json::Value::as_array).into_iter().flatten()
+                            .take(MAX_LIVE_SAMPLE_FUNCTIONS)
+                            .filter_map(|row| Some((row.get(0)?.as_u64()?, row.get(1)?.as_u64()?)))
+                            .collect()
+                    };
+                    self.tools2.dbg.live_sample_totals = read_hits("functions");
+                    self.tools2.dbg.live_sample_frame_totals = profile.get("frames").and_then(serde_json::Value::as_array).into_iter().flatten()
+                        .take(MAX_LIVE_SAMPLE_FRAMES)
+                        .filter_map(|row| Some(((row.get(0)?.as_u64()?, row.get(1)?.as_u64()?), row.get(2)?.as_u64()?)))
+                        .collect();
+                    self.tools2.dbg.live_sample_edge_totals = profile.get("edges").and_then(serde_json::Value::as_array).into_iter().flatten()
+                        .take(MAX_LIVE_SAMPLE_EDGES)
+                        .filter_map(|row| Some(((row.get(0)?.as_u64()?, row.get(1)?.as_u64()?), row.get(2)?.as_u64()?)))
+                        .collect();
+                    self.tools2.dbg.live_sample_thread_totals = profile.get("thread_functions").and_then(serde_json::Value::as_array).into_iter().flatten()
+                        .take(MAX_LIVE_SAMPLE_THREAD_FUNCTIONS)
+                        .filter_map(|row| Some(((row.get(0)?.as_str()?.chars().take(64).collect(), row.get(1)?.as_u64()?), row.get(2)?.as_u64()?)))
+                        .collect();
+                    self.tools2.dbg.live_sample_history = profile.get("history").and_then(serde_json::Value::as_array).into_iter().flatten()
+                        .rev().take(MAX_LIVE_SAMPLE_WINDOWS).collect::<Vec<_>>().into_iter().rev()
+                        .filter_map(|row| {
+                            let elapsed_ms = row.get("elapsed_ms")?.as_u64()?;
+                            let function_hits = row.get("function_hits")?.as_array()?.iter()
+                                .filter_map(|hit| Some((hit.get(0)?.as_u64()?, hit.get(1)?.as_u64()?))).collect();
+                            let frame_hits = row.get("frame_hits").and_then(serde_json::Value::as_array).into_iter().flatten()
+                                .take(MAX_LIVE_SAMPLE_WINDOW_FRAMES)
+                                .filter_map(|hit| Some((hit.get(0)?.as_u64()?, hit.get(1)?.as_u64()?, hit.get(2)?.as_u64()?)))
+                                .collect();
+                            let edge_hits = row.get("edge_hits").and_then(serde_json::Value::as_array).into_iter().flatten()
+                                .take(MAX_LIVE_SAMPLE_WINDOW_EDGES)
+                                .filter_map(|hit| Some((hit.get(0)?.as_u64()?, hit.get(1)?.as_u64()?, hit.get(2)?.as_u64()?)))
+                                .collect();
+                            let external_edge_hits: Vec<(String, String, String, u64)> = row.get("external_edge_hits").and_then(serde_json::Value::as_array).into_iter().flatten()
+                                .take(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES)
+                                .filter_map(|hit| Some((
+                                    hit.get(0)?.as_str()?.chars().take(64).collect::<String>(),
+                                    hit.get(1)?.as_str()?.chars().take(288).collect::<String>(),
+                                    hit.get(2)?.as_str()?.chars().take(288).collect::<String>(),
+                                    hit.get(3)?.as_u64()?,
+                                )))
+                                .collect();
+                            let thread_hits = row.get("thread_hits").and_then(serde_json::Value::as_array).into_iter().flatten()
+                                .take(MAX_LIVE_SAMPLE_WINDOW_THREAD_HOTSPOTS)
+                                .filter_map(|hit| Some((hit.get(0)?.as_str()?.chars().take(64).collect(), hit.get(1)?.as_u64()?, hit.get(2)?.as_u64()?)))
+                                .collect();
+                            let other_image_hits: Vec<(String, String, String, u64)> = row.get("other_image_hits").and_then(serde_json::Value::as_array).into_iter().flatten()
+                                .take(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_FRAMES)
+                                .filter_map(|hit| Some((
+                                    hit.get(0)?.as_str()?.chars().take(64).collect::<String>(),
+                                    hit.get(1)?.as_str()?.chars().take(96).collect::<String>(),
+                                    hit.get(2)?.as_str()?.chars().take(192).collect::<String>(),
+                                    hit.get(3)?.as_u64()?,
+                                )))
+                                .filter(|(_, image, symbol, _)| resolved_external_sample(image, symbol))
+                                .collect();
+                            Some(LiveSampleWindow { elapsed_ms, function_hits, frame_hits, edge_hits, external_edge_hits, thread_hits, other_image_hits })
+                        }).collect();
+                    while self.tools2.dbg.live_sample_history.len() > MAX_LIVE_SAMPLE_WINDOWS {
+                        self.tools2.dbg.live_sample_history.pop_front();
+                    }
+                    self.tools2.dbg.live_sample_count = profile.get("completed_sample_windows").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    self.tools2.dbg.live_sample_count = self.tools2.dbg.live_sample_count.min(1_000_000_000);
+                    self.tools2.dbg.live_sample_report = profile.get("last_report").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                    while self.tools2.dbg.live_sample_report.len() > MAX_LIVE_SAMPLE_BYTES {
+                        self.tools2.dbg.live_sample_report.pop();
+                    }
+                    self.tools2.dbg.live_sample_elapsed_offset_ms = self.tools2.dbg.live_sample_history.back().map(|window| window.elapsed_ms).unwrap_or(0);
+                    if self.tools2.dbg.live_sample_count > 0 {
+                        self.tools2.dbg.live_sample_status = "Restored the most recent saved sample profile. Resume sampling to collect new windows.".into();
+                    }
+                }
+            }
+        }
         let follow = self.tools2.dbg.follow;
+        let sample_result = match self.tools2.dbg.live_sample_rx.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.tools2.dbg.live_sample_rx = None;
+                self.tools2.dbg.live_sample_enabled = false;
+                self.tools2.dbg.live_sample_status = "Live sample stopped: sampler exited before returning a report.".into();
+                None
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => None,
+        };
+        if let Some(result) = sample_result {
+            self.tools2.dbg.live_sample_rx = None;
+            match result {
+                Ok(report) => {
+                    let mapped_frames = self.loaded().map(|loaded| {
+                        if loaded.bin.path == self.tools2.dbg.live_sample_binary_path {
+                            parse_sampled_frames(&report, &loaded.bin, &loaded.an)
+                        } else {
+                            MappedSampleData::default()
+                        }
+                    }).unwrap_or_default();
+                    let mut window_counts = std::collections::BTreeMap::<u64, u64>::new();
+                    let mut window_frame_counts = std::collections::BTreeMap::<(u64, u64), u64>::new();
+                    let mut window_edge_counts = std::collections::BTreeMap::<(u64, u64), u64>::new();
+                    let mut window_thread_counts = std::collections::BTreeMap::<(String, u64), u64>::new();
+                    for (pc, function, hits) in mapped_frames.frames {
+                        let window_hits = window_counts.entry(function).or_default();
+                        *window_hits = window_hits.saturating_add(hits);
+                        let frame_hits = window_frame_counts.entry((pc, function)).or_default();
+                        *frame_hits = frame_hits.saturating_add(hits);
+                        record_bounded_sample_hit(
+                            &mut self.tools2.dbg.live_sample_totals,
+                            function,
+                            hits,
+                            MAX_LIVE_SAMPLE_FUNCTIONS,
+                        );
+                        record_bounded_sample_hit(
+                            &mut self.tools2.dbg.live_sample_frame_totals,
+                            (pc, function),
+                            hits,
+                            MAX_LIVE_SAMPLE_FRAMES,
+                        );
+                    }
+                    for (caller, callee, hits) in mapped_frames.adjacent_edges {
+                        let window_hits = window_edge_counts.entry((caller, callee)).or_default();
+                        *window_hits = window_hits.saturating_add(hits);
+                        record_bounded_sample_hit(
+                            &mut self.tools2.dbg.live_sample_edge_totals,
+                            (caller, callee),
+                            hits,
+                            MAX_LIVE_SAMPLE_EDGES,
+                        );
+                    }
+                    for (thread, function, hits) in mapped_frames.thread_functions {
+                        let window_hits = window_thread_counts.entry((thread.clone(), function)).or_default();
+                        *window_hits = window_hits.saturating_add(hits);
+                        record_bounded_sample_hit(
+                            &mut self.tools2.dbg.live_sample_thread_totals,
+                            (thread, function),
+                            hits,
+                            MAX_LIVE_SAMPLE_THREAD_FUNCTIONS,
+                        );
+                    }
+                    let window_external_edge_hits = mapped_frames.external_edges;
+                    let mut window_hotspots = window_counts.into_iter().collect::<Vec<_>>();
+                    window_hotspots.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                    window_hotspots.truncate(MAX_LIVE_SAMPLE_WINDOW_HOTSPOTS);
+                    let mut window_frame_hotspots = window_frame_counts.into_iter()
+                        .map(|((pc, function), hits)| (pc, function, hits)).collect::<Vec<_>>();
+                    window_frame_hotspots.sort_by(|left, right| right.2.cmp(&left.2)
+                        .then_with(|| left.0.cmp(&right.0)).then_with(|| left.1.cmp(&right.1)));
+                    window_frame_hotspots.truncate(MAX_LIVE_SAMPLE_WINDOW_FRAMES);
+                    let mut window_edge_hotspots = window_edge_counts.into_iter().map(|((caller, callee), hits)| (caller, callee, hits)).collect::<Vec<_>>();
+                    window_edge_hotspots.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)).then_with(|| left.1.cmp(&right.1)));
+                    window_edge_hotspots.truncate(MAX_LIVE_SAMPLE_WINDOW_EDGES);
+                    let mut window_thread_hotspots = window_thread_counts.into_iter()
+                        .map(|((thread, function), hits)| (thread, function, hits)).collect::<Vec<_>>();
+                    window_thread_hotspots.sort_by(|left, right| right.2.cmp(&left.2)
+                        .then_with(|| left.0.cmp(&right.0)).then_with(|| left.1.cmp(&right.1)));
+                    window_thread_hotspots.truncate(MAX_LIVE_SAMPLE_WINDOW_THREAD_HOTSPOTS);
+                    let window_other_image_hits = mapped_frames.other_image_frames;
+                    let elapsed_ms = self.tools2.dbg.live_sample_elapsed_offset_ms.saturating_add(self.tools2.dbg.live_sample_started_at
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        .as_millis()
+                        .min(u64::MAX as u128) as u64);
+                    self.tools2.dbg.live_sample_history.push_back(LiveSampleWindow {
+                        elapsed_ms,
+                        function_hits: window_hotspots,
+                        frame_hits: window_frame_hotspots,
+                        edge_hits: window_edge_hotspots,
+                        external_edge_hits: window_external_edge_hits,
+                        thread_hits: window_thread_hotspots,
+                        other_image_hits: window_other_image_hits,
+                    });
+                    while self.tools2.dbg.live_sample_history.len() > MAX_LIVE_SAMPLE_WINDOWS {
+                        self.tools2.dbg.live_sample_history.pop_front();
+                    }
+                    self.tools2.dbg.live_sample_count = self.tools2.dbg.live_sample_count.saturating_add(1);
+                    self.tools2.dbg.live_sample_report = report;
+                    self.tools2.dbg.live_sample_status = "Latest one-second sample captured. Stacks are statistical observations, not a complete trace.".into();
+                    if let Some((path, size)) = self.tools2.dbg.live_sample_profile_identity.as_ref() {
+                        let profile = serde_json::json!({
+                            "completed_sample_windows": self.tools2.dbg.live_sample_count,
+                            "functions": self.tools2.dbg.live_sample_totals.iter().map(|(address, hits)| [*address, *hits]).collect::<Vec<_>>(),
+                            "frames": self.tools2.dbg.live_sample_frame_totals.iter().map(|((pc, function), hits)| [*pc, *function, *hits]).collect::<Vec<_>>(),
+                            "edges": self.tools2.dbg.live_sample_edge_totals.iter().map(|((caller, callee), hits)| [*caller, *callee, *hits]).collect::<Vec<_>>(),
+                            "thread_functions": self.tools2.dbg.live_sample_thread_totals.iter().map(|((thread, function), hits)| serde_json::json!([thread, function, hits])).collect::<Vec<_>>(),
+                            "history": self.tools2.dbg.live_sample_history.iter().map(|window| serde_json::json!({"elapsed_ms": window.elapsed_ms, "function_hits": window.function_hits, "frame_hits": window.frame_hits, "edge_hits": window.edge_hits, "external_edge_hits": window.external_edge_hits, "thread_hits": window.thread_hits, "other_image_hits": window.other_image_hits})).collect::<Vec<_>>(),
+                            "last_report": self.tools2.dbg.live_sample_report,
+                        });
+                        if let Err(error) = crate::store::save_live_sample_profile(path, *size, &profile) {
+                            self.tools2.dbg.live_sample_status = format!("Sample captured; couldn't save profile: {error}");
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.tools2.dbg.live_sample_enabled = false;
+                    self.tools2.dbg.live_sample_status = format!("Live sample stopped: {error}");
+                }
+            }
+        }
         let mut goto = None;
         let mut pc = None;
+        let mut trace_hits = std::collections::BTreeMap::new();
         if let Some(d) = &mut self.dbg {
             if let Some(a) = d.poll() {
                 goto = Some(a);
             }
             pc = d.pc.filter(|_| d.state == RunState::Stopped);
+            for address in &d.trace {
+                let hits = trace_hits.entry(*address).or_insert(0_u64);
+                *hits = hits.saturating_add(1);
+            }
             if !matches!(d.state, RunState::Exited) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
+        }
+        #[cfg(target_os = "macos")]
+        if self.tools2.dbg.live_sample_enabled && self.tools2.dbg.live_sample_rx.is_none() {
+            let pid = self.tools2.dbg.live_sample_standalone_pid.clone().or_else(|| {
+                self.dbg.as_ref()
+                    .filter(|debugger| debugger.state == RunState::Running)
+                    .and_then(|debugger| debugger.target_pid.clone())
+            });
+            if let Some(pid) = pid {
+                self.tools2.dbg.live_sample_started_at.get_or_insert_with(std::time::Instant::now);
+                self.tools2.dbg.live_sample_status = "Refreshing one-second samples while the target runs…".into();
+                self.tools2.dbg.live_sample_rx = Some(start_live_sample(pid));
+            }
+        }
+        if self.tools2.dbg.live_sample_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         if let State::Ready(l) = &mut self.state {
             l.dbg_pc = match &self.tools2.dbg.replay {
                 Some(replay) => Some(replay.pc()).filter(|&a| l.bin.is_mapped(a)),
                 None => pc,
             };
+            l.dbg_trace_hits = trace_hits;
         }
         let mapped = goto.map(|a| self.loaded().map(|l| l.bin.is_mapped(a)).unwrap_or(false)).unwrap_or(false);
         if let (Some(a), true, true) = (goto, follow, mapped) {
@@ -2408,6 +3288,14 @@ impl LensApp {
         let p = self.p;
         let mut open = true;
         let ready = self.loaded().is_some();
+        let program_path = self.loaded().map(|loaded| loaded.bin.path.clone()).unwrap_or_default();
+        let sample_binary_matches = self.loaded().is_some_and(|loaded| {
+            loaded.bin.path == self.tools2.dbg.live_sample_binary_path
+        });
+        let sample_names = self.loaded().map(|loaded| loaded.names.clone());
+        let sample_main_image = std::path::Path::new(&program_path).file_name()
+            .and_then(|name| name.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let sample_analysis_names = self.loaded().map(|loaded| loaded.an.names.clone());
         let dynamic_trace: Vec<(u64, String, Vec<String>)> = match (&self.dbg, self.loaded()) {
             (Some(d), Some(l)) => d.trace.iter().rev().filter_map(|address| {
                 let function = l.an.function_containing(*address)?;
@@ -2417,6 +3305,38 @@ impl LensApp {
             }).collect(),
             _ => vec![],
         };
+        let sampled_rows = if sample_binary_matches { self.loaded().map(|loaded| {
+            let mut rows = self.tools2.dbg.live_sample_totals.iter().map(|(&address, &hits)| {
+                let name = loaded.names.get(&address).map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| format!("sub_{address:X}"));
+                (address, hits, name)
+            }).collect::<Vec<_>>();
+            rows.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            rows.truncate(30);
+            rows
+        }).unwrap_or_default() } else { Vec::new() };
+        let sampled_frame_rows = if sample_binary_matches { self.loaded().map(|loaded| {
+            let mut rows = self.tools2.dbg.live_sample_frame_totals.iter().map(|(&(pc, function), &hits)| {
+                let name = loaded.names.get(&function).map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| format!("sub_{function:X}"));
+                (pc, function, hits, name)
+            }).collect::<Vec<_>>();
+            rows.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+            rows.truncate(30);
+            rows
+        }).unwrap_or_default() } else { Vec::new() };
+        let sampled_edge_rows = if sample_binary_matches { self.loaded().map(|loaded| {
+            let mut rows = self.tools2.dbg.live_sample_edge_totals.iter().map(|(&(caller, callee), &hits)| {
+                let caller_name = loaded.names.get(&caller).map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| format!("sub_{caller:X}"));
+                let callee_name = loaded.names.get(&callee).map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| format!("sub_{callee:X}"));
+                (caller, callee, hits, caller_name, callee_name)
+            }).collect::<Vec<_>>();
+            rows.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)).then_with(|| left.1.cmp(&right.1)));
+            rows.truncate(24);
+            rows
+        }).unwrap_or_default() } else { Vec::new() };
         let runtime_calls: Vec<RuntimeCall> = match (&self.dbg, self.loaded()) {
             (Some(d), Some(l)) => observed_runtime_calls(&d.trace, d.trace_total_steps.saturating_sub(d.trace.len() as u64), &l.an, &l.names, &l.det.threat_signals),
             _ => vec![],
@@ -2492,7 +3412,13 @@ impl LensApp {
         let bin = self.loaded().map(|l| l.bin.clone());
         let mut replay_error = None;
         let mut navigate_replay = false;
-        egui::Window::new("Debugger").open(&mut open).default_size([760.0, 560.0]).show(ctx, |ui| {
+        egui::Window::new("Debugger")
+            .open(&mut open)
+            .default_size([760.0, 560.0])
+            .max_height((ctx.content_rect().height() - 32.0).max(240.0))
+            .vscroll(true)
+            .resizable(true)
+            .show(ctx, |ui| {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if self.tools2.dbg.replay.is_none() && self.native_session_ui(ui) {
                 return;
@@ -2571,7 +3497,409 @@ impl LensApp {
                     ui.horizontal(|ui| {
                         ui.label("or attach PID");
                         ui.add(TextEdit::singleline(&mut ui_state.attach_pid).desired_width(140.0).hint_text("process ID").font(FontId::monospace(13.0)));
+                        if ui.button("Find running copy").clicked() {
+                            ui_state.attach_candidates = matching_processes(&program_path);
+                        }
                     });
+                    if !ui_state.attach_candidates.is_empty() {
+                        let selected = ui_state.attach_candidates.iter()
+                            .find(|(pid, _)| pid == &ui_state.attach_pid)
+                            .map(|(pid, command)| format!("{command} · PID {pid}"))
+                            .unwrap_or_else(|| "Choose matching process…".into());
+                        egui::ComboBox::from_id_salt("debugger_attach_candidate")
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (pid, command) in &ui_state.attach_candidates {
+                                    if ui.selectable_label(
+                                        ui_state.attach_pid == *pid,
+                                        format!("{command} · PID {pid}"),
+                                    ).clicked() {
+                                        ui_state.attach_pid = pid.clone();
+                                    }
+                                }
+                            });
+                    } else if !program_path.is_empty() {
+                        ui.label(RichText::new("Find running copy lists processes with the same executable name as the open binary.").small().color(p.faint));
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        ui.separator();
+                        ui.label(RichText::new("Live process sampling · no LLDB attach").small().color(p.faint));
+                        ui.label(RichText::new("Read one-second thread-stack samples from the selected running copy and map its frames into this binary’s disassembly.").small().color(p.muted));
+                        if let Some(pid) = ui_state.live_sample_standalone_pid.clone() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Monitoring PID {pid}")).monospace().small());
+                                if ui_state.live_sample_enabled {
+                                    if ui.small_button("Stop sampling").clicked() {
+                                        ui_state.live_sample_enabled = false;
+                                        ui_state.live_sample_standalone_pid = None;
+                                        ui_state.live_sample_status = "Sampling stopped after the current window.".into();
+                                    }
+                                } else if ui.add_enabled(ui_state.live_sample_rx.is_none(), egui::Button::new("Resume sampling")).clicked() {
+                                    ui_state.live_sample_standalone_pid = Some(pid);
+                                    ui_state.live_sample_enabled = true;
+                                }
+                                if !ui_state.live_sample_status.is_empty() {
+                                    ui.label(RichText::new(&ui_state.live_sample_status).small().color(p.muted));
+                                }
+                            });
+                        } else {
+                            let selected_pid = ui_state.attach_pid.trim().to_owned();
+                            let matching = ui_state.attach_candidates.iter().any(|(pid, _)| pid == &selected_pid);
+                            if ui.add_enabled(matching && ui_state.live_sample_rx.is_none(), egui::Button::new("Start live sampling").fill(p.accent_soft)).clicked() {
+                                ui_state.live_sample_standalone_pid = Some(selected_pid);
+                                ui_state.live_sample_enabled = true;
+                                ui_state.live_sample_binary_path = program_path.clone();
+                                ui_state.live_sample_elapsed_offset_ms = ui_state.live_sample_history.back().map(|window| window.elapsed_ms).unwrap_or(0);
+                                ui_state.live_sample_status = "Capturing the first one-second window…".into();
+                                ui_state.live_sample_started_at = Some(std::time::Instant::now());
+                            }
+                        }
+                        if !ui_state.live_sample_report.is_empty() {
+                            ui.collapsing("Live activity in disassembly", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("{} one-second samples · inclusive statistical hits", ui_state.live_sample_count)).small().color(p.muted));
+                                    if ui.small_button("Export profile JSON…").clicked() {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_title("Export live sample profile")
+                                            .set_file_name("lens-live-profile.json")
+                                            .save_file()
+                                        {
+                                            let functions = ui_state.live_sample_totals.iter().map(|(&address, &hits)| {
+                                                let name = sample_names.as_ref()
+                                                    .and_then(|names| names.get(&address))
+                                                    .map(|(name, _)| name.clone())
+                                                    .unwrap_or_else(|| format!("sub_{address:X}"));
+                                                serde_json::json!({
+                                                    "function_address": format!("0x{address:016X}"),
+                                                    "function_name": name,
+                                                    "inclusive_stack_hits": hits,
+                                                })
+                                            }).collect::<Vec<_>>();
+                                            let frames = ui_state.live_sample_frame_totals.iter().map(|(&(pc, function), &hits)| {
+                                                let name = sample_names.as_ref()
+                                                    .and_then(|names| names.get(&function))
+                                                    .map(|(name, _)| name.clone())
+                                                    .unwrap_or_else(|| format!("sub_{function:X}"));
+                                                serde_json::json!({
+                                                    "frame_address": format!("0x{pc:016X}"),
+                                                    "function_address": format!("0x{function:016X}"),
+                                                    "function_name": name,
+                                                    "inclusive_stack_hits": hits,
+                                                })
+                                            }).collect::<Vec<_>>();
+                                            let edges = ui_state.live_sample_edge_totals.iter().map(|(&(caller, callee), &hits)| {
+                                                let caller_name = sample_names.as_ref().and_then(|names| names.get(&caller))
+                                                    .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{caller:X}"));
+                                                let callee_name = sample_names.as_ref().and_then(|names| names.get(&callee))
+                                                    .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{callee:X}"));
+                                                serde_json::json!({
+                                                    "caller_function_address": format!("0x{caller:016X}"),
+                                                    "caller_function_name": caller_name,
+                                                    "callee_function_address": format!("0x{callee:016X}"),
+                                                    "callee_function_name": callee_name,
+                                                    "adjacent_stack_sample_hits": hits,
+                                                })
+                                            }).collect::<Vec<_>>();
+                                            let thread_functions = ui_state.live_sample_thread_totals.iter().map(|((thread, function), hits)| {
+                                                let name = sample_names.as_ref().and_then(|names| names.get(function))
+                                                    .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{function:X}"));
+                                                serde_json::json!({
+                                                    "thread": thread,
+                                                    "function_address": format!("0x{function:016X}"),
+                                                    "function_name": name,
+                                                    "inclusive_stack_hits": hits,
+                                                })
+                                            }).collect::<Vec<_>>();
+                                            let recent_windows = ui_state.live_sample_history.iter().map(|window| {
+                                                serde_json::json!({
+                                                    "elapsed_ms": window.elapsed_ms,
+                                                    "functions": window.function_hits.iter().map(|(function, hits)| {
+                                                        let name = sample_names.as_ref()
+                                                            .and_then(|names| names.get(function))
+                                                            .map(|(name, _)| name.clone())
+                                                            .unwrap_or_else(|| format!("sub_{function:X}"));
+                                                        serde_json::json!({
+                                                            "function_address": format!("0x{function:016X}"),
+                                                            "function_name": name,
+                                                            "inclusive_stack_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>(),
+                                                    "threads": window.thread_hits.iter().map(|(thread, function, hits)| {
+                                                        let name = sample_names.as_ref().and_then(|names| names.get(function))
+                                                            .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{function:X}"));
+                                                        serde_json::json!({
+                                                            "thread": thread,
+                                                            "function_address": format!("0x{function:016X}"),
+                                                            "function_name": name,
+                                                            "inclusive_stack_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>(),
+                                                    "other_image_stack_frames": window.other_image_hits.iter().map(|(thread, image, symbol, hits)| {
+                                                        serde_json::json!({
+                                                            "thread": thread,
+                                                            "image": image,
+                                                            "symbol": symbol,
+                                                            "inclusive_stack_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>(),
+                                                    "sampled_instructions": window.frame_hits.iter().map(|(pc, function, hits)| {
+                                                        let name = sample_names.as_ref()
+                                                            .and_then(|names| names.get(function))
+                                                            .map(|(name, _)| name.clone())
+                                                            .unwrap_or_else(|| format!("sub_{function:X}"));
+                                                        serde_json::json!({
+                                                            "instruction_address": format!("0x{pc:016X}"),
+                                                            "function_address": format!("0x{function:016X}"),
+                                                            "function_name": name,
+                                                            "inclusive_stack_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>(),
+                                                    "adjacent_frame_edges": window.edge_hits.iter().map(|(caller, callee, hits)| {
+                                                        let caller_name = sample_names.as_ref().and_then(|names| names.get(caller))
+                                                            .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{caller:X}"));
+                                                        let callee_name = sample_names.as_ref().and_then(|names| names.get(callee))
+                                                            .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{callee:X}"));
+                                                        serde_json::json!({
+                                                            "caller_function_address": format!("0x{caller:016X}"),
+                                                            "caller_function_name": caller_name,
+                                                            "callee_function_address": format!("0x{callee:016X}"),
+                                                            "callee_function_name": callee_name,
+                                                            "adjacent_stack_sample_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>(),
+                                                    "cross_image_stack_relationships": window.external_edge_hits.iter().map(|(thread, caller, callee, hits)| {
+                                                        serde_json::json!({
+                                                            "thread": thread,
+                                                            "caller": caller,
+                                                            "callee": callee,
+                                                            "adjacent_stack_sample_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>(),
+                                                })
+                                            }).collect::<Vec<_>>();
+                                            let profile = serde_json::json!({
+                                                "format": "lens-live-sample-profile-v1",
+                                                "binary_path": ui_state.live_sample_binary_path,
+                                                "pid": ui_state.live_sample_standalone_pid,
+                                                "sample_window_seconds": 1,
+                                                "sampling_interval_ms": 10,
+                                                "completed_sample_windows": ui_state.live_sample_count,
+                                                "retention_limits": {
+                                                    "functions": MAX_LIVE_SAMPLE_FUNCTIONS,
+                                                    "per_window_functions": MAX_LIVE_SAMPLE_WINDOW_HOTSPOTS,
+                                                    "frame_addresses": MAX_LIVE_SAMPLE_FRAMES,
+                                                    "per_window_frame_addresses": MAX_LIVE_SAMPLE_WINDOW_FRAMES,
+                                                    "thread_functions": MAX_LIVE_SAMPLE_THREAD_FUNCTIONS,
+                                                    "per_window_thread_functions": MAX_LIVE_SAMPLE_WINDOW_THREAD_HOTSPOTS,
+                                                    "per_window_other_image_stack_frames": MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_FRAMES,
+                                                    "per_window_cross_image_stack_relationships": MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES,
+                                                    "adjacent_frame_edges": MAX_LIVE_SAMPLE_EDGES,
+                                                },
+                                                "interpretation": "Inclusive statistical stack samples; not instruction coverage or a complete execution trace. Caller frames may be return sites.",
+                                                "functions": functions,
+                                                "sampled_frames": frames,
+                                            "adjacent_frame_edges": edges,
+                                                "thread_functions": thread_functions,
+                                                "recent_windows": recent_windows,
+                                                "last_report": ui_state.live_sample_report,
+                                            });
+                                            match serde_json::to_string_pretty(&profile) {
+                                                Ok(json) => match std::fs::write(&path, json) {
+                                                    Ok(()) => ui_state.live_sample_status = format!("Profile exported to {}", path.display()),
+                                                    Err(error) => ui_state.live_sample_status = format!("Profile export failed: {error}"),
+                                                },
+                                                Err(error) => ui_state.live_sample_status = format!("Profile serialization failed: {error}"),
+                                            }
+                                        }
+                                    }
+                                });
+                                let history_len = ui_state.live_sample_history.len();
+                                if history_len > 0 {
+                                    let mut selected_index = ui_state.selected_live_sample_index().unwrap_or(history_len - 1) as i32;
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Sample window").small().color(p.muted));
+                                        let slider = egui::Slider::new(&mut selected_index, 0..=(history_len - 1) as i32)
+                                            .show_value(false);
+                                        if ui.add(slider).changed() {
+                                            ui_state.live_sample_selected_elapsed_ms = ui_state.live_sample_history
+                                                .get(selected_index.clamp(0, history_len as i32 - 1) as usize)
+                                                .map(|window| window.elapsed_ms);
+                                        }
+                                        if ui.small_button("Latest").clicked() {
+                                            ui_state.live_sample_selected_elapsed_ms = None;
+                                            selected_index = history_len as i32 - 1;
+                                        }
+                                        ui.label(RichText::new(format!("{} / {}", selected_index + 1, history_len)).small().color(p.faint));
+                                    });
+                                    let selected_index = ui_state.selected_live_sample_index().unwrap_or(history_len - 1);
+                                    if let Some(window) = ui_state.live_sample_history.get(selected_index) {
+                                        ui.label(RichText::new(format!("{:.1}s · PCs observed in this window", window.elapsed_ms as f64 / 1000.0)).small().color(p.muted));
+                                        let mut pcs = window.frame_hits.clone();
+                                        pcs.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+                                        if pcs.is_empty() {
+                                            ui.label(RichText::new("No mapped instruction addresses were retained in this window.").small().color(p.faint));
+                                        } else {
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (pc, function, hits) in pcs.iter().take(MAX_LIVE_SAMPLE_WINDOW_FRAMES) {
+                                                    let name = sample_names.as_ref().and_then(|names| names.get(function))
+                                                        .map(|(name, _)| name.as_str()).unwrap_or("unknown function");
+                                                    if ui.small_button(format!("{pc:016X} · {name} · {hits}")).clicked() {
+                                                        goto = Some(*pc);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if !window.thread_hits.is_empty() {
+                                            ui.label(RichText::new("Thread activity in this window").small().color(p.muted));
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (thread, function, hits) in &window.thread_hits {
+                                                    let name = sample_names.as_ref().and_then(|names| names.get(function))
+                                                        .map(|(name, _)| name.as_str()).unwrap_or("unknown function");
+                                                    if ui.small_button(format!("{thread} · {name} · {hits}")).clicked() {
+                                                        goto = Some(*function);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if !window.other_image_hits.is_empty() {
+                                            ui.label(RichText::new("Other image stack frames in this window · symbols only").small().color(p.muted));
+                                            for (thread, image, symbol, hits) in window.other_image_hits.iter().take(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_FRAMES) {
+                                                ui.label(RichText::new(format!("{thread} · {image} · {symbol} · {hits} hits")).small().monospace());
+                                            }
+                                        }
+                                        if !window.external_edge_hits.is_empty() {
+                                            ui.label(RichText::new("Cross-image stack relationships · statistical adjacency, not direct-call proof").small().color(p.muted));
+                                            for (thread, caller, callee, hits) in window.external_edge_hits.iter().take(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES) {
+                                                let label = format!("{thread} · {caller} → {callee} · {hits} samples");
+                                                if let Some(address) = sample_analysis_names.as_ref().and_then(|names| main_function_for_sampled_edge(caller, callee, &sample_main_image, names)) {
+                                                    if ui.small_button(label).on_hover_text("Open the observed game function in disassembly").clicked() {
+                                                        goto = Some(address);
+                                                    }
+                                                } else {
+                                                    ui.label(RichText::new(label).small().monospace());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let external_timeline = live_sample_external_timeline(&ui_state.live_sample_history);
+                                if !external_timeline.is_empty() {
+                                    ui.label(RichText::new("Loaded-library activity · oldest to newest; statistical samples").small().color(p.muted));
+                                    for ((image, symbol), values) in external_timeline {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(format!("{image} · {symbol}")).small().monospace());
+                                            ui.monospace(live_sample_sparkline(&values))
+                                                .on_hover_text(format!("{} retained windows · {} inclusive samples across threads", values.len(), values.iter().copied().sum::<u64>()));
+                                        });
+                                    }
+                                }
+                                let main_image = std::path::Path::new(&ui_state.live_sample_binary_path).file_name()
+                                    .and_then(|name| name.to_str()).unwrap_or_default().to_ascii_lowercase();
+                                let external_edge_timeline = live_sample_external_edge_timeline(&ui_state.live_sample_history, &main_image);
+                                if !external_edge_timeline.is_empty() {
+                                    ui.label(RichText::new("Cross-image stack flow · oldest to newest; statistical adjacency").small().color(p.muted));
+                                    for ((caller, callee), values) in external_edge_timeline {
+                                        ui.horizontal(|ui| {
+                                            let label = format!("{caller} → {callee}");
+                                            if let Some(address) = sample_analysis_names.as_ref().and_then(|names| main_function_for_sampled_edge(&caller, &callee, &sample_main_image, names)) {
+                                                if ui.small_button(label).on_hover_text("Open the observed game function in disassembly").clicked() {
+                                                    goto = Some(address);
+                                                }
+                                            } else {
+                                                ui.label(RichText::new(label).small().monospace());
+                                            }
+                                            ui.monospace(live_sample_sparkline(&values))
+                                                .on_hover_text(format!("{} retained windows · {} adjacent stack samples", values.len(), values.iter().copied().sum::<u64>()));
+                                        });
+                                    }
+                                }
+                                for (address, hits, name) in sampled_rows.iter().take(12) {
+                                    if ui.small_button(format!("{name} · {hits} hits · {address:016X}"))
+                                        .on_hover_text("Open the sampled function in the disassembly")
+                                        .clicked()
+                                    {
+                                        goto = Some(*address);
+                                    }
+                                }
+                                let frame_timeline = live_sample_frame_timeline(&ui_state.live_sample_history);
+                                if !frame_timeline.is_empty() {
+                                    ui.label(RichText::new("Top sampled instructions · oldest to newest (up to 8 per window)").small().color(p.muted));
+                                    for ((pc, function), values) in frame_timeline {
+                                        let name = sample_names.as_ref().and_then(|names| names.get(&function))
+                                            .map(|(name, _)| name.as_str()).unwrap_or("unknown function");
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button(format!("{pc:016X} · {name}")).clicked() { goto = Some(pc); }
+                                            ui.monospace(live_sample_sparkline(&values))
+                                                .on_hover_text(format!("{} retained windows · {} inclusive samples at this instruction", values.len(), values.iter().copied().sum::<u64>()));
+                                        });
+                                    }
+                                }
+                                if !sampled_edge_rows.is_empty() {
+                                    ui.label(RichText::new("Adjacent frames in sampled stacks · not direct-call proof").small().color(p.muted));
+                                for (_caller, callee, hits, caller_name, callee_name) in sampled_edge_rows.iter().take(12) {
+                                        if ui.small_button(format!("{caller_name} → {callee_name} · {hits} samples"))
+                                            .on_hover_text("Navigate to the callee. This relationship was adjacent in sampled stacks; it is statistical evidence, not a counted call instruction.")
+                                            .clicked()
+                                        {
+                                            goto = Some(*callee);
+                                        }
+                                    }
+                                }
+                                let timeline = live_sample_timeline(&ui_state.live_sample_history);
+                                for (function, values) in timeline {
+                                    let name = sample_names.as_ref()
+                                        .and_then(|names| names.get(&function))
+                                        .map(|(name, _)| name.as_str())
+                                        .unwrap_or("unknown function");
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button(name).clicked() { goto = Some(function); }
+                                        ui.monospace(live_sample_sparkline(&values))
+                                            .on_hover_text(format!("{} retained windows · {} inclusive sampled hits", values.len(), values.iter().copied().sum::<u64>()));
+                                    });
+                                }
+                                let edge_timeline = live_sample_edge_timeline(&ui_state.live_sample_history);
+                                if !edge_timeline.is_empty() {
+                                    ui.label(RichText::new("Recent sampled frame flow · oldest to newest").small().color(p.muted));
+                                    for ((caller, callee), values) in edge_timeline {
+                                        let caller_name = sample_names.as_ref().and_then(|names| names.get(&caller))
+                                            .map(|(name, _)| name.as_str()).unwrap_or("unknown caller");
+                                        let callee_name = sample_names.as_ref().and_then(|names| names.get(&callee))
+                                            .map(|(name, _)| name.as_str()).unwrap_or("unknown callee");
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button(format!("{caller_name} → {callee_name}")).clicked() { goto = Some(callee); }
+                                            ui.monospace(live_sample_sparkline(&values))
+                                                .on_hover_text(format!("{} retained windows · {} adjacent stack samples", values.len(), values.iter().copied().sum::<u64>()));
+                                        });
+                                    }
+                                }
+                                let thread_timeline = live_sample_thread_timeline(&ui_state.live_sample_history);
+                                if !thread_timeline.is_empty() {
+                                    ui.label(RichText::new("Activity by sampled thread · oldest to newest").small().color(p.muted));
+                                    for ((thread, function), values) in thread_timeline {
+                                        let name = sample_names.as_ref().and_then(|names| names.get(&function))
+                                            .map(|(name, _)| name.as_str()).unwrap_or("unknown function");
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button(format!("{thread} · {name}")).clicked() { goto = Some(function); }
+                                            ui.monospace(live_sample_sparkline(&values))
+                                                .on_hover_text(format!("{} retained windows · {} inclusive samples for this thread and function", values.len(), values.iter().copied().sum::<u64>()));
+                                        });
+                                    }
+                                }
+                                egui::CollapsingHeader::new("Last sampled thread stacks")
+                                    .id_salt("standalone_live_sample_report")
+                                    .show(ui, |ui| {
+                                        ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                            ui.add(TextEdit::multiline(&mut ui_state.live_sample_report)
+                                                .font(FontId::monospace(11.0))
+                                                .desired_rows(12)
+                                                .interactive(false));
+                                        });
+                                    });
+                                ui.label(RichText::new("Frames outside this Mach-O image remain in the raw stack report. Samples omit instructions that were not observed in the sampled intervals.").small().color(p.faint));
+                            });
+                        }
+                    }
                     ui.checkbox(&mut ui_state.hardware_breakpoints, "Require hardware breakpoints").on_hover_text("Uses LLDB's hardware breakpoint request; target hardware and debugger permissions still apply.");
                     if ui.add_enabled(ui_state.confirm, egui::Button::new("Start").fill(p.accent_soft)).clicked() {
                         start = true;
@@ -2600,6 +3928,366 @@ impl LensApp {
                         if d.state == RunState::Exited && ui.button("Reconnect / restart").clicked() { start = true; }
                         ui.checkbox(&mut ui_state.follow, "follow").on_hover_text("Move the listing to the current instruction");
                     });
+                    #[cfg(target_os = "macos")]
+                    if d.target_pid.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("LIVE ACTIVITY").small().color(p.faint));
+                            ui.checkbox(&mut ui_state.live_sample_enabled, "Refresh sampled stacks continuously")
+                                .on_hover_text("Repeated one-second macOS thread samples refresh for a local target launched or attached by Lens while LLDB leaves it in the running state. Sampling is statistical and does not record every instruction.");
+                            if !ui_state.live_sample_status.is_empty() {
+                                ui.label(RichText::new(&ui_state.live_sample_status).small().color(p.muted));
+                            }
+                        });
+                        if !ui_state.live_sample_report.is_empty() {
+                            egui::CollapsingHeader::new("Last sampled thread stacks")
+                                .id_salt("live_sample_stacks")
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("{} one-second samples · accumulated inclusive stack hits", ui_state.live_sample_count)).small().color(p.muted));
+                                        if ui.small_button("Export profile JSON…").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .set_title("Export live sample profile")
+                                                .set_file_name("lens-live-profile.json")
+                                                .save_file()
+                                            {
+                                                let functions = ui_state.live_sample_totals.iter().map(|(&address, &hits)| {
+                                                    let name = sample_names.as_ref()
+                                                        .and_then(|names| names.get(&address))
+                                                        .map(|(name, _)| name.clone())
+                                                        .unwrap_or_else(|| format!("sub_{address:X}"));
+                                                    serde_json::json!({
+                                                        "function_address": format!("0x{address:016X}"),
+                                                        "function_name": name,
+                                                        "inclusive_stack_hits": hits,
+                                                    })
+                                                }).collect::<Vec<_>>();
+                                                let frames = ui_state.live_sample_frame_totals.iter().map(|(&(pc, function), &hits)| {
+                                                    let name = sample_names.as_ref()
+                                                        .and_then(|names| names.get(&function))
+                                                        .map(|(name, _)| name.clone())
+                                                        .unwrap_or_else(|| format!("sub_{function:X}"));
+                                                    serde_json::json!({
+                                                        "sampled_frame_address": format!("0x{pc:016X}"),
+                                                        "function_address": format!("0x{function:016X}"),
+                                                        "function_name": name,
+                                                        "inclusive_stack_hits": hits,
+                                                    })
+                                                }).collect::<Vec<_>>();
+                                                let edges = ui_state.live_sample_edge_totals.iter().map(|(&(caller, callee), &hits)| {
+                                                    let caller_name = sample_names.as_ref().and_then(|names| names.get(&caller))
+                                                        .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{caller:X}"));
+                                                    let callee_name = sample_names.as_ref().and_then(|names| names.get(&callee))
+                                                        .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{callee:X}"));
+                                                    serde_json::json!({
+                                                        "caller_function_address": format!("0x{caller:016X}"),
+                                                        "caller_function_name": caller_name,
+                                                        "callee_function_address": format!("0x{callee:016X}"),
+                                                        "callee_function_name": callee_name,
+                                                        "adjacent_stack_sample_hits": hits,
+                                                    })
+                                                }).collect::<Vec<_>>();
+                                                let thread_functions = ui_state.live_sample_thread_totals.iter().map(|((thread, function), hits)| {
+                                                    let name = sample_names.as_ref().and_then(|names| names.get(function))
+                                                        .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{function:X}"));
+                                                    serde_json::json!({
+                                                        "thread": thread,
+                                                        "function_address": format!("0x{function:016X}"),
+                                                        "function_name": name,
+                                                        "inclusive_stack_hits": hits,
+                                                    })
+                                                }).collect::<Vec<_>>();
+                                                let recent_windows = ui_state.live_sample_history.iter().map(|window| {
+                                                    let hotspots = window.function_hits.iter().map(|(function, hits)| {
+                                                        let name = sample_names.as_ref()
+                                                            .and_then(|names| names.get(function))
+                                                            .map(|(name, _)| name.clone())
+                                                            .unwrap_or_else(|| format!("sub_{function:X}"));
+                                                        serde_json::json!({
+                                                            "function_address": format!("0x{function:016X}"),
+                                                            "function_name": name,
+                                                            "inclusive_stack_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>();
+                                                    let edges = window.edge_hits.iter().map(|(caller, callee, hits)| {
+                                                        let caller_name = sample_names.as_ref().and_then(|names| names.get(caller))
+                                                            .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{caller:X}"));
+                                                        let callee_name = sample_names.as_ref().and_then(|names| names.get(callee))
+                                                            .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{callee:X}"));
+                                                        serde_json::json!({
+                                                            "caller_function_address": format!("0x{caller:016X}"),
+                                                            "caller_function_name": caller_name,
+                                                            "callee_function_address": format!("0x{callee:016X}"),
+                                                            "callee_function_name": callee_name,
+                                                            "adjacent_stack_sample_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>();
+                                                    let cross_image_edges = window.external_edge_hits.iter().map(|(thread, caller, callee, hits)| {
+                                                        serde_json::json!({
+                                                            "thread": thread,
+                                                            "caller": caller,
+                                                            "callee": callee,
+                                                            "adjacent_stack_sample_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>();
+                                                    let threads = window.thread_hits.iter().map(|(thread, function, hits)| {
+                                                        let name = sample_names.as_ref().and_then(|names| names.get(function))
+                                                            .map(|(name, _)| name.clone()).unwrap_or_else(|| format!("sub_{function:X}"));
+                                                        serde_json::json!({
+                                                            "thread": thread,
+                                                            "function_address": format!("0x{function:016X}"),
+                                                            "function_name": name,
+                                                            "inclusive_stack_hits": hits,
+                                                        })
+                                                    }).collect::<Vec<_>>();
+                                                    serde_json::json!({
+                                                        "elapsed_ms": window.elapsed_ms,
+                                                        "top_functions": hotspots,
+                                                        "adjacent_frame_edges": edges,
+                                                        "cross_image_stack_relationships": cross_image_edges,
+                                                        "threads": threads,
+                                                        "other_image_stack_frames": window.other_image_hits.iter().map(|(thread, image, symbol, hits)| {
+                                                            serde_json::json!({
+                                                                "thread": thread,
+                                                                "image": image,
+                                                                "symbol": symbol,
+                                                                "inclusive_stack_hits": hits,
+                                                            })
+                                                        }).collect::<Vec<_>>(),
+                                                    })
+                                                }).collect::<Vec<_>>();
+                                                let target_pid = d.target_pid.clone().unwrap_or_default();
+                                                let profile = serde_json::json!({
+                                                    "schema": "lens.live-sample-profile.v1",
+                                                    "binary_path": ui_state.live_sample_binary_path,
+                                                    "pid": target_pid,
+                                                    "sample_window_seconds": 1,
+                                                    "sampling_interval_ms": 10,
+                                                    "completed_sample_windows": ui_state.live_sample_count,
+                                                    "retention_limits": {
+                                                        "functions": MAX_LIVE_SAMPLE_FUNCTIONS,
+                                                        "per_window_functions": MAX_LIVE_SAMPLE_WINDOW_HOTSPOTS,
+                                                        "frame_addresses": MAX_LIVE_SAMPLE_FRAMES,
+                                                        "per_window_frame_addresses": MAX_LIVE_SAMPLE_WINDOW_FRAMES,
+                                                        "adjacent_frame_edges": MAX_LIVE_SAMPLE_EDGES,
+                                                        "thread_functions": MAX_LIVE_SAMPLE_THREAD_FUNCTIONS,
+                                                        "per_window_thread_functions": MAX_LIVE_SAMPLE_WINDOW_THREAD_HOTSPOTS,
+                                                        "per_window_other_image_stack_frames": MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_FRAMES,
+                                                        "per_window_cross_image_stack_relationships": MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES,
+                                                    },
+                                                    "interpretation": "Inclusive statistical stack samples; not instruction coverage or a complete execution trace. Caller frames may be return sites.",
+                                                    "functions": functions,
+                                                    "sampled_frames": frames,
+                                                    "adjacent_frame_edges": edges,
+                                                    "thread_functions": thread_functions,
+                                                    "recent_windows": recent_windows,
+                                                    "last_report": ui_state.live_sample_report,
+                                                });
+                                                match serde_json::to_string_pretty(&profile) {
+                                                    Ok(json) => match std::fs::write(&path, json) {
+                                                        Ok(()) => d.log_console(format!("live sample profile exported to {}", path.display())),
+                                                        Err(error) => d.log_console(format!("live sample profile export failed: {error}")),
+                                                    },
+                                                    Err(error) => d.log_console(format!("live sample profile serialization failed: {error}")),
+                                                }
+                                            }
+                                        }
+                                        if ui.small_button("Clear totals").clicked() {
+                                            ui_state.live_sample_totals.clear();
+                                            ui_state.live_sample_frame_totals.clear();
+                                            ui_state.live_sample_edge_totals.clear();
+                                            ui_state.live_sample_thread_totals.clear();
+                                            ui_state.live_sample_count = 0;
+                                            ui_state.live_sample_started_at = Some(std::time::Instant::now());
+                                            ui_state.live_sample_history.clear();
+                                            ui_state.live_sample_selected_elapsed_ms = None;
+                                            ui_state.live_sample_elapsed_offset_ms = 0;
+                                            if let Some((path, size)) = ui_state.live_sample_profile_identity.as_ref() {
+                                                let empty_profile = serde_json::json!({
+                                                    "completed_sample_windows": 0,
+                                                    "functions": [],
+                                                    "frames": [],
+                                                    "edges": [],
+                                                    "thread_functions": [],
+                                                    "history": [],
+                                                    "last_report": ui_state.live_sample_report,
+                                                });
+                                                if let Err(error) = crate::store::save_live_sample_profile(path, *size, &empty_profile) {
+                                                    ui_state.live_sample_status = format!("Totals cleared; couldn't save the cleared profile: {error}");
+                                                }
+                                            }
+                                        }
+                                    });
+                                    if sampled_rows.is_empty() {
+                                        let message = if sample_binary_matches {
+                                            "No sampled main-image frames mapped to known Lens functions."
+                                        } else {
+                                            "The open binary differs from the attached session; sample addresses are not mapped."
+                                        };
+                                        ui.label(RichText::new(message).small().color(p.muted));
+                                    } else {
+                                        egui::Grid::new("live_sample_functions").striped(true).show(ui, |ui| {
+                                            for (address, hits, name) in &sampled_rows {
+                                                if ui.small_button(name).on_hover_text("Open this sampled function in the disassembly").clicked() {
+                                                    goto = Some(*address);
+                                                }
+                                                ui.label(format!("{hits}"));
+                                                ui.monospace(format!("{address:016X}"));
+                                                ui.end_row();
+                                            }
+                                        });
+                                    }
+                                    if !sampled_frame_rows.is_empty() {
+                                        ui.label(RichText::new("Mapped sampled frame addresses · callers may point at return sites").small().color(p.muted));
+                                        egui::Grid::new("live_sample_frame_addresses").striped(true).show(ui, |ui| {
+                                            for (pc, _function, hits, name) in &sampled_frame_rows {
+                                                if ui.small_button(format!("{pc:016X}")).on_hover_text("Open this sampled frame address in the disassembly").clicked() {
+                                                    goto = Some(*pc);
+                                                }
+                                                ui.label(name);
+                                                ui.label(format!("{hits}"));
+                                                ui.end_row();
+                                            }
+                                        });
+                                    }
+                                    if let Some(window) = ui_state.live_sample_history.back() {
+                                        if !window.other_image_hits.is_empty() {
+                                            ui.label(RichText::new("Other image stack frames in latest window · symbols only").small().color(p.muted));
+                                            for (thread, image, symbol, hits) in window.other_image_hits.iter().take(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_FRAMES) {
+                                                ui.label(RichText::new(format!("{thread} · {image} · {symbol} · {hits} hits")).small().monospace());
+                                            }
+                                        }
+                                        if !window.external_edge_hits.is_empty() {
+                                            ui.label(RichText::new("Cross-image stack relationships · statistical adjacency, not direct-call proof").small().color(p.muted));
+                                            for (thread, caller, callee, hits) in window.external_edge_hits.iter().take(MAX_LIVE_SAMPLE_WINDOW_EXTERNAL_EDGES) {
+                                                let label = format!("{thread} · {caller} → {callee} · {hits} samples");
+                                                if let Some(address) = sample_analysis_names.as_ref().and_then(|names| main_function_for_sampled_edge(caller, callee, &sample_main_image, names)) {
+                                                    if ui.small_button(label).on_hover_text("Open the observed game function in disassembly").clicked() {
+                                                        goto = Some(address);
+                                                    }
+                                                } else {
+                                                    ui.label(RichText::new(label).small().monospace());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !sampled_edge_rows.is_empty() {
+                                        ui.label(RichText::new("Adjacent frames in sampled stacks · not direct-call proof").small().color(p.muted));
+                                        for (_caller, callee, hits, caller_name, callee_name) in sampled_edge_rows.iter().take(12) {
+                                            if ui.small_button(format!("{caller_name} → {callee_name} · {hits} samples"))
+                                                .on_hover_text("Navigate to the callee. This relationship was adjacent in sampled stacks; it is statistical evidence, not a counted call instruction.")
+                                                .clicked()
+                                            {
+                                                goto = Some(*callee);
+                                            }
+                                        }
+                                    }
+                                    if !ui_state.live_sample_history.is_empty() {
+                                        ui.label(RichText::new("Recent one-second windows · rolling 60").small().color(p.muted));
+                                        ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                            for window in ui_state.live_sample_history.iter().rev() {
+                                                let hotspots = if window.function_hits.is_empty() {
+                                                    "no mapped main-image frames".to_owned()
+                                                } else {
+                                                    window.function_hits.iter().map(|(function, hits)| {
+                                                        let name = sample_names.as_ref()
+                                                            .and_then(|names| names.get(function))
+                                                            .map(|(name, _)| name.as_str())
+                                                            .unwrap_or("unknown function");
+                                                        format!("{name} ({hits})")
+                                                    }).collect::<Vec<_>>().join(" · ")
+                                                };
+                                                let flow = window.edge_hits.iter().take(3).map(|(caller, callee, hits)| {
+                                                    let caller = sample_names.as_ref().and_then(|names| names.get(caller))
+                                                        .map(|(name, _)| name.as_str()).unwrap_or("unknown caller");
+                                                    let callee = sample_names.as_ref().and_then(|names| names.get(callee))
+                                                        .map(|(name, _)| name.as_str()).unwrap_or("unknown callee");
+                                                    format!("{caller} → {callee} ({hits})")
+                                                }).collect::<Vec<_>>().join(" · ");
+                                                let flow = if flow.is_empty() { String::new() } else { format!(" · flow: {flow}") };
+                                                ui.label(RichText::new(format!("+{:>6.1}s  {hotspots}{flow}", window.elapsed_ms as f64 / 1000.0)).small().monospace());
+                                            }
+                                        });
+                                        let timeline = live_sample_timeline(&ui_state.live_sample_history);
+                                        if !timeline.is_empty() {
+                                            ui.label(RichText::new("Recent function activity · oldest to newest; each row scales to its own peak").small().color(p.muted));
+                                            egui::Grid::new("live_sample_activity_timeline").striped(true).show(ui, |ui| {
+                                                for (function, values) in timeline {
+                                                    let name = sample_names.as_ref()
+                                                        .and_then(|names| names.get(&function))
+                                                        .map(|(name, _)| name.as_str())
+                                                        .unwrap_or("unknown function");
+                                                    if ui.small_button(name).on_hover_text("Open this sampled function in the disassembly").clicked() {
+                                                        goto = Some(function);
+                                                    }
+                                                    ui.monospace(live_sample_sparkline(&values))
+                                                        .on_hover_text(format!("{} retained windows · {} inclusive sampled hits · peak {} in one window", values.len(), values.iter().copied().sum::<u64>(), values.iter().copied().max().unwrap_or(0)));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                        }
+                                        let edge_timeline = live_sample_edge_timeline(&ui_state.live_sample_history);
+                                        if !edge_timeline.is_empty() {
+                                            ui.label(RichText::new("Recent sampled frame flow · oldest to newest").small().color(p.muted));
+                                            egui::Grid::new("live_sample_edge_timeline").striped(true).show(ui, |ui| {
+                                                for ((caller, callee), values) in edge_timeline {
+                                                    let caller_name = sample_names.as_ref().and_then(|names| names.get(&caller))
+                                                        .map(|(name, _)| name.as_str()).unwrap_or("unknown caller");
+                                                    let callee_name = sample_names.as_ref().and_then(|names| names.get(&callee))
+                                                        .map(|(name, _)| name.as_str()).unwrap_or("unknown callee");
+                                                    if ui.small_button(format!("{caller_name} → {callee_name}")).clicked() {
+                                                        goto = Some(callee);
+                                                    }
+                                                    ui.monospace(live_sample_sparkline(&values))
+                                                        .on_hover_text(format!("{} retained windows · {} adjacent stack samples", values.len(), values.iter().copied().sum::<u64>()));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                        }
+                                        let external_timeline = live_sample_external_timeline(&ui_state.live_sample_history);
+                                        if !external_timeline.is_empty() {
+                                            ui.label(RichText::new("Loaded-library activity · oldest to newest; statistical samples").small().color(p.muted));
+                                            egui::Grid::new("live_sample_external_timeline").striped(true).show(ui, |ui| {
+                                                for ((image, symbol), values) in external_timeline {
+                                                    ui.label(RichText::new(format!("{image} · {symbol}")).small().monospace());
+                                                    ui.monospace(live_sample_sparkline(&values))
+                                                        .on_hover_text(format!("{} retained windows · {} inclusive samples across threads", values.len(), values.iter().copied().sum::<u64>()));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                        }
+                                        let main_image = std::path::Path::new(&ui_state.live_sample_binary_path).file_name()
+                                            .and_then(|name| name.to_str()).unwrap_or_default().to_ascii_lowercase();
+                                        let external_edge_timeline = live_sample_external_edge_timeline(&ui_state.live_sample_history, &main_image);
+                                        if !external_edge_timeline.is_empty() {
+                                            ui.label(RichText::new("Cross-image stack flow · oldest to newest; statistical adjacency").small().color(p.muted));
+                                            egui::Grid::new("live_sample_external_edge_timeline").striped(true).show(ui, |ui| {
+                                                for ((caller, callee), values) in external_edge_timeline {
+                                                    let label = format!("{caller} → {callee}");
+                                                    if let Some(address) = sample_analysis_names.as_ref().and_then(|names| main_function_for_sampled_edge(&caller, &callee, &sample_main_image, names)) {
+                                                        if ui.small_button(label).on_hover_text("Open the observed game function in disassembly").clicked() {
+                                                            goto = Some(address);
+                                                        }
+                                                    } else {
+                                                        ui.label(RichText::new(label).small().monospace());
+                                                    }
+                                                    ui.monospace(live_sample_sparkline(&values))
+                                                        .on_hover_text(format!("{} retained windows · {} adjacent stack samples", values.len(), values.iter().copied().sum::<u64>()));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                        }
+                                    }
+                                    ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                        ui.add(
+                                            TextEdit::multiline(&mut ui_state.live_sample_report)
+                                                .font(FontId::monospace(11.0))
+                                                .desired_rows(12)
+                                                .interactive(false),
+                                        );
+                                    });
+                                });
+                        }
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Breakpoint at cursor (F2)").clicked() { bp = Some(cursor); }
                         ui.checkbox(&mut ui_state.hardware_breakpoints, "hardware").on_hover_text("Request a processor debug-register breakpoint when adding breakpoints.");

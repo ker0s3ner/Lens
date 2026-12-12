@@ -1,3 +1,20 @@
+# Lens 1.1.1 — Stokes
+
+Lens 1.1.1 adds live process activity views and lets MCP clients persist more of their analysis into Lens's local project notes.
+
+## New
+- Sample a matching running macOS process while it is active, or refresh one-second samples from a local LLDB target; inspect bounded per-window functions, instruction PCs, threads, and game/library stack relationships.
+- Overlay sampled PCs and exact LLDB step/stop PCs in the assembly listing, function graph, and address-backed pseudocode; browse sample windows and navigate activity records to disassembly.
+- Save bounded live profiles by executable identity and export activity data as JSON.
+- Add MCP tools to rename functions, set comments, create ABI-aware C types, and apply saved user types at mapped addresses; these update Lens annotations without changing executable bytes.
+
+## Fixed
+- Preserve named cross-image stack symbols and prioritize game/library edges within bounded sample windows.
+- Recover `sample` hot-path stack depth when report rows contain branch markers and aligned sample counts.
+
+## Removed
+No user-facing analysis capabilities were removed in this release.
+
 # Lens 1.1.0 — Stokes
 
 Lens 1.1.0 expands the local analysis workflow with a stdio MCP server, signed-in local AI CLI support, and broader processor semantics. The release's provisional source-based IDA Pro feature estimate is 55.4%; see the roadmap for the method and uncertainty.

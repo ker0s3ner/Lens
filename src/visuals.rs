@@ -624,7 +624,7 @@ impl LensApp {
             &l.bin, &l.an, &l.names, &f, l.det.conv, &note, &l.ann.structs, &l.ann.var_types, &return_summaries,
         )));
         let mut dec = r.unwrap_or_else(|_| Decompiled {
-            lines: vec![DLine { text: "// The decompiler failed on this function. The listing and graph still work.".into(), addr: f.start, indent: 0 }],
+            lines: vec![DLine { text: "// The decompiler failed on this function. The listing and graph still work.".into(), addr: f.start, indent: 0, pc_addr: None }],
             return_type: None,
         });
         let prefix = format!("{fs:X}:");
@@ -652,6 +652,16 @@ impl LensApp {
     pub fn pseudo_view(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         let cw = self.char_w;
+        let activity_matches = self.loaded().is_some_and(|loaded| {
+            !self.tools2.dbg.live_sample_binary_path.is_empty()
+                && loaded.bin.path == self.tools2.dbg.live_sample_binary_path
+        });
+        let sampled_pc_hits = if activity_matches {
+            self.tools2.dbg.selected_live_sample_pc_hits()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let trace_pc_hits = self.loaded().map(|loaded| loaded.dbg_trace_hits.clone()).unwrap_or_default();
         let unsupported = self.loaded().map(|l| l.bin.arch == crate::loader::Arch::Other).unwrap_or(true);
         if unsupported {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Pseudocode needs a CPU Lens can decode.").color(p.muted)));
@@ -704,6 +714,16 @@ impl LensApp {
             ui.add_space(12.0);
             ui.label(RichText::new(format!("{}  Double-click a variable to rename it; right-click to set its type.", lang::caveat(lg))).small().color(p.faint));
         });
+        if !sampled_pc_hits.is_empty() || !trace_pc_hits.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let mut activity = Vec::new();
+                if !sampled_pc_hits.is_empty() { activity.push("selected-window statistical samples".to_string()); }
+                if !trace_pc_hits.is_empty() { activity.push("exact LLDB step/stop PCs".to_string()); }
+                ui.label(RichText::new(format!("Runtime activity · highlighted statements retain instruction addresses from {}", activity.join(" and ")))
+                    .small().color(p.accent));
+            });
+        }
         ui.add(egui::Separator::default().spacing(2.0));
         let font = FontId::monospace(13.5);
         let row_h = 19.0;
@@ -727,10 +747,18 @@ impl LensApp {
                 let w = ui.available_width().max(1400.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
                 let painter = ui.painter_at(rect);
+                let sampled_hits = ln.pc_addr.and_then(|address| sampled_pc_hits.get(&address).copied()).unwrap_or(0);
+                let trace_hits = ln.pc_addr.and_then(|address| trace_pc_hits.get(&address).copied()).unwrap_or(0);
                 if Some(i) == cur_line {
                     painter.rect_filled(rect, 0.0, p.selection);
                 } else if resp.hovered() {
                     painter.rect_filled(rect, 0.0, p.hover_row);
+                }
+                if sampled_hits > 0 && Some(i) != cur_line {
+                    painter.rect_filled(rect, 0.0, p.accent_soft.gamma_multiply(0.28));
+                }
+                if trace_hits > 0 && Some(i) != cur_line {
+                    painter.rect_filled(rect, 0.0, p.comment.gamma_multiply(0.18));
                 }
                 let x0 = rect.left() + 16.0 + ln.indent as f32 * 4.0 * cw;
                 if ln.indent > 0 && ln.addr != 0 {
@@ -773,6 +801,23 @@ impl LensApp {
                             }
                         }
                     }
+                }
+                if sampled_hits > 0 {
+                    let label = format!("sample ×{sampled_hits}");
+                    let g = painter.layout_no_wrap(label, FontId::monospace(11.0), p.accent);
+                    let pos = pos2(rect.right() - g.size().x - 10.0, rect.center().y - g.size().y * 0.5);
+                    painter.galley(pos, g, p.accent);
+                    resp.clone().on_hover_text(format!("{} inclusive stack hit(s) at instruction 0x{:X} in the selected one-second window. Statistical evidence, not full instruction coverage.", sampled_hits, ln.pc_addr.unwrap_or(ln.addr)));
+                }
+                if trace_hits > 0 {
+                    let label = format!("trace ×{trace_hits}");
+                    let g = painter.layout_no_wrap(label, FontId::monospace(11.0), p.comment);
+                    let sample_width = if sampled_hits > 0 {
+                        painter.layout_no_wrap(format!("sample ×{sampled_hits}"), FontId::monospace(11.0), p.accent).size().x + 8.0
+                    } else { 0.0 };
+                    let pos = pos2(rect.right() - g.size().x - sample_width - 10.0, rect.center().y - g.size().y * 0.5);
+                    painter.galley(pos, g, p.comment);
+                    resp.clone().on_hover_text(format!("Recorded at instruction 0x{:X} {trace_hits} time(s) in the LLDB instruction/stop trace. Only explicitly stepped instructions or debugger stops are represented; this is not complete execution coverage.", ln.pc_addr.unwrap_or(ln.addr)));
                 }
                 if let Some(v) = hit_var {
                     let prefix = format!("{fs:X}:");
@@ -826,6 +871,16 @@ impl LensApp {
     pub fn calls_view(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         let cursor = self.nav.cursor;
+        let activity_matches = self.loaded().is_some_and(|loaded| {
+            !self.tools2.dbg.live_sample_binary_path.is_empty()
+                && loaded.bin.path == self.tools2.dbg.live_sample_binary_path
+        });
+        let live_activity = if activity_matches {
+            self.tools2.dbg.selected_live_sample_function_hits()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let max_live_activity = live_activity.values().copied().max().unwrap_or(0);
         let State::Ready(l) = &self.state else { return };
         let Some(fs) = l.an.function_containing(cursor).map(|f| f.start) else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Move the cursor into a function to see who calls it and what it calls.").color(p.muted)));
@@ -852,6 +907,10 @@ impl LensApp {
             ui.add_space(10.0);
             ui.label(RichText::new("callers (left)  ->  this function  ->  callees (right)").small().color(p.faint));
         });
+        if !live_activity.is_empty() {
+            ui.label(RichText::new("Live activity · selected one-second sample window · highlighted nodes show inclusive stack hits; statistical evidence only")
+                .small().color(p.accent));
+        }
         if vis.cg_cache.as_ref().map(|(cached_for, cached_depth, cached_version, ..)| (*cached_for, *cached_depth, *cached_version)) != Some((fs, vis.cg_depth, l.version)) {
             let (nodes, edges, nodes_truncated, edges_truncated) = build_callgraph(l, fs, vis.cg_depth);
             vis.cg_cache = Some((fs, vis.cg_depth, l.version, nodes, edges, nodes_truncated, edges_truncated));
@@ -980,8 +1039,22 @@ impl LensApp {
                 continue;
             }
             let is_import = n.import;
-            let border = if n.layer == 0 { p.accent } else if is_import { p.import_name } else { p.block_border };
-            painter.rect(r, 8.0 * z, if n.layer == 0 { p.accent_soft } else { p.block_bg }, Stroke::new(if n.layer == 0 || hovered == Some(i) { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
+            let sampled_hits = live_activity.get(&n.addr).copied().unwrap_or(0);
+            let heat = if max_live_activity > 0 && sampled_hits > 0 {
+                (sampled_hits as f32 / max_live_activity as f32).sqrt().clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let border = if sampled_hits > 0 { p.accent } else if n.layer == 0 { p.accent } else if is_import { p.import_name } else { p.block_border };
+            let border_width = if sampled_hits > 0 { 1.5 + 1.5 * heat } else if n.layer == 0 || hovered == Some(i) { 2.0 } else { 1.0 };
+            let fill = if sampled_hits > 0 {
+                p.accent_soft.gamma_multiply(0.25 + 0.55 * heat)
+            } else if n.layer == 0 {
+                p.accent_soft
+            } else {
+                p.block_bg
+            };
+            painter.rect(r, 8.0 * z, fill, Stroke::new(border_width, border), StrokeKind::Inside);
             if z >= 0.5 {
                 let fcol = if is_import { p.import_name } else { p.func_name };
                 painter.text(r.left_top() + vec2(9.0, 6.0) * z, Align2::LEFT_TOP, &n.label, FontId::monospace(12.5 * z), fcol);
@@ -992,6 +1065,10 @@ impl LensApp {
             if z >= 0.75 && n.noreturn {
                 painter.text(r.right_top() + vec2(-8.0, 6.0) * z, Align2::RIGHT_TOP, "no return", FontId::proportional(9.5 * z), p.edge_not);
             }
+            if z >= 0.75 && sampled_hits > 0 {
+                painter.text(r.right_center() + vec2(-8.0, 0.0) * z, Align2::RIGHT_CENTER,
+                    format!("{sampled_hits} hits"), FontId::monospace(9.5 * z), p.accent);
+            }
         }
         if let Some(i) = hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -999,7 +1076,13 @@ impl LensApp {
             if resp.clicked() {
                 goto = Some(n.addr);
             }
-            resp.on_hover_text(format!("{}  ({:X})\nClick to centre the graph here.", n.name, n.addr));
+            let sampled_hits = live_activity.get(&n.addr).copied().unwrap_or(0);
+            let activity = if sampled_hits > 0 {
+                format!("\n{} inclusive stack hits in the selected one-second window", sampled_hits)
+            } else {
+                String::new()
+            };
+            resp.on_hover_text(format!("{}  ({:X}){}\nClick to centre the graph here.", n.name, n.addr, activity));
         }
         painter.text(area.left_bottom() + vec2(12.0, -10.0), Align2::LEFT_BOTTOM, "Drag to move · Ctrl/Cmd + scroll to zoom · click a box to centre it", FontId::proportional(11.5), p.faint);
         if let Some(a) = goto {
