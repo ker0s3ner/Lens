@@ -3,6 +3,7 @@
 mod analysis;
 mod app;
 mod btf;
+mod chat;
 mod code;
 mod consts;
 mod custom;
@@ -519,8 +520,7 @@ fn cli(args: &[String]) -> bool {
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "mcp") {
-        let path = args.get(1).map(String::as_str);
-        if let Err(error) = mcp::serve(path) {
+        if let Err(error) = mcp::serve(&args[1..]) {
             eprintln!("Lens MCP server: {error}");
             std::process::exit(1);
         }

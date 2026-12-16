@@ -1,8 +1,8 @@
-//! Settings window (tabs) and the Assistant window.
+//! Settings window (tabs) and assistant requests. The chat panel is in chat.rs.
 
 use crate::app::{Action, LensApp};
 use crate::custom;
-use eframe::egui::{self, vec2, Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, TextEdit};
+use eframe::egui::{self, CornerRadius, Margin, RichText, ScrollArea, Stroke, TextEdit};
 use std::sync::mpsc::Receiver;
 
 #[derive(Default)]
@@ -16,6 +16,8 @@ pub struct AiState {
     pub input: String,
     pub no_code: bool,
     pub focus: bool,
+    /// Live link to the `lens mcp` tools of the request in flight.
+    pub bridge: Option<crate::chat::Bridge>,
     pub started: Option<std::time::Instant>,
 }
 
@@ -179,7 +181,7 @@ impl LensApp {
                     if ui.button("Reset all keys").clicked() { self.prefs.keys.clear(); dirty = true; }
                 }
                 3 => {
-                    ui.label(RichText::new("Send the function you are looking at to Claude Code, Codex or any command-line tool. The question and code go to the command on standard input; its answer appears here. Claude Code and Codex use their own signed-in CLI accounts, so Lens does not need a separate AI API key. Lens starts Claude without tools or MCP connections and Codex in a read-only sandbox. Check sign-in verifies the CLI; Send test prompt makes one short live request and may use your account usage. Sign in with `claude auth login` or `codex login`. Lens also includes a local MCP server for using binary analysis tools directly from Codex or Claude Code; see the README for setup.").color(p.muted));
+                    ui.label(RichText::new("Chat about the open program with Claude Code, Codex or any command-line tool. The question and the current function go to the command on standard input; its answer appears in the chat panel. Claude Code and Codex use their own signed-in CLI accounts, so Lens does not need a separate AI API key. Lens gives Claude Code and Codex its own analysis tools, so they can look around the program, move your view and edit your notes (Cmd+Z undoes). Claude gets no other tools; Codex runs in a read-only sandbox. Check sign-in verifies the CLI; Send test prompt makes one short live request and may use your account usage. Sign in with `claude auth login` or `codex login`. Lens also includes a local MCP server for using binary analysis tools directly from Codex or Claude Code; see the README for setup.").color(p.muted));
                     ui.add_space(6.0);
                     let mut remove: Option<usize> = None;
                     for (i, it) in self.prefs.integrations.iter_mut().enumerate() {
@@ -327,11 +329,28 @@ impl LensApp {
     pub fn send_chat(&mut self, q: String) {
         let q = q.trim().to_string();
         if q.is_empty() || self.ai.running.is_some() { return; }
-        let Some(it) = self.prefs.integrations.get(self.ai.sel).cloned() else { return };
+        let Some(mut it) = self.prefs.integrations.get(self.ai.sel).cloned() else { return };
         let ctx = if self.ai.no_code { None } else { self.ai_context("") };
         let (func, addr) = ctx.as_ref().map(|c| (c.1.clone(), c.2.clone())).unwrap_or_default();
         let file = self.loaded().map(|l| l.bin.path.clone()).unwrap_or_default();
-        let mut prompt = String::from("You are helping someone reverse engineer a program in the Lens disassembler. Answer clearly and concisely.\n\n");
+        let slice = self.loaded().map(|l| l.bin.slice.clone()).unwrap_or_default();
+        self.ai.bridge = None;
+        let mut tools = false;
+        if it.capture && !file.is_empty() && self.last_raw.is_none() {
+            if let (Some(bridge), Ok(exe)) = (crate::chat::Bridge::new(&file), std::env::current_exe()) {
+                let mut args = vec!["mcp".to_string(), file.clone(), "--bridge".into(), bridge.dir.to_string_lossy().into_owned()];
+                if !slice.is_empty() { args.extend(["--slice".to_string(), slice]); }
+                if let Some(command) = custom::with_lens_tools(&it.command, &exe.to_string_lossy(), &args) {
+                    it.command = command;
+                    self.ai.bridge = Some(bridge);
+                    self.sync_bridge();
+                    tools = true;
+                }
+            }
+        }
+        let mut prompt = String::from(crate::chat::APP_GUIDE);
+        if tools { prompt.push_str(crate::chat::TOOLS_GUIDE); }
+        prompt.push('\n');
         if let Some((c, ..)) = &ctx {
             prompt.push_str("Current function (decompiler output, names and types are guesses):\n");
             prompt.push_str(c.trim_start());
@@ -367,7 +386,9 @@ impl LensApp {
                 }
             }
         }
+        self.sync_bridge();
         if let Some(result) = finished {
+            self.ai.bridge = None;
             let index = self.ai.streaming_message.take();
             match result {
                 Ok(text) => {
@@ -384,86 +405,5 @@ impl LensApp {
             }
             self.ai.running = None;
         }
-    }
-
-    pub fn assistant_window(&mut self, ctx: &egui::Context) {
-        let p = self.p;
-        let mut open = true;
-        let mut send: Option<String> = None;
-        egui::Window::new("Chat with AI").open(&mut open).default_width(620.0).default_height(560.0).show(ctx, |ui| {
-            let enabled: Vec<usize> = self.prefs.integrations.iter().enumerate().filter(|(_, i)| i.enabled).map(|(i, _)| i).collect();
-            if enabled.is_empty() {
-                ui.label("No assistants are switched on. Open Settings > Assistants to add Claude Code, Codex or your own command.");
-                if ui.button("Open settings").clicked() { self.tools.settings_open = true; self.sui.tab = 3; }
-                return;
-            }
-            if !enabled.contains(&self.ai.sel) { self.ai.sel = enabled[0]; }
-            let busy = self.ai.running.is_some();
-            ui.horizontal(|ui| {
-                let cur = self.prefs.integrations.get(self.ai.sel).map(|i| i.name.clone()).unwrap_or_default();
-                egui::ComboBox::from_id_salt("aisel").selected_text(cur).show_ui(ui, |ui| {
-                    for i in &enabled {
-                        if ui.selectable_label(self.ai.sel == *i, self.prefs.integrations[*i].name.as_str()).clicked() { self.ai.sel = *i; }
-                    }
-                });
-                let mut with = !self.ai.no_code;
-                if ui.checkbox(&mut with, "Include the function under the cursor").changed() { self.ai.no_code = !with; }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.ai.chat.is_empty() && ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
-                        self.ai.chat.clear();
-                        self.ai.streaming_message = None;
-                    }
-                    if let Some((_, answer)) = self.ai.chat.iter().rev().find(|(role, text)| *role == 1 && !text.trim().is_empty()) {
-                        if ui.add_enabled(!busy, egui::Button::new("Copy last answer")).clicked() { ui.ctx().copy_text(answer.clone()); }
-                    }
-                });
-            });
-            ui.separator();
-            let input_h = 150.0;
-            let avail = (ui.available_height() - input_h).max(80.0);
-            ScrollArea::vertical().max_height(avail).min_scrolled_height(avail).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-                if self.ai.chat.is_empty() {
-                    ui.label(RichText::new("Ask anything about this program. With the box ticked, the function under your cursor goes along as pseudocode. Claude Code and Codex must be installed and signed in on this Mac.").color(p.faint));
-                }
-                for (role, t) in &self.ai.chat {
-                    let (who, col, bg) = match role {
-                        0 => ("You", p.muted, p.panel_alt),
-                        1 => ("Assistant", p.accent, p.panel),
-                        _ => ("Problem", p.edge_not, p.panel),
-                    };
-                    egui::Frame::new().fill(bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(who).small().strong().color(col));
-                        ui.add(egui::Label::new(RichText::new(t).color(if *role == 2 { p.edge_not } else { p.text })).selectable(true));
-                    });
-                    ui.add_space(6.0);
-                }
-                if let Some(run) = &self.ai.running {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
-                        if let Some(t) = self.ai.started { ui.label(RichText::new(format!("thinking… {:.0}s", t.elapsed().as_secs_f32())).color(p.muted)); }
-                        if run.is_stopping() {
-                            ui.label(RichText::new("stopping…").color(p.muted));
-                        } else if ui.small_button("Stop").clicked() {
-                            run.stop();
-                        }
-                    });
-                }
-            });
-            ui.separator();
-            let in_id = egui::Id::unique("lens_chat_input");
-            let enter = ctx.memory(|m| m.has_focus(in_id)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            let r = ui.add(TextEdit::multiline(&mut self.ai.input).id(in_id).desired_rows(3).desired_width(f32::INFINITY).hint_text("Message… (Enter sends, Shift+Enter adds a line)"));
-            if self.ai.focus { r.request_focus(); self.ai.focus = false; }
-            ui.horizontal(|ui| {
-                let b = egui::Button::new(RichText::new(if busy { "Waiting…" } else { "Send" }).strong().color(Color32::WHITE)).fill(p.accent).min_size(vec2(90.0, 28.0));
-                if (ui.add_enabled(!busy, b).clicked() || enter) && !busy { send = Some(std::mem::take(&mut self.ai.input)); }
-            });
-        });
-        self.ai.open = open;
-        if !open {
-            if let Some(run) = &self.ai.running { run.stop(); }
-        }
-        if let Some(q) = send { self.send_chat(q); }
     }
 }

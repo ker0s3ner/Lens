@@ -19,7 +19,7 @@ pub const NAV_BUCKETS: usize = 2048;
 /// IDA shows 2 cross-references next to an item (SHOW_XREFS = 2 in cfg/ida.cfg).
 pub const SHOW_XREFS: usize = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Overview,
     Text,
@@ -898,7 +898,11 @@ impl LensApp {
                 }
                 Action::Debugger => self.tools2.dbg.open = true,
                 Action::Script => self.tools2.script.open = true,
-                Action::Assistant => { self.ai.open = true; self.ai.focus = true; }
+                Action::Assistant => {
+                    let typing_here = ctx.memory(|m| m.has_focus(egui::Id::unique("lens_chat_input")));
+                    self.ai.open = !(self.ai.open && typing_here);
+                    self.ai.focus = self.ai.open;
+                }
                 Action::ReleaseNotes => {
                     self.modal = Some(Modal::ReleaseNotes { changes: crate::updater::current_release_changes() });
                 }

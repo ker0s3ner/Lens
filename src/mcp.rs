@@ -8,6 +8,7 @@
 use crate::{analysis, app, decomp, detect, loader, protos, store};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::sync::{atomic::AtomicU32, Arc};
 
 struct Session {
@@ -17,6 +18,8 @@ struct Session {
     names: std::collections::HashMap<u64, (String, analysis::NameKind)>,
     ann: store::Annotations,
     types: Vec<crate::types::StructDef>,
+    /// Folder shared with a running Lens window; None for a stand-alone server.
+    bridge: Option<PathBuf>,
 }
 
 impl Session {
@@ -51,11 +54,48 @@ impl Session {
             names,
             ann,
             types,
+            bridge: None,
         })
     }
 
+    /// The window may have changed notes since this server started.
+    fn reload_notes(&mut self) {
+        let ann = store::load_annotations(&self.bin.path, self.bin.file_size);
+        let mut types = self.bin.debug_structs.clone();
+        for user_type in &ann.structs {
+            types.retain(|ty| ty.name != user_type.name);
+            types.push(user_type.clone());
+        }
+        types.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+        protos::set_user(&format!("{}\n{}", self.bin.debug_protos, ann.protos));
+        self.names = app::build_names(&self.an, &ann, &self.det, &self.bin);
+        self.types = types;
+        self.ann = ann;
+    }
+
+    fn tell_window(&self, command: Value) -> Result<(), String> {
+        let dir = self.bridge.as_ref().ok_or("no Lens window is connected")?;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("commands.jsonl"))
+            .map_err(|_| "the Lens window is no longer waiting for this request")?;
+        writeln!(file, "{command}").map_err(|error| error.to_string())
+    }
+
     fn call(&mut self, name: &str, args: &Value) -> Result<String, String> {
+        if self.bridge.is_some() { self.reload_notes(); }
         match name {
+            "lens_get_app_state" => {
+                let dir = self.bridge.as_ref().ok_or("no Lens window is connected")?;
+                std::fs::read_to_string(dir.join("state.json")).map_err(|_| "the Lens window has not reported its state".into())
+            }
+            "lens_goto" => {
+                let target = args.get("address").and_then(Value::as_str).ok_or("address is required")?;
+                let address = self.names.iter().find(|(_, value)| value.0 == target).map(|(address, _)| *address)
+                    .map_or_else(|| parse_addr(target), Ok)?;
+                if !self.bin.is_mapped(address) { return Err("address is not mapped in the loaded binary".into()); }
+                let view = args.get("view").and_then(Value::as_str);
+                self.tell_window(json!({"op":"goto","address":address,"view":view}))?;
+                Ok(json!({"address":format!("0x{address:X}"),"shown":true}).to_string())
+            }
             "lens_get_binary_info" => Ok(serde_json::to_string_pretty(&json!({
                 "file": self.bin.file_name, "path": self.bin.path, "format": self.det.kind,
                 "architecture": self.det.arch, "bits": self.det.bits, "entry_point": self.det.main.as_ref().map(|x| x.0).or(self.bin.entry),
@@ -90,6 +130,7 @@ impl Session {
                 let mut updated = self.ann.clone();
                 updated.names.insert(address, name.to_string());
                 store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                if self.bridge.is_some() { self.tell_window(json!({"op":"notes"}))?; }
                 let kind = if self.an.functions.get(&address).is_some_and(|function| function.kind == analysis::FuncKind::Import) {
                     analysis::NameKind::Import
                 } else {
@@ -115,6 +156,7 @@ impl Session {
                     updated.comments.insert(address, comment.to_string());
                 }
                 store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                if self.bridge.is_some() { self.tell_window(json!({"op":"notes"}))?; }
                 self.ann = updated;
                 Ok(serde_json::to_string_pretty(&json!({"address":format!("0x{address:X}"),"comment":comment,"saved":true})).unwrap_or_default())
             }
@@ -213,6 +255,7 @@ impl Session {
                     updated.structs.push(definition.clone());
                 }
                 store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                if self.bridge.is_some() { self.tell_window(json!({"op":"notes"}))?; }
                 self.ann = updated;
                 if let Some(existing) = self.types.iter_mut().find(|existing| existing.name == definition.name) {
                     *existing = definition.clone();
@@ -242,6 +285,7 @@ impl Session {
                     updated.applied.push((address, type_name.to_string()));
                 }
                 store::save_annotations_checked(&self.bin.path, self.bin.file_size, &updated)?;
+                if self.bridge.is_some() { self.tell_window(json!({"op":"notes"}))?; }
                 self.ann = updated;
                 Ok(serde_json::to_string_pretty(&json!({"address":format!("0x{address:X}"),"type_name":type_name,"saved":true})).unwrap_or_default())
             }
@@ -433,7 +477,7 @@ fn read_bounded_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Resul
     }
 }
 
-fn tools() -> Value {
+fn tools(window: bool) -> Value {
     let mut definitions = json!([
         {"name":"lens_get_binary_info","description":"Get metadata and analysis counts for the binary loaded by this Lens MCP server.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"lens_list_functions","description":"List analyzed functions, optionally filtering by name or hexadecimal address with or without a 0x prefix. The result includes a page of results plus total, offset, limit, and has_more metadata.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false}},
@@ -454,6 +498,10 @@ fn tools() -> Value {
         {"name":"lens_set_comment","description":"Set or clear an analyst comment at a mapped address in Lens's local per-binary annotations. An empty comment clears it. Comments are limited to 4096 Unicode characters and 16384 UTF-8 bytes. This saves project notes and does not modify executable bytes.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Mapped address in hex, with or without 0x prefix"},"comment":{"type":"string","maxLength":4096}},"required":["address","comment"],"additionalProperties":false}}
     ]);
     if let Some(definitions) = definitions.as_array_mut() {
+        if window {
+            definitions.push(json!({"name":"lens_get_app_state","description":"What the person is looking at in the Lens window: cursor address, current function and view.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+            definitions.push(json!({"name":"lens_goto","description":"Move the person's Lens window to an address or symbol name, optionally switching view.","inputSchema":{"type":"object","properties":{"address":{"type":"string","description":"Hex address or symbol name"},"view":{"type":"string","enum":["listing","graph","pseudo","hex","calls","map","overview"]}},"required":["address"],"additionalProperties":false}}));
+        }
         for definition in definitions {
             let write_annotation = matches!(definition.get("name").and_then(Value::as_str), Some("lens_rename_function" | "lens_set_comment" | "lens_add_type" | "lens_apply_type"));
             definition["annotations"] = json!({
@@ -524,7 +572,7 @@ fn dispatch(session: &mut Session, msg: Value) -> Option<Value> {
             }), false)
         }
         "ping" => response(id, json!({}), modern),
-        "tools/list" => response(id, json!({"tools":tools(),"ttlMs":3_600_000,"cacheScope":"public"}), modern),
+        "tools/list" => response(id, json!({"tools":tools(session.bridge.is_some()),"ttlMs":3_600_000,"cacheScope":"public"}), modern),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             match session.call(name, params.get("arguments").unwrap_or(&Value::Null)) {
@@ -545,9 +593,12 @@ fn dispatch(session: &mut Session, msg: Value) -> Option<Value> {
     })
 }
 
-pub fn serve(path: Option<&str>) -> Result<(), String> {
-    let path = path.ok_or("usage: lens mcp <binary-path>")?;
+pub fn serve(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("usage: lens mcp <binary-path> [--slice arch]")?;
+    let option = |name: &str| args.iter().position(|arg| arg == name).and_then(|i| args.get(i + 1)).cloned();
+    *loader::SLICE_PREF.lock().unwrap() = option("--slice");
     let mut session = Session::new(path)?;
+    session.bridge = option("--bridge").map(PathBuf::from);
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = Vec::new();
@@ -576,7 +627,7 @@ mod tests {
 
     #[test]
     fn tool_list_includes_bounded_disassembly() {
-        let all_tools = tools();
+        let all_tools = tools(false);
         let tool = all_tools.as_array().unwrap().iter()
             .find(|tool| tool["name"] == "lens_disassemble")
             .expect("disassembly tool should be advertised");

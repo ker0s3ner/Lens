@@ -164,9 +164,6 @@ impl LensApp {
         if self.tools.settings_open {
             self.settings_window(ctx);
         }
-        if self.ai.open {
-            self.assistant_window(ctx);
-        }
         if self.tools2.patch.open {
             self.patch_window(ctx);
         }

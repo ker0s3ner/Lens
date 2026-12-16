@@ -1,6 +1,10 @@
-## Candidate patch release: 1.1.1 — Stokes
+## Current release: 1.1.2 — Stokes
 
-The 1.1.1 candidate packages the unreleased live process activity and exact-trace overlays, plus writable MCP annotation tools for function names, comments, and user-defined types. Release validation and publication are pending. The 1.1.0 source-based IDA estimate remains the last complete audit at 55.4% (approximate 51.4–59.4% uncertainty); current-source changes have not been rescored.
+Lens 1.1.2 turns the assistant into a docked side panel that can work with the open program, and fixes copying to the clipboard. The last complete source-based IDA estimate remains 55.4% through 1.1.0 (approximate 51.4–59.4% uncertainty range); later changes have not been rescored.
+
+## Published release: 1.1.1 — Stokes
+
+Live process activity views, exact-trace overlays, and writable MCP annotation tools. [Release](https://github.com/ker0s3ner/Lens/releases/tag/v1.1.1).
 
 ## Published release: 1.1.0 — Stokes
 

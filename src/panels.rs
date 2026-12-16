@@ -390,6 +390,9 @@ impl LensApp {
                 if ui.button(if p.dark { "Light" } else { "Dark" }).on_hover_text("Switch light / dark").clicked() {
                     self.actions.push(Action::ToggleTheme);
                 }
+                if ui.selectable_label(self.ai.open, "Chat").on_hover_text("Show the assistant (Cmd+L)").clicked() {
+                    if self.ai.open { self.ai.open = false; } else { self.actions.push(Action::Assistant); }
+                }
                 ui.menu_button("Tools", |ui| {
                     if ui.button("Search…   Cmd+F").clicked() { self.actions.push(Action::Search); ui.close(); }
                     if ui.button("Hex to Code…").clicked() { self.actions.push(Action::HexTool); ui.close(); }
@@ -816,6 +819,14 @@ impl eframe::App for LensApp {
         egui::Panel::bottom("status").frame(bar(p.panel)).show(ui, |ui| self.status_bar(ui));
         if self.show_log {
             egui::Panel::bottom("log").resizable(true).default_size(140.0).frame(bar(p.panel_alt)).show(ui, |ui| self.log_panel(ui));
+        }
+        if self.ai.open {
+            egui::Panel::right("assistant")
+                .resizable(true)
+                .default_size(400.0)
+                .size_range(300.0..=760.0)
+                .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin { left: 12, right: 10, top: 6, bottom: 0 }))
+                .show(ui, |ui| self.assistant_panel(ui));
         }
         if self.loaded().is_some() {
             egui::Panel::left("side")

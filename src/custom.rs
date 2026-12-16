@@ -201,8 +201,8 @@ fn yes() -> bool {
 
 pub fn default_integrations() -> Vec<Integration> {
     vec![
-        // The in-app chat sends the function pseudocode in its prompt, so the
-        // CLI does not need access to the user's files, shell, or MCP servers.
+        // The CLI gets no file or shell access. `with_lens_tools` adds only the
+        // Lens server for the open program when a chat message is sent.
         Integration { name: "Claude Code".into(), command: "claude -p --tools \"\" --strict-mcp-config --permission-mode dontAsk --output-format stream-json --verbose --include-partial-messages".into(), program_path: None, capture: true, enabled: true },
         Integration { name: "Codex".into(), command: "codex exec --sandbox read-only --json -".into(), program_path: None, capture: true, enabled: true },
         Integration { name: "Open in Cursor".into(), command: "open -a Cursor {file}".into(), program_path: None, capture: false, enabled: false },
@@ -232,8 +232,11 @@ fn path_env(program_path: Option<&str>) -> String {
         .filter(|dir| dir.is_dir())
         .map(|dir| dir.to_string_lossy().into_owned());
     let mut paths = selected_dir.into_iter().collect::<Vec<_>>();
+    // The native installers' folder wins, as it does in Terminal; an older
+    // Homebrew or npm copy would otherwise shadow the CLI the person updates.
+    paths.push(format!("{home}/.local/bin"));
     paths.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].iter().map(|path| path.to_string()));
-    paths.extend([".local/bin", ".claude/local", ".npm-global/bin", ".cargo/bin", "bin"].iter().map(|path| format!("{home}/{path}")));
+    paths.extend([".claude/local", ".npm-global/bin", ".cargo/bin", "bin"].iter().map(|path| format!("{home}/{path}")));
     // macOS desktop launches do not inherit Terminal's PATH. Codex is often
     // already installed inside ChatGPT.app, so add only its documented bundle
     // locations instead of requiring a symlink or a manual executable pick.
@@ -253,6 +256,23 @@ fn path_env(program_path: Option<&str>) -> String {
     }
     paths.push(cur);
     paths.join(":")
+}
+
+/// Give a Claude Code or Codex command the Lens tools for the open program.
+/// Other commands are left alone (`None`).
+pub fn with_lens_tools(command: &str, exe: &str, args: &[String]) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.starts_with("claude ") && !trimmed.contains("--mcp-config ") {
+        let config = serde_json::json!({"mcpServers":{"lens":{"command":exe,"args":args}}}).to_string();
+        return Some(format!("{trimmed} --mcp-config {} --allowedTools mcp__lens", shell_quote(&config)));
+    }
+    if trimmed.starts_with("codex exec ") && !trimmed.contains("mcp_servers.lens") {
+        // JSON strings and string arrays are also valid TOML values.
+        let set = |key: &str, value: serde_json::Value| format!("-c {}", shell_quote(&format!("mcp_servers.lens.{key}={value}")));
+        let flags = [set("command", exe.into()), set("args", args.into()), set("default_tools_approval_mode", "approve".into())].join(" ");
+        return Some(trimmed.replacen("codex exec ", &format!("codex exec --skip-git-repo-check {flags} "), 1).replacen("--skip-git-repo-check --skip-git-repo-check", "--skip-git-repo-check", 1));
+    }
+    None
 }
 
 fn command_for(tpl: &str, file: &str, func: &str, addr: &str, program_path: Option<&str>) -> std::process::Command {
@@ -616,7 +636,7 @@ fn spawn_assistant(
                                 Ok(out)
                             } else if status.success() {
                                 Err(format!("{name} printed nothing. {err}"))
-                            } else if err.contains("not found") || status.code() == Some(127) {
+                            } else if err.contains("command not found") || status.code() == Some(127) {
                                 Err(format!("{name} isn't installed, or isn't on your PATH.\n\n{err}"))
                             } else {
                                 let details = match (out.trim(), err.as_str()) {

@@ -2,9 +2,7 @@
 
 Lens is a desktop reverse-engineering workbench for inspecting native programs. It combines disassembly, control-flow views, C-like pseudocode, type and symbol editing, debugging, scripting, and malware-triage evidence in one application.
 
-**Current release:** [1.1.0 — Stokes](https://github.com/ker0s3ner/Lens/releases/tag/v1.1.0). GitHub Actions run [47526280926](https://github.com/ker0s3ner/Lens/actions/runs/47526280926) passed and published the [Apple Silicon app](https://github.com/ker0s3ner/Lens/releases/download/v1.1.0/Lens-macos-arm64.zip) (SHA-256 `43f114fd6678abe053fe9607eedcf1f625de6444e1c1ef5b34fba9670fca46a7`).
-
-**Next candidate:** 1.1.1 — Stokes. The live process analysis and MCP annotation changes are awaiting the release workflow; 1.1.0 remains the latest published version until its artifact is available.
+**Current release:** [1.1.2 — Stokes](https://github.com/ker0s3ner/Lens/releases/tag/v1.1.2). Download the [Apple Silicon app](https://github.com/ker0s3ner/Lens/releases/download/v1.1.2/Lens-macos-arm64.zip).
 
 - [Download and full user guide](https://ker0s3ner.github.io/Lens/)
 - [Detailed application documentation](https://ker0s3ner.github.io/Lens/docs.html)
@@ -68,6 +66,8 @@ The M6809 mode decodes raw code and classifies common branch/call/return flow, a
 
 ## Use Lens from Codex or Claude Code
 
+The **Chat** panel (Cmd+L) sits on the right side of the window. Messages sent to Claude Code or Codex from there are connected to the open program automatically: the assistant can look up code, move your view, and rename, comment and type things (Cmd+Z undoes). Replies render Markdown, tables and bar or line charts, and addresses are clickable. The setup below is only needed to use Lens from a CLI or desktop app outside Lens.
+
 Lens includes a local MCP server. It runs as a child process over stdio, supports current stateless MCP clients and the legacy initialize handshake, analyzes the binary you pass on startup, and exposes tools for binary metadata, function/import/export and memory-segment listing (including known prototype signatures), recovered and user-defined type layouts, caller/callee graphs, disassembly, pseudocode, bounded memory and pointer reads, strings, and cross references. `lens_rename_function`, `lens_set_comment`, `lens_add_type`, and `lens_apply_type` update only Lens's local per-binary annotations; they never modify executable bytes. Paged list/search tools return `results`, `total`, `offset`, `limit`, and `has_more`, so clients can continue until the full result is read. Pseudocode responses over 60,000 characters include an explicit truncation notice. It does not open a port or require an AI API key; the CLI host uses its own signed-in account. Sign in with `claude auth login` or `codex login`; Settings → Assistants → Test checks the CLI installation and sign-in; **Send test prompt** makes one short live request and may use your account usage. Lens also checks known ChatGPT/Codex app bundle locations on macOS, where the Codex CLI may be installed without being on the app's `PATH`. If Lens cannot find a CLI installed elsewhere, use **Choose…** beside its command to select the executable. Lens itself does not provide model access.
 
 For the packaged macOS app, register a target binary with either CLI (replace both paths):
@@ -115,7 +115,7 @@ The packaged release currently targets Apple Silicon macOS. GitHub Actions runs 
 
 ## Project status
 
-Lens is an independent reverse-engineering tool and is not affiliated with Hex-Rays. The last complete source-based IDA Pro feature estimate is **55.4%** through 1.1.0 (approximate 51.4–59.4% uncertainty range); 1.1.1 has not been re-audited. This manual estimate describes feature coverage, not runtime equivalence, reliability, or performance.
+Lens is an independent reverse-engineering tool and is not affiliated with Hex-Rays. The last complete source-based IDA Pro feature estimate is **55.4%** through 1.1.0 (approximate 51.4–59.4% uncertainty range); later releases have not been re-audited. This manual estimate describes feature coverage, not runtime equivalence, reliability, or performance.
 
 The largest gaps remain processor breadth, mature type reconstruction, decompiler coverage, debugging across platforms, and validation against a broad real-binary corpus. The [roadmap](ROADMAP.md) tracks those gaps and the evidence behind the estimate.
 

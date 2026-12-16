@@ -1,3 +1,21 @@
+# Lens 1.1.2 — Stokes
+
+Lens 1.1.2 turns the assistant into a docked side panel that can work with the open program, and fixes copying to the clipboard.
+
+## New
+- Dock the assistant chat on the right side of the window; show or hide it with Cmd+L or the Chat button.
+- Connect Claude Code and Codex chat requests to the open program: they can look up code, see your current position, move your view, and rename, comment, and type items in your notes (Cmd+Z undoes).
+- Render headings, lists, tables, code blocks, and bar or line charts in replies, with clickable addresses.
+- Tell the assistant about Lens views, shortcuts, and the debugger so answers point to features in the app.
+
+## Fixed
+- Copy buttons, including Copy last answer, now use the system clipboard.
+- Prefer the CLI in ~/.local/bin over older copies installed elsewhere.
+- Stop reporting an assistant as not installed when its error only mentions something "not found".
+
+## Removed
+The floating Chat with AI window is replaced by the side panel. No analysis capabilities were removed. Raw binary imports do not get the assistant tools.
+
 # Lens 1.1.1 — Stokes
 
 Lens 1.1.1 adds live process activity views and lets MCP clients persist more of their analysis into Lens's local project notes.
