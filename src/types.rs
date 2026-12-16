@@ -373,7 +373,8 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, k
     let mut off = 0u32;
     let mut max_align = 1u32;
     let mut bit_unit: Option<(u32, u32, u32, String)> = None; // address, bytes, used bits, type
-    for decl in clean[open + 1..close].split(';') {
+    let declarations: Vec<&str> = clean[open + 1..close].split(';').collect();
+    for (decl_index, decl) in declarations.iter().copied().enumerate() {
         let field_packed = packed_attr(decl);
         let cleaned_decl = strip_packed_attrs(decl);
         let d = cleaned_decl.trim();
@@ -411,10 +412,18 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, k
             continue;
         }
         let array_start = d.find('[');
-        let extents = array_start.map(|start| parse_array_extents(&d[start..], decl)).transpose()?.unwrap_or_default();
+        let flexible_array = array_start.is_some_and(|start| d[start..].trim() == "[]");
+        if flexible_array {
+            let has_later_member = declarations.iter().skip(decl_index + 1).any(|later| !later.trim().is_empty());
+            if is_union || has_later_member || !fields.iter().any(|field: &Field| !field.name.is_empty()) {
+                return Err(format!("Flexible array member must be the final member of a nonempty struct in `{decl}`"));
+            }
+        }
+        let extents = if flexible_array { Vec::new() }
+            else { array_start.map(|start| parse_array_extents(&d[start..], decl)).transpose()?.unwrap_or_default() };
         let d = array_start.map(|start| d[..start].trim_end().to_string()).unwrap_or_else(|| d.to_string());
-        let count = if extents.is_empty() { 1 } else { array_count(&extents, decl)? };
-        let is_array = !extents.is_empty();
+        let count = if flexible_array { 0 } else if extents.is_empty() { 1 } else { array_count(&extents, decl)? };
+        let is_array = flexible_array || !extents.is_empty();
         let (fname, ty, stars) = if bit_width.is_some() && integer_bitfield_type(&d, known) && size_align(&d, ptr, long_size, wchar_size, known).is_some() {
             // C permits unnamed nonzero-width bitfields as explicit padding.
             (String::new(), d.trim().to_string(), 0)
@@ -473,10 +482,12 @@ pub fn parse_c_with_abi(text: &str, ptr: u32, long_size: u32, wchar_size: u32, k
             off = off.div_ceil(field_align) * field_align;
         }
         max_align = max_align.max(field_align.min(8));
-        if count == 0 { return Err(format!("Array size must be greater than zero in `{decl}`")); }
+        if count == 0 && !flexible_array { return Err(format!("Array size must be greater than zero in `{decl}`")); }
         let total = sz.checked_mul(count).ok_or(format!("Field size overflows in `{decl}`"))?;
         if fields.iter().any(|field: &Field| field.name == fname) { return Err(format!("Duplicate field name `{fname}`")); }
-        let shown_ty = if is_array { format!("{ty}{}", extents.iter().map(|n| format!("[{n}]")).collect::<String>()) } else { ty };
+        let shown_ty = if flexible_array { format!("{ty}[]") }
+            else if is_array { format!("{ty}{}", extents.iter().map(|n| format!("[{n}]")).collect::<String>()) }
+            else { ty };
         fields.push(Field { off: if is_union { 0 } else { off }, name: fname, ty: shown_ty, size: total, bit_offset: None, bit_width: None });
         if is_union {
             off = off.max(total);

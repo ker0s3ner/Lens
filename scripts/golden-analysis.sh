@@ -15,7 +15,9 @@ fixture_mips_branch="$(mktemp -t lens-golden-mips-branch.XXXXXX)"
 fixture_thumb="$(mktemp -t lens-golden-thumb.XXXXXX)"
 fixture_m68k="$(mktemp -t lens-golden-m68k.XXXXXX)"
 fixture_m68k_pseudo="$(mktemp -t lens-golden-m68k-pseudo.XXXXXX)"
-trap 'rm -f "$fixture" "$fixture_arm" "$fixture_arm_pseudo" "$fixture_rv" "$fixture_arm32" "$fixture_ppc" "$fixture_mips" "$fixture_mips_branch" "$fixture_thumb" "$fixture_m68k" "$fixture_m68k_pseudo"' EXIT
+fixture_sparc="$(mktemp -t lens-golden-sparc.XXXXXX)"
+fixture_sysz="$(mktemp -t lens-golden-sysz.XXXXXX)"
+trap 'rm -f "$fixture" "$fixture_arm" "$fixture_arm_pseudo" "$fixture_rv" "$fixture_arm32" "$fixture_ppc" "$fixture_mips" "$fixture_mips_branch" "$fixture_thumb" "$fixture_m68k" "$fixture_m68k_pseudo" "$fixture_sparc" "$fixture_sysz"' EXIT
 printf '\x55\x48\x89\xE5\xB8\x2A\x00\x00\x00\x5D\xC3' > "$fixture"
 printf '\xC0\x03\x5F\xD6' > "$fixture_arm"
 printf '\x40\x05\x80\x52\xC0\x03\x5F\xD6' > "$fixture_arm_pseudo"
@@ -27,6 +29,8 @@ printf '\x10\x00\x00\x01\x00\x00\x00\x00\x03\xE0\x00\x08' > "$fixture_mips_branc
 printf '\x70\x47' > "$fixture_thumb"
 printf '\x4E\x75' > "$fixture_m68k"
 printf '\x70\x2A\x4E\x75' > "$fixture_m68k_pseudo"
+printf '\x90\x00\x40\x02\x81\xC3\xE0\x08\x01\x00\x00\x00' > "$fixture_sparc"
+printf '\xB9\x04\x00\x23\x07\xFE' > "$fixture_sysz"
 
 json="$(cd "$root" && cargo run --quiet -- "$fixture" --arch x64 --base 0x1000 --entry 0x1234 --json 2>/dev/null)"
 
@@ -97,4 +101,12 @@ m68k_pseudo_json="$(cd "$root" && cargo run --quiet -- "$fixture_m68k_pseudo" --
 grep -q '"architecture": "Motorola 68000"' <<<"$m68k_pseudo_json" || { echo "golden: M68k pseudocode architecture mismatch" >&2; exit 1; }
 grep -q 'return 0x2A;' <<<"$m68k_pseudo_json" || { echo "golden: M68k pseudocode return mismatch" >&2; exit 1; }
 
-echo "golden analysis: deterministic raw x64 fixture passed"
+sparc_json="$(cd "$root" && cargo run --quiet -- "$fixture_sparc" --arch sparcv8 --big --base 0x1000 --entry 0x1000 --json 2>/dev/null)"
+grep -q '"architecture": "SPARC V8"' <<<"$sparc_json" || { echo "golden: SPARC V8 architecture mismatch" >&2; exit 1; }
+grep -q 'return g1 + g2;' <<<"$sparc_json" || { echo "golden: SPARC delay-slot pseudocode mismatch" >&2; exit 1; }
+
+sysz_json="$(cd "$root" && cargo run --quiet -- "$fixture_sysz" --arch ibmsystemz64 --big --base 0x1000 --entry 0x1000 --json 2>/dev/null)"
+grep -q '"architecture": "IBM SystemZ 64"' <<<"$sysz_json" || { echo "golden: SystemZ architecture mismatch" >&2; exit 1; }
+grep -q 'return a2;' <<<"$sysz_json" || { echo "golden: SystemZ pseudocode return mismatch" >&2; exit 1; }
+
+echo "golden analysis: deterministic multi-architecture fixtures passed"

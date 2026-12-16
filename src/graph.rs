@@ -279,6 +279,8 @@ pub fn show(
     p: &Palette,
     cursor: u64,
     comments: &HashMap<u64, String>,
+    sampled_pc_hits: &std::collections::BTreeMap<u64, u64>,
+    trace_pc_hits: &std::collections::BTreeMap<u64, u64>,
 ) -> Option<GraphAction> {
     let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let area = resp.rect;
@@ -323,6 +325,8 @@ pub fn show(
     let clip = painter.clip_rect();
     let font = FontId::monospace(12.0 * z);
     let show_text = z >= 0.4;
+    let max_sampled_pc_hits = sampled_pc_hits.values().copied().max().unwrap_or(0);
+    let max_trace_pc_hits = trace_pc_hits.values().copied().max().unwrap_or(0);
 
     // edges
     for e in &lay.edges {
@@ -361,11 +365,27 @@ pub fn show(
             continue;
         }
         let has_cursor = nd.rows.iter().any(|row| row.addr == cursor);
+        let block_hits = nd.rows.iter().filter(|row| !row.label)
+            .filter_map(|row| sampled_pc_hits.get(&row.addr).copied()).sum::<u64>();
+        let block_trace_hits = nd.rows.iter().filter(|row| !row.label)
+            .filter_map(|row| trace_pc_hits.get(&row.addr).copied()).sum::<u64>();
+        let block_heat = if max_sampled_pc_hits > 0 && block_hits > 0 {
+            (block_hits as f32 / max_sampled_pc_hits as f32).sqrt().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let node_fill = if block_hits > 0 {
+            p.accent_soft.gamma_multiply(0.22 + 0.5 * block_heat)
+        } else if block_trace_hits > 0 {
+            p.comment.gamma_multiply(0.18)
+        } else {
+            p.block_bg
+        };
         painter.rect(
             r,
             6.0 * z,
-            p.block_bg,
-            Stroke::new(if has_cursor { 1.6 } else { 1.0 }, if has_cursor { p.accent } else { p.block_border }),
+            node_fill,
+            Stroke::new(if has_cursor { 1.8 } else if block_hits > 0 || block_trace_hits > 0 { 1.4 } else { 1.0 }, if has_cursor || block_hits > 0 { p.accent } else if block_trace_hits > 0 { p.comment } else { p.block_border }),
             StrokeKind::Inside,
         );
         if !show_text {
@@ -383,6 +403,32 @@ pub fn show(
             let row_rect = Rect::from_min_size(pos2(r.left() + 2.0, top), vec2(r.width() - 4.0, ROW_H * z));
             if !row_rect.intersects(clip) {
                 continue;
+            }
+            let sampled_hits = sampled_pc_hits.get(&row.addr).copied().unwrap_or(0);
+            let trace_hits = trace_pc_hits.get(&row.addr).copied().unwrap_or(0);
+            if sampled_hits > 0 && !row.label {
+                let heat = if max_sampled_pc_hits > 0 {
+                    (sampled_hits as f32 / max_sampled_pc_hits as f32).sqrt().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                painter.rect_filled(row_rect, 3.0, p.accent_soft.gamma_multiply(0.32 + 0.48 * heat));
+                painter.line_segment(
+                    [pos2(row_rect.left() + 1.0, row_rect.top() + 2.0), pos2(row_rect.left() + 1.0, row_rect.bottom() - 2.0)],
+                    Stroke::new(2.0, p.accent),
+                );
+            }
+            if trace_hits > 0 && !row.label {
+                let heat = if max_trace_pc_hits > 0 {
+                    (trace_hits as f32 / max_trace_pc_hits as f32).sqrt().clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                painter.rect_filled(row_rect, 3.0, p.comment.gamma_multiply(0.2 + 0.25 * heat));
+                painter.line_segment(
+                    [pos2(row_rect.left() + 4.0, row_rect.top() + 2.0), pos2(row_rect.left() + 4.0, row_rect.bottom() - 2.0)],
+                    Stroke::new(2.0, p.comment),
+                );
             }
             if row.addr == cursor && !row.label {
                 painter.rect_filled(row_rect, 3.0, p.selection);
@@ -420,6 +466,12 @@ pub fn show(
             }
             if let Some(h) = interact {
                 if row_rect.contains(h) {
+                    if sampled_hits > 0 && !row.label {
+                        resp.clone().on_hover_text(format!("Sampled at this instruction in {sampled_hits} inclusive stack hits in the selected one-second window. This is statistical activity evidence, not instruction coverage."));
+                    }
+                    if trace_hits > 0 && !row.label {
+                        resp.clone().on_hover_text(format!("Recorded at this address {trace_hits} time(s) in the LLDB instruction/stop trace. These are exact recorded PCs, but only stepped instructions or debugger stops are represented."));
+                    }
                     if clicked && action.is_none() {
                         action = Some(GraphAction::Select(row.addr));
                     }

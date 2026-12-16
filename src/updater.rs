@@ -27,13 +27,47 @@ impl Progress {
 const REPO: &str = "ker0s3ner/Lens";
 const ASSET: &str = "Lens-macos-arm64.zip";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-pub const CODENAME: &str = "Fourier";
+pub const CODENAME: &str = "Stokes";
+
+#[derive(Default)]
+pub struct ReleaseChanges {
+    pub version: String,
+    pub new: Vec<String>,
+    pub fixed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
 pub fn current_release_notes() -> &'static str {
     let history = include_str!("../RELEASE_NOTES.md");
     let header = concat!("# Lens ", env!("CARGO_PKG_VERSION"), " — ");
     let Some((_, section)) = history.split_once(header) else { return "Release notes unavailable." };
     let body = section.split_once('\n').map(|(_, body)| body).unwrap_or_default();
     body.split("\n# Lens ").next().unwrap_or_default().trim()
+}
+
+pub fn current_release_changes() -> ReleaseChanges {
+    let notes = current_release_notes();
+    let mut changes = ReleaseChanges { version: CURRENT.to_string(), ..Default::default() };
+    let mut section = 0u8;
+    for line in notes.lines() {
+        match line.trim() {
+            "## New" | "## What's new" => section = 1,
+            "## Fixed" | "## What was fixed" => section = 2,
+            "## Removed" | "## What was removed" => section = 3,
+            value if value.starts_with("## ") => section = 0,
+            value if value.starts_with("- ") => {
+                let item = value[2..].trim().to_string();
+                match section {
+                    1 => changes.new.push(item),
+                    2 => changes.fixed.push(item),
+                    3 => changes.removed.push(item),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    changes
 }
 
 #[cfg(test)]

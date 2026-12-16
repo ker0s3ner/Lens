@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lens 1.0.0 — Stokes</title><link rel="stylesheet" href="style.css"></head>
+<body><header class="bar"><div class="wrap"><a class="mark" href="./"><img src="logo.svg" alt="">Lens</a><nav><a href="docs.html">Documentation</a><a href="releases.html">Release archive</a><a class="btn sm" href="https://github.com/ker0s3ner/Lens/releases/latest">Download</a></nav></div></header>
+<main><div class="wrap docs"><article style="grid-column:1 / -1"><p class="eyebrow">Major release · Stokes</p><h1>Lens 1.0.0 — Stokes</h1><p class="lead">The first major release brings the accumulated 0.6 series analysis, type recovery, debugging, and malware-triage work into the Stokes release line.</p>
+<p class="note">Published November 30, 2026. GitHub Actions run <a href="https://github.com/ker0s3ner/Lens/actions/runs/46364078176">46364078176 passed</a>; download the <a href="https://github.com/ker0s3ner/Lens/releases/download/v1.0.0/Lens-macos-arm64.zip">Apple Silicon app</a> (SHA-256 <code>9821ca0ca1a25e7bf175010218700fd772c70885f924c8f84407bdc236e5998b</code>). No local app build or installation was performed.</p>
+<h2>New</h2><ul>
+<li>Show a first-launch overlay for each version with New, Fixed, and Removed sections; remember the dismissed version.</li>
+<li>Type Windows ACL and security-descriptor APIs for pseudocode and watched-call arguments.</li>
+<li>Add static access-control evidence and a dedicated dynamic trace category.</li>
+<li>Highlight bounded object-security setter calls followed by process creation, with call-site and trace-step evidence.</li>
+<li>Add typed Windows token and privilege APIs with static import evidence and bounded runtime correlation.</li>
+<li>Add typed Windows registry APIs and correlate observed key activity with later removals.</li>
+<li>Analyze ELF eBPF files with selected relocations, control flow, calling convention, and pseudocode support.</li>
+<li>Name 20 common eBPF helper calls and recover supported base BTF types and globals.</li>
+<li>Import supported DWARF and CodeView/PDB names and types into pseudocode.</li>
+<li>Recover supported frame-based locals and floating-point argument locations across more processor ABIs.</li>
+<li>Improve switch-table recovery and safe control-flow merge expressions.</li>
+<li>Recover nested fixed-array indexes, flexible-array records, and compiler-scaled pointer indexes.</li>
+<li>Scan file-backed sections for bounded entropy evidence and link static malware clues to import call sites.</li>
+<li>Expose bounded section entropy measurements in overview, CLI text, and JSON output.</li>
+<li>Link static capability signals to bounded import call sites and containing functions.</li>
+<li>Add aligned debugger memory read/write watchpoints and retain watched-call registers, stack values, and bounded string previews.</li>
+<li>Correlate bounded read, cryptography, file-change, memory-write, execution-control, token-change, and access-control events in dynamic traces.</li>
+<li>Reduce dense call-graph drawing work by batching edges and caching labels.</li>
+<li>Read ELF, PE, and Mach-O file-backed sections through shared storage, copying data only when an edit needs it.</li>
+<li>Expand the GitHub Pages release archive and keep the same release sections in GitHub and in the app.</li>
+</ul>
+<h2>Fixed</h2><ul>
+<li>Reduce dense call-graph rendering stalls by reducing per-edge drawing submissions and label allocations.</li>
+<li>Fall back to raw bounded symbol names when demangling fails.</li>
+<li>Bound trace correlation searches and preserve uncertainty about API success, target identity, and malicious intent.</li>
+<li>Preserve user annotations and settings across app updates.</li>
+</ul>
+<h2>Removed</h2><p>No user-facing analysis capabilities were removed in this release.</p>
+<p>The latest complete source-based IDA Pro estimate is 50.3% through the 0.6.561 audit (approximate 46.8–53.8% range). The 1.0.0 additions have not received a separate parity audit. See the <a href="https://github.com/ker0s3ner/Lens/blob/main/ROADMAP.md">roadmap</a> for scope and limits.</p>
+<p><a href="whats-new.html">What’s New</a> · <a href="releases.html">Complete release archive</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v1.0.0">GitHub release</a></p></article></div></main></body></html>

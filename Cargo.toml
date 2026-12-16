@@ -1,15 +1,15 @@
 [package]
 name = "lens"
-version = "0.6.553"
+version = "1.1.2"
 edition = "2021"
-description = "Lens - a clean, friendly disassembler for x86/x64 programs (ELF, PE, Mach-O)"
+description = "Reverse-engineering workbench for executable analysis, disassembly, decompilation, and debugging"
 
 [[bin]]
 name = "lens"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 goblin = "0.10"
 rfd = "0.18"

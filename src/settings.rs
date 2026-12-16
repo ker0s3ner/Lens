@@ -1,20 +1,23 @@
-//! Settings window (tabs) and the Assistant window.
+//! Settings window (tabs) and assistant requests. The chat panel is in chat.rs.
 
 use crate::app::{Action, LensApp};
 use crate::custom;
-use eframe::egui::{self, vec2, Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, TextEdit};
+use eframe::egui::{self, CornerRadius, Margin, RichText, ScrollArea, Stroke, TextEdit};
 use std::sync::mpsc::Receiver;
 
 #[derive(Default)]
 pub struct AiState {
     pub open: bool,
     pub sel: usize,
-    pub running: Option<Receiver<Result<String, String>>>,
+    pub running: Option<custom::AssistantRun>,
     /// The conversation: (0 you, 1 assistant, 2 error, text).
     pub chat: Vec<(u8, String)>,
+    pub streaming_message: Option<usize>,
     pub input: String,
     pub no_code: bool,
     pub focus: bool,
+    /// Live link to the `lens mcp` tools of the request in flight.
+    pub bridge: Option<crate::chat::Bridge>,
     pub started: Option<std::time::Instant>,
 }
 
@@ -25,6 +28,7 @@ pub struct SettingsUi {
     pub font_path: String,
     pub font_msg: String,
     pub test_msg: Vec<(usize, String)>,
+    pub test_running: Vec<(usize, Receiver<String>)>,
 }
 
 impl LensApp {
@@ -33,6 +37,25 @@ impl LensApp {
     }
 
     pub fn settings_window(&mut self, ctx: &egui::Context) {
+        let running = std::mem::take(&mut self.sui.test_running);
+        let mut pending = Vec::new();
+        for (index, receiver) in running {
+            match receiver.try_recv() {
+                Ok(message) => {
+                    self.sui.test_msg.retain(|(slot, _)| *slot != index);
+                    self.sui.test_msg.push((index, message));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => pending.push((index, receiver)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sui.test_msg.retain(|(slot, _)| *slot != index);
+                    self.sui.test_msg.push((index, "The assistant check ended without a result.".into()));
+                }
+            }
+        }
+        self.sui.test_running = pending;
+        if !self.sui.test_running.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         let p = self.p;
         let mut open = true;
         let mut acts: Vec<Action> = vec![];
@@ -158,7 +181,7 @@ impl LensApp {
                     if ui.button("Reset all keys").clicked() { self.prefs.keys.clear(); dirty = true; }
                 }
                 3 => {
-                    ui.label(RichText::new("Send the function you are looking at to Claude Code, Codex or any command-line tool. The question and the code go to the command on standard input; what it prints appears in the Assistant window (Cmd+L).").color(p.muted));
+                    ui.label(RichText::new("Chat about the open program with Claude Code, Codex or any command-line tool. The question and the current function go to the command on standard input; its answer appears in the chat panel. Claude Code and Codex use their own signed-in CLI accounts, so Lens does not need a separate AI API key. Lens gives Claude Code and Codex its own analysis tools, so they can look around the program, move your view and edit your notes (Cmd+Z undoes). Claude gets no other tools; Codex runs in a read-only sandbox. Check sign-in verifies the CLI; Send test prompt makes one short live request and may use your account usage. Sign in with `claude auth login` or `codex login`. Lens also includes a local MCP server for using binary analysis tools directly from Codex or Claude Code; see the README for setup.").color(p.muted));
                     ui.add_space(6.0);
                     let mut remove: Option<usize> = None;
                     for (i, it) in self.prefs.integrations.iter_mut().enumerate() {
@@ -167,14 +190,61 @@ impl LensApp {
                                 if ui.checkbox(&mut it.enabled, "").changed() { dirty = true; }
                                 if ui.add(TextEdit::singleline(&mut it.name).desired_width(170.0)).changed() { dirty = true; }
                                 if ui.button("Test").clicked() {
-                                    let m = custom::test(it);
+                                    let integration = it.clone();
+                                    let (sender, receiver) = std::sync::mpsc::channel();
+                                    std::thread::spawn(move || {
+                                        let _ = sender.send(custom::test(&integration));
+                                    });
                                     self.sui.test_msg.retain(|(k, _)| *k != i);
-                                    self.sui.test_msg.push((i, m));
+                                    self.sui.test_msg.push((i, "Checking…".into()));
+                                    self.sui.test_running.retain(|(k, _)| *k != i);
+                                    self.sui.test_running.push((i, receiver));
                                 }
                                 if ui.button("Remove").clicked() { remove = Some(i); }
                             });
                             ui.add_space(2.0);
-                            if ui.add(TextEdit::singleline(&mut it.command).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).hint_text("command")).changed() { dirty = true; }
+                            if ui.add(TextEdit::singleline(&mut it.command).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).hint_text("command")).changed() {
+                                self.sui.test_msg.retain(|(slot, _)| *slot != i);
+                                self.sui.test_running.retain(|(slot, _)| *slot != i);
+                                dirty = true;
+                            }
+                            let cli = if it.command.trim_start().starts_with("claude ") { Some(("Claude Code", "claude")) }
+                                else if it.command.trim_start().starts_with("codex ") { Some(("Codex", "codex")) }
+                                else { None };
+                            if let Some((cli_name, executable)) = cli {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(it.program_path.as_deref().map(|path| format!("Program: {path}")).unwrap_or_else(|| format!("Program: {executable} from PATH"))).small().color(p.muted));
+                                    if ui.small_button("Choose…").clicked() {
+                                        if let Some(path) = rfd::FileDialog::new().set_title(format!("Choose {cli_name} CLI")).pick_file() {
+                                            let matches = path.file_name().and_then(|name| name.to_str()) == Some(executable);
+                                            if matches {
+                                                it.program_path = Some(path.to_string_lossy().into_owned());
+                                                self.sui.test_msg.retain(|(slot, _)| *slot != i);
+                                                dirty = true;
+                                            } else {
+                                                self.sui.test_msg.retain(|(slot, _)| *slot != i);
+                                                self.sui.test_msg.push((i, format!("Choose the {executable} executable.")));
+                                            }
+                                        }
+                                    }
+                                    if it.program_path.is_some() && ui.small_button("Use PATH").clicked() {
+                                        it.program_path = None;
+                                        self.sui.test_msg.retain(|(slot, _)| *slot != i);
+                                        dirty = true;
+                                    }
+                                });
+                                if ui.button("Send test prompt").on_hover_text("Sends one short request through this signed-in CLI. This may use your account quota.").clicked() {
+                                    let integration = it.clone();
+                                    let (sender, receiver) = std::sync::mpsc::channel();
+                                    std::thread::spawn(move || {
+                                        let _ = sender.send(custom::test_connection(&integration));
+                                    });
+                                    self.sui.test_msg.retain(|(slot, _)| *slot != i);
+                                    self.sui.test_msg.push((i, "Sending a short test prompt…".into()));
+                                    self.sui.test_running.retain(|(slot, _)| *slot != i);
+                                    self.sui.test_running.push((i, receiver));
+                                }
+                            }
                             if ui.checkbox(&mut it.capture, "Show its answer in Lens (untick for apps that just open)").changed() { dirty = true; }
                             if let Some((_, m)) = self.sui.test_msg.iter().find(|(k, _)| *k == i) {
                                 ui.label(RichText::new(m).small().color(p.muted));
@@ -182,13 +252,13 @@ impl LensApp {
                         });
                         ui.add_space(6.0);
                     }
-                    if let Some(i) = remove { self.prefs.integrations.remove(i); self.sui.test_msg.clear(); dirty = true; }
+                    if let Some(i) = remove { self.prefs.integrations.remove(i); self.sui.test_msg.clear(); self.sui.test_running.clear(); dirty = true; }
                     ui.horizontal(|ui| {
                         if ui.button("Add command").clicked() {
-                            self.prefs.integrations.push(custom::Integration { name: "My tool".into(), command: "cat".into(), capture: true, enabled: true });
+                            self.prefs.integrations.push(custom::Integration { name: "My tool".into(), command: "cat".into(), program_path: None, capture: true, enabled: true });
                             dirty = true;
                         }
-                        if ui.button("Restore defaults").clicked() { self.prefs.integrations = custom::default_integrations(); self.sui.test_msg.clear(); dirty = true; }
+                        if ui.button("Restore defaults").clicked() { self.prefs.integrations = custom::default_integrations(); self.sui.test_msg.clear(); self.sui.test_running.clear(); dirty = true; }
                     });
                     ui.add_space(6.0);
                     ui.label(RichText::new("{file} is the program's path, {func} the function name and {addr} its address. Example: open -a Cursor {file}").small().color(p.muted));
@@ -259,11 +329,28 @@ impl LensApp {
     pub fn send_chat(&mut self, q: String) {
         let q = q.trim().to_string();
         if q.is_empty() || self.ai.running.is_some() { return; }
-        let Some(it) = self.prefs.integrations.get(self.ai.sel).cloned() else { return };
+        let Some(mut it) = self.prefs.integrations.get(self.ai.sel).cloned() else { return };
         let ctx = if self.ai.no_code { None } else { self.ai_context("") };
         let (func, addr) = ctx.as_ref().map(|c| (c.1.clone(), c.2.clone())).unwrap_or_default();
         let file = self.loaded().map(|l| l.bin.path.clone()).unwrap_or_default();
-        let mut prompt = String::from("You are helping someone reverse engineer a program in the Lens disassembler. Answer clearly and concisely.\n\n");
+        let slice = self.loaded().map(|l| l.bin.slice.clone()).unwrap_or_default();
+        self.ai.bridge = None;
+        let mut tools = false;
+        if it.capture && !file.is_empty() && self.last_raw.is_none() {
+            if let (Some(bridge), Ok(exe)) = (crate::chat::Bridge::new(&file), std::env::current_exe()) {
+                let mut args = vec!["mcp".to_string(), file.clone(), "--bridge".into(), bridge.dir.to_string_lossy().into_owned()];
+                if !slice.is_empty() { args.extend(["--slice".to_string(), slice]); }
+                if let Some(command) = custom::with_lens_tools(&it.command, &exe.to_string_lossy(), &args) {
+                    it.command = command;
+                    self.ai.bridge = Some(bridge);
+                    self.sync_bridge();
+                    tools = true;
+                }
+            }
+        }
+        let mut prompt = String::from(crate::chat::APP_GUIDE);
+        if tools { prompt.push_str(crate::chat::TOOLS_GUIDE); }
+        prompt.push('\n');
         if let Some((c, ..)) = &ctx {
             prompt.push_str("Current function (decompiler output, names and types are guesses):\n");
             prompt.push_str(c.trim_start());
@@ -275,94 +362,48 @@ impl LensApp {
         }
         prompt.push_str(&format!("User: {q}\n\nAssistant:"));
         self.ai.chat.push((0, q));
+        self.ai.chat.push((1, String::new()));
+        self.ai.streaming_message = Some(self.ai.chat.len() - 1);
         self.ai.started = Some(std::time::Instant::now());
-        self.ai.running = Some(custom::run(&it, prompt, &file, &func, &addr));
+        self.ai.running = Some(custom::run_cancellable(&it, prompt, &file, &func, &addr));
         self.logm(format!("Asked {}.", it.name));
     }
 
     pub fn poll_ai(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.ai.running {
-            match rx.try_recv() {
-                Ok(r) => {
-                    match r {
-                        Ok(t) => self.ai.chat.push((1, t.trim().to_string())),
-                        Err(e) => self.ai.chat.push((2, e)),
-                    }
-                    self.ai.running = None;
+        let mut finished = None;
+        if let Some(run) = &self.ai.running {
+            while let Ok(update) = run.updates.try_recv() {
+                if let Some((_, text)) = self.ai.streaming_message.and_then(|index| self.ai.chat.get_mut(index)) {
+                    if update.replace { *text = update.text; }
+                    else { text.push_str(&update.text); }
                 }
+            }
+            match run.result.try_recv() {
+                Ok(r) => finished = Some(r),
                 Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
-                Err(_) => self.ai.running = None,
+                Err(_) => {
+                    finished = Some(Err("The assistant process ended without returning a result.".into()));
+                }
             }
         }
-    }
-
-    pub fn assistant_window(&mut self, ctx: &egui::Context) {
-        let p = self.p;
-        let mut open = true;
-        let mut send: Option<String> = None;
-        egui::Window::new("Chat with AI").open(&mut open).default_width(620.0).default_height(560.0).show(ctx, |ui| {
-            let enabled: Vec<usize> = self.prefs.integrations.iter().enumerate().filter(|(_, i)| i.enabled).map(|(i, _)| i).collect();
-            if enabled.is_empty() {
-                ui.label("No assistants are switched on. Open Settings > Assistants to add Claude Code, Codex or your own command.");
-                if ui.button("Open settings").clicked() { self.tools.settings_open = true; self.sui.tab = 3; }
-                return;
+        self.sync_bridge();
+        if let Some(result) = finished {
+            self.ai.bridge = None;
+            let index = self.ai.streaming_message.take();
+            match result {
+                Ok(text) => {
+                    if let Some((_, answer)) = index.and_then(|index| self.ai.chat.get_mut(index)) {
+                        *answer = text.trim().to_string();
+                    }
+                }
+                Err(error) => {
+                    if index.is_some_and(|index| self.ai.chat.get(index).is_some_and(|(role, text)| *role == 1 && text.is_empty())) {
+                        self.ai.chat.remove(index.unwrap());
+                    }
+                    self.ai.chat.push((2, error));
+                }
             }
-            if !enabled.contains(&self.ai.sel) { self.ai.sel = enabled[0]; }
-            ui.horizontal(|ui| {
-                let cur = self.prefs.integrations.get(self.ai.sel).map(|i| i.name.clone()).unwrap_or_default();
-                egui::ComboBox::from_id_salt("aisel").selected_text(cur).show_ui(ui, |ui| {
-                    for i in &enabled {
-                        if ui.selectable_label(self.ai.sel == *i, self.prefs.integrations[*i].name.as_str()).clicked() { self.ai.sel = *i; }
-                    }
-                });
-                let mut with = !self.ai.no_code;
-                if ui.checkbox(&mut with, "Include the function under the cursor").changed() { self.ai.no_code = !with; }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.ai.chat.is_empty() && ui.small_button("Clear").clicked() { self.ai.chat.clear(); }
-                    if let Some(t) = self.ai.chat.iter().rev().find(|c| c.0 == 1) {
-                        if ui.small_button("Copy last answer").clicked() { ui.ctx().copy_text(t.1.clone()); }
-                    }
-                });
-            });
-            ui.separator();
-            let input_h = 150.0;
-            let avail = (ui.available_height() - input_h).max(80.0);
-            ScrollArea::vertical().max_height(avail).min_scrolled_height(avail).auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-                if self.ai.chat.is_empty() {
-                    ui.label(RichText::new("Ask anything about this program. With the box ticked, the function under your cursor goes along as pseudocode. Claude Code and Codex must be installed and signed in on this Mac.").color(p.faint));
-                }
-                for (role, t) in &self.ai.chat {
-                    let (who, col, bg) = match role {
-                        0 => ("You", p.muted, p.panel_alt),
-                        1 => ("Assistant", p.accent, p.panel),
-                        _ => ("Problem", p.edge_not, p.panel),
-                    };
-                    egui::Frame::new().fill(bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(who).small().strong().color(col));
-                        ui.add(egui::Label::new(RichText::new(t).color(if *role == 2 { p.edge_not } else { p.text })).selectable(true));
-                    });
-                    ui.add_space(6.0);
-                }
-                if self.ai.running.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
-                        if let Some(t) = self.ai.started { ui.label(RichText::new(format!("thinking… {:.0}s", t.elapsed().as_secs_f32())).color(p.muted)); }
-                    });
-                }
-            });
-            ui.separator();
-            let busy = self.ai.running.is_some();
-            let in_id = egui::Id::unique("lens_chat_input");
-            let enter = ctx.memory(|m| m.has_focus(in_id)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            let r = ui.add(TextEdit::multiline(&mut self.ai.input).id(in_id).desired_rows(3).desired_width(f32::INFINITY).hint_text("Message… (Enter sends, Shift+Enter adds a line)"));
-            if self.ai.focus { r.request_focus(); self.ai.focus = false; }
-            ui.horizontal(|ui| {
-                let b = egui::Button::new(RichText::new(if busy { "Waiting…" } else { "Send" }).strong().color(Color32::WHITE)).fill(p.accent).min_size(vec2(90.0, 28.0));
-                if (ui.add_enabled(!busy, b).clicked() || enter) && !busy { send = Some(std::mem::take(&mut self.ai.input)); }
-            });
-        });
-        self.ai.open = open;
-        if let Some(q) = send { self.send_chat(q); }
+            self.ai.running = None;
+        }
     }
 }

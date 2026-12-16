@@ -390,6 +390,9 @@ impl LensApp {
                 if ui.button(if p.dark { "Light" } else { "Dark" }).on_hover_text("Switch light / dark").clicked() {
                     self.actions.push(Action::ToggleTheme);
                 }
+                if ui.selectable_label(self.ai.open, "Chat").on_hover_text("Show the assistant (Cmd+L)").clicked() {
+                    if self.ai.open { self.ai.open = false; } else { self.actions.push(Action::Assistant); }
+                }
                 ui.menu_button("Tools", |ui| {
                     if ui.button("Search…   Cmd+F").clicked() { self.actions.push(Action::Search); ui.close(); }
                     if ui.button("Hex to Code…").clicked() { self.actions.push(Action::HexTool); ui.close(); }
@@ -483,8 +486,13 @@ impl LensApp {
             ui.add_space(6.0);
             match &self.state {
                 State::Ready(l) => {
-                    { let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 4.0, p.edge_taken); }
-                    ui.label(RichText::new("Ready").color(p.muted).small());
+                    if let Some(job) = &l.analysis_job {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(RichText::new(format!("Re-analysing… {} functions found ({:.0}s)", job.progress.load(Ordering::Relaxed), job.started.elapsed().as_secs_f32())).color(p.muted).small());
+                    } else {
+                        { let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 4.0, p.edge_taken); }
+                        ui.label(RichText::new("Ready").color(p.muted).small());
+                    }
                     ui.separator();
                     ui.label(RichText::new(format!("{:X}", self.nav.cursor)).monospace().small());
                     ui.label(RichText::new(l.loc(self.nav.cursor)).monospace().small().color(p.func_name));
@@ -782,6 +790,9 @@ impl eframe::App for LensApp {
         if matches!(self.state, State::Loading { .. }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if self.loaded().is_some_and(|l| l.analysis_job.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let dropped: Vec<String> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).filter(|s| !s.is_empty()).collect()
         });
@@ -808,6 +819,14 @@ impl eframe::App for LensApp {
         egui::Panel::bottom("status").frame(bar(p.panel)).show(ui, |ui| self.status_bar(ui));
         if self.show_log {
             egui::Panel::bottom("log").resizable(true).default_size(140.0).frame(bar(p.panel_alt)).show(ui, |ui| self.log_panel(ui));
+        }
+        if self.ai.open {
+            egui::Panel::right("assistant")
+                .resizable(true)
+                .default_size(400.0)
+                .size_range(300.0..=760.0)
+                .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin { left: 12, right: 10, top: 6, bottom: 0 }))
+                .show(ui, |ui| self.assistant_panel(ui));
         }
         if self.loaded().is_some() {
             egui::Panel::left("side")

@@ -115,7 +115,7 @@ pub fn pe_pdata(bin: &Binary, base: u64) -> Vec<u64> {
     let arm_unwind = matches!(bin.arch, crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb | crate::loader::Arch::Arm64);
     let record_size = if arm_unwind { 8 } else { 12 };
     for s in bin.segments.iter().filter(|s| s.name.eq_ignore_ascii_case(".pdata")) {
-        for c in s.data.chunks_exact(record_size) {
+        for c in bin.segment_bytes(s).chunks_exact(record_size) {
             let b = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64;
             let valid_record = if arm_unwind {
                 b != 0
@@ -156,7 +156,7 @@ fn read_enc(d: &[u8], p: &mut usize, enc: u8, field_addr: u64) -> Option<u64> {
 /// ELF .eh_frame: every FDE names the start of one function.
 pub fn eh_frame(bin: &Binary) -> Vec<u64> {
     let Some(seg) = bin.segments.iter().find(|s| s.name == ".eh_frame") else { return vec![] };
-    let d = &seg.data;
+    let d = bin.segment_bytes(seg);
     let mut cies: std::collections::HashMap<usize, u8> = Default::default();
     let mut out = vec![];
     let mut pos = 0usize;

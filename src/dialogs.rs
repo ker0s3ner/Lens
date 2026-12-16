@@ -53,6 +53,35 @@ impl LensApp {
                         keep = false;
                     }
                 }
+                Modal::ReleaseNotes { changes } => {
+                    ui.set_width(680.0);
+                    title(ui, &crate::updater::current_release_title(), "Release notes");
+                    ui.label(RichText::new("Here’s what changed in this version.").color(p.muted));
+                    ui.add_space(8.0);
+                    ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+                        let section = |ui: &mut egui::Ui, heading: &str, items: &[String]| {
+                            ui.label(RichText::new(heading).size(15.0).strong().color(p.accent));
+                            if items.is_empty() {
+                                ui.label(RichText::new("No changes in this section.").color(p.muted));
+                            } else {
+                                for item in items {
+                                    ui.horizontal_top(|ui| {
+                                        ui.label(RichText::new("•").color(p.accent));
+                                        ui.label(item.as_str());
+                                    });
+                                }
+                            }
+                            ui.add_space(10.0);
+                        };
+                        section(ui, "New", &changes.new);
+                        section(ui, "Fixed", &changes.fixed);
+                        section(ui, "Removed", &changes.removed);
+                    });
+                    ui.add_space(8.0);
+                    if ui.button("Continue to Lens").clicked() {
+                        keep = false;
+                    }
+                }
                 Modal::Jump { text, focus } => {
                     let Some(l) = l.as_deref() else {
                         keep = false;
@@ -397,6 +426,12 @@ impl LensApp {
         });
         if resp.should_close() {
             keep = false;
+        }
+        if !keep {
+            if let Modal::ReleaseNotes { changes } = &m {
+                self.prefs.last_seen_release = changes.version.clone();
+                store::save_prefs(&self.prefs);
+            }
         }
         if keep {
             self.modal = Some(m);

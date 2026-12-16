@@ -3,6 +3,7 @@
 use crate::analysis::{FuncKind, LineKind, NameKind};
 use crate::app::{follow_target, Action, LensApp, Loaded, State, View, SHOW_XREFS};
 use crate::code::{self, Tok};
+use crate::debugger::live_sample_sparkline;
 use crate::graph::{self, GraphAction};
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke};
 
@@ -54,7 +55,7 @@ pub fn xref_comment(l: &Loaded, addr: u64) -> Option<String> {
         }
     }
     if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| *base == addr) {
-        comments.push(format!("PDB TYPE: {ty}"));
+        comments.push(format!("DEBUG TYPE: {ty}"));
     }
     if comments.is_empty() { None } else { Some(comments.join(" · ")) }
 }
@@ -161,6 +162,27 @@ impl LensApp {
     fn listing(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         let cw = self.char_w;
+        let open_path = self.loaded().map(|loaded| loaded.bin.path.clone()).unwrap_or_default();
+        let sampled_pc_hits = if !open_path.is_empty() && open_path == self.tools2.dbg.live_sample_binary_path {
+            self.tools2.dbg.live_sample_frame_totals.iter().fold(std::collections::HashMap::<u64, u64>::new(), |mut hits, ((pc, _), count)| {
+                let total = hits.entry(*pc).or_default();
+                *total = total.saturating_add(*count);
+                hits
+            })
+        } else {
+            std::collections::HashMap::new()
+        };
+        let sampled_pc_timeline = if !open_path.is_empty() && open_path == self.tools2.dbg.live_sample_binary_path {
+            self.tools2.dbg.live_sample_pc_timeline()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let selected_sample_pc_hits = if !open_path.is_empty() && open_path == self.tools2.dbg.live_sample_binary_path {
+            self.tools2.dbg.selected_live_sample_pc_hits()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let max_sampled_pc_hits = sampled_pc_hits.values().copied().max().unwrap_or(0);
         let State::Ready(l) = &mut self.state else { return };
         let nav = &mut self.nav;
         let acts = &mut self.actions;
@@ -171,7 +193,9 @@ impl LensApp {
         if let Some(li) = nav.scroll_to.take() {
             sa = sa.vertical_scroll_offset((li as f32 - 8.0).max(0.0) * crate::custom::row_h());
         }
-        let x_addr = 14.0;
+        // Keep a narrow gutter for the live PC, breakpoint, sample, and exact
+        // debugger-stop trace indicators beside each assembly instruction.
+        let x_addr = 22.0;
         let x_code = x_addr + (l.digits as f32 + 3.0) * cw;
         let x_cmt = x_code + 58.0 * cw;
         sa.show_rows(ui, crate::custom::row_h(), n, |ui, range| {
@@ -195,6 +219,38 @@ impl LensApp {
                 let y = rect.top() + 2.0;
                 let cx = rect.left() + x_code;
                 if matches!(ln.kind, LineKind::Insn) {
+                    if let Some(hits) = selected_sample_pc_hits.get(&ln.addr).copied() {
+                        let marker = Rect::from_min_max(
+                            pos2(rect.left() + 10.0, rect.top() + 3.0),
+                            pos2(rect.left() + 12.5, rect.bottom() - 3.0),
+                        );
+                        painter.rect_filled(marker, 1.0, p.string);
+                        resp.clone().on_hover_text(format!(
+                            "Observed in the selected sample window: {hits} inclusive stack hit(s). This is statistical activity evidence, not proof that every execution passed through the instruction."
+                        ));
+                    }
+                    if let Some(hits) = l.dbg_trace_hits.get(&ln.addr).copied() {
+                        let marker = Rect::from_min_max(
+                            pos2(rect.left() + 14.0, rect.top() + 3.0),
+                            pos2(rect.left() + 17.0, rect.bottom() - 3.0),
+                        );
+                        painter.rect_filled(marker, 1.0, p.comment);
+                        resp.clone().on_hover_text(format!(
+                            "Recorded at this address {hits} time(s) in the LLDB instruction/stop trace. These are exact recorded PCs, but the trace includes only stepped instructions or debugger stops, not every instruction executed by the process."
+                        ));
+                    }
+                    if let Some(hits) = sampled_pc_hits.get(&ln.addr).copied() {
+                        let intensity = if max_sampled_pc_hits == 0 { 0 } else {
+                            ((hits as f64 / max_sampled_pc_hits as f64).sqrt() * 3.0).ceil() as u8
+                        }.clamp(1, 3);
+                        let alpha = [0, 76, 144, 220][intensity as usize];
+                        let marker = Rect::from_min_max(
+                            pos2(rect.left() + 2.0, rect.top() + 3.0),
+                            pos2(rect.left() + 5.0 + intensity as f32, rect.bottom() - 3.0),
+                        );
+                        painter.rect_filled(marker, 1.0, Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha));
+                        resp.clone().on_hover_text(format!("Observed at this instruction in {hits} inclusive stack samples. This is statistical activity evidence, not full instruction coverage."));
+                    }
                     if l.dbg_pc == Some(ln.addr) {
                         painter.rect_filled(rect, 0.0, p.accent_soft);
                         painter.text(pos2(rect.left() + 1.0, rect.center().y), egui::Align2::LEFT_CENTER, ">", FontId::monospace(12.0), p.accent);
@@ -363,9 +419,27 @@ impl LensApp {
                     LineKind::Blank => {}
                 }
                 let (end_x, painted) = paint_parts(&painter, pos2(cx + indent, y), &parts, &font);
+                let has_comment = comment.is_some();
                 if let Some((c, col)) = comment {
                     let x = (rect.left() + x_cmt).max(end_x + 2.0 * cw);
                     paint_text(&painter, pos2(x, y), &format!("; {c}"), &font, col);
+                }
+                if ln.kind == LineKind::Insn && !has_comment {
+                    if let Some(windows) = sampled_pc_timeline.get(&ln.addr) {
+                        let recent = windows.iter().rev().take(16).rev().copied().collect::<Vec<_>>();
+                        let sparkline = live_sample_sparkline(&recent);
+                        let spark_width = sparkline.chars().count() as f32 * cw;
+                        let x = end_x + 2.0 * cw;
+                        if x + spark_width <= rect.right() - 8.0 {
+                            paint_text(&painter, pos2(x, y), &sparkline, &font, p.accent);
+                            let latest = windows.last().copied().unwrap_or(0);
+                            let total = sampled_pc_hits.get(&ln.addr).copied().unwrap_or(0);
+                            resp.clone().on_hover_text(format!(
+                                "Sampled at this instruction in {total} inclusive stack hits; {latest} hit(s) in the newest window. Inline activity shows the most recent {} retained windows, oldest to newest. This is statistical evidence, not instruction coverage.",
+                                recent.len(),
+                            ));
+                        }
+                    }
                 }
                 let hover = resp.hover_pos();
                 let mut follow = None;
@@ -482,6 +556,23 @@ impl LensApp {
     fn graph_view(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         let cursor = self.nav.cursor;
+        let activity_matches = self.loaded().is_some_and(|loaded| {
+            !self.tools2.dbg.live_sample_binary_path.is_empty()
+                && loaded.bin.path == self.tools2.dbg.live_sample_binary_path
+        });
+        let sampled_pc_hits = if activity_matches {
+            self.tools2.dbg.selected_live_sample_pc_hits()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        if !sampled_pc_hits.is_empty() {
+            ui.label(RichText::new("Live activity · selected one-second window · shaded instructions are sampled PCs; counts are statistical, not full coverage")
+                .small().color(p.accent));
+        }
+        if self.loaded().is_some_and(|loaded| !loaded.dbg_trace_hits.is_empty()) {
+            ui.label(RichText::new("LLDB trace · orange marks are exact PCs recorded during instruction steps or debugger stops")
+                .small().color(p.comment));
+        }
         let State::Ready(l) = &mut self.state else { return };
         let Some(fs) = l.an.function_containing(cursor).map(|f| f.start) else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Move the cursor into a function to see its graph.").color(p.muted)));
@@ -494,7 +585,7 @@ impl LensApp {
             self.nav.graph.center_on = Some(cursor);
         }
         let lay = &l.graphs[&fs];
-        if let Some(a) = graph::show(ui, lay, &mut self.nav.graph, &p, cursor, &l.ann.comments) {
+        if let Some(a) = graph::show(ui, lay, &mut self.nav.graph, &p, cursor, &l.ann.comments, &sampled_pc_hits, &l.dbg_trace_hits) {
             match a {
                 GraphAction::Select(x) | GraphAction::Context(x) => {
                     let line = l.an.line_of(x);

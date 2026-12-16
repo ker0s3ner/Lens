@@ -282,7 +282,7 @@ fn rows(l: &Loaded, tab: ListTab) -> Vec<Row> {
                 let xrefs = l.an.xrefs_to.get(addr).map(|refs| refs.len()).unwrap_or(0);
                 let mut detail = if size == 0 { format!("{kind} · {xrefs} xrefs") } else { format!("{kind} · {size} bytes · {xrefs} xrefs") };
                 if let Some(ty) = l.ann.applied.iter().find(|(base, _)| base == addr).map(|(_, ty)| ty) { detail.push_str(&format!(" · type {ty}")); }
-                else if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| base == addr) { detail.push_str(&format!(" · PDB type {ty}")); }
+                else if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| base == addr) { detail.push_str(&format!(" · debug type {ty}")); }
                 if let Some(comment) = l.ann.comments.get(addr).filter(|comment| !comment.is_empty()) { detail.push_str(&format!(" · {}", comment.replace('\n', " "))); }
                 out.push(Row { addr: *addr, name: name_of(*addr), detail, num: size });
             }
@@ -293,21 +293,21 @@ fn rows(l: &Loaded, tab: ListTab) -> Vec<Row> {
                 let width = size & 0x7f;
                 let is_pdb_typed = l.bin.debug_data_types.iter().any(|(base, _)| base == addr);
                 let kind = match (is_pdb_typed, pointer) {
-                    (true, true) => "PDB typed pointer",
-                    (true, false) => "PDB typed global",
+                    (true, true) => "debug-info typed pointer",
+                    (true, false) => "debug-info typed global",
                     (false, true) => "inferred pointer",
                     (false, false) => "inferred scalar",
                 };
                 let mut detail = format!("{kind} · {width} bytes · {xrefs} xrefs");
                 if let Some(ty) = l.ann.applied.iter().find(|(base, _)| base == addr).map(|(_, ty)| ty) { detail.push_str(&format!(" · type {ty}")); }
-                else if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| base == addr) { detail.push_str(&format!(" · PDB type {ty}")); }
+                else if let Some((_, ty)) = l.bin.debug_data_types.iter().find(|(base, _)| base == addr) { detail.push_str(&format!(" · debug type {ty}")); }
                 if let Some(comment) = l.ann.comments.get(addr).filter(|comment| !comment.is_empty()) { detail.push_str(&format!(" · {}", comment.replace('\n', " "))); }
                 out.push(Row { addr: *addr, name: name_of(*addr), detail, num: width as u64 });
             }
             for (addr, ty) in &l.bin.debug_data_types {
                 if out.iter().any(|row| row.addr == *addr) { continue; }
                 let xrefs = l.an.xrefs_to.get(addr).map(|refs| refs.len()).unwrap_or(0);
-                out.push(Row { addr: *addr, name: name_of(*addr), detail: format!("PDB global · {ty} · {xrefs} xrefs"), num: 0 });
+                out.push(Row { addr: *addr, name: name_of(*addr), detail: format!("debug-info global · {ty} · {xrefs} xrefs"), num: 0 });
             }
             out
         }
