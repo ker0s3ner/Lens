@@ -2,3 +2,4 @@
 /shots
 .DS_Store
 /dist
+__pycache__/

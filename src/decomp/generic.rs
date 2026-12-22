@@ -16,6 +16,95 @@ const ZERO: u8 = 254;
 const MIPS_HI: u8 = 252;
 const MIPS_LO: u8 = 253;
 
+/// ARM's barrel shifter returns both a 32-bit value and the carry bit.
+/// Register counts use their low byte and have defined overshift behavior.
+fn arm32_barrel_shift(value: Ex, kind: &str, amount: Ex, register: bool, carry: Ex) -> Option<(Ex, Ex)> {
+    let value = Ex::Cast("uint32_t", Box::new(value));
+    if kind == "rrx" {
+        let high = bin("<<", Ex::Cast("uint32_t", Box::new(carry)), Ex::Num(31));
+        return Some((bin("|", high, bin(">>", value.clone(), Ex::Num(1))),
+            bin("&", value, Ex::Num(1))));
+    }
+    if !matches!(kind, "lsl" | "lsr" | "asr" | "ror") { return None; }
+    let amount = if register { bin("&", amount, Ex::Num(255)) } else { amount };
+    let select = |condition, yes, no| Ex::Tern(Box::new(condition), Box::new(yes), Box::new(no));
+    let bit = |shift| bin("&", bin(">>", value.clone(), shift), Ex::Num(1));
+    if let Ex::Num(n) = amount {
+        if n < 0 { return None; }
+        let n = if !register && n == 0 && matches!(kind, "lsr" | "asr") { 32 } else { n };
+        if n == 0 { return Some((value, carry)); }
+        let result = match kind {
+            "lsl" if n < 32 => (bin("<<", value.clone(), Ex::Num(n)), bit(Ex::Num(32 - n))),
+            "lsl" if n == 32 => (Ex::Num(0), bit(Ex::Num(0))),
+            "lsr" if n < 32 => (bin(">>", value.clone(), Ex::Num(n)), bit(Ex::Num(n - 1))),
+            "lsr" if n == 32 => (Ex::Num(0), bit(Ex::Num(31))),
+            "lsl" | "lsr" => (Ex::Num(0), Ex::Num(0)),
+            "asr" => {
+                let shift = n.min(31);
+                (bin(">>", Ex::Cast("int32_t", Box::new(value.clone())), Ex::Num(shift)), bit(Ex::Num((n - 1).min(31))))
+            }
+            "ror" => (rotate_bits(value.clone(), Ex::Num(n), 32, false), bit(Ex::Num((n - 1) & 31))),
+            _ => return None,
+        };
+        return Some(result);
+    }
+    if !register { return None; }
+    let low = bin("&", amount.clone(), Ex::Num(31));
+    let zero = bin("==", amount.clone(), Ex::Num(0));
+    let large = bin(">=", amount.clone(), Ex::Num(32));
+    let result = match kind {
+        "lsl" => select(large.clone(), Ex::Num(0), bin("<<", value.clone(), low)),
+        "lsr" => select(large.clone(), Ex::Num(0), bin(">>", value.clone(), low)),
+        "asr" => select(large.clone(), bin(">>", Ex::Cast("int32_t", Box::new(value.clone())), Ex::Num(31)),
+            bin(">>", Ex::Cast("int32_t", Box::new(value.clone())), low)),
+        _ => rotate_bits(value.clone(), amount.clone(), 32, false),
+    };
+    let shifted_carry = match kind {
+        "lsl" => select(bin(">", amount.clone(), Ex::Num(32)), Ex::Num(0),
+            bit(bin("&", bin("-", Ex::Num(32), amount.clone()), Ex::Num(31)))),
+        "lsr" => select(bin(">", amount.clone(), Ex::Num(32)), Ex::Num(0),
+            bit(bin("&", bin("-", amount.clone(), Ex::Num(1)), Ex::Num(31)))),
+        "asr" => select(large, bit(Ex::Num(31)),
+            bit(bin("&", bin("-", amount.clone(), Ex::Num(1)), Ex::Num(31)))),
+        _ => bit(bin("&", bin("-", amount, Ex::Num(1)), Ex::Num(31))),
+    };
+    Some((result, select(zero, carry, shifted_carry)))
+}
+
+/// ARM data-processing immediates encode a rotated eight-bit literal.
+/// A zero rotation preserves C, otherwise C is the expanded literal's bit 31.
+fn arm32_immediate(bin: &crate::loader::Binary, addr: u64) -> Option<(u32, bool)> {
+    if bin.arch_at(addr) == Arch::Thumb {
+        let half = |a, b| if bin.big_endian { u16::from_be_bytes([a, b]) } else { u16::from_le_bytes([a, b]) };
+        let bytes = <[u8; 2]>::try_from(bin.read(addr, 2)).ok()?;
+        let first = half(bytes[0], bytes[1]);
+        // Thumb MOVS (immediate) preserves the incoming carry.
+        if first & 0xf800 == 0x2000 { return Some((u32::from(first & 255), false)); }
+        let bytes = <[u8; 4]>::try_from(bin.read(addr, 4)).ok()?;
+        let second = half(bytes[2], bytes[3]);
+        // Thumb-2 modified immediates have a different encoding from
+        // plain 12-bit immediates and branch instructions.
+        if first & 0xfa00 != 0xf000 || second & 0x8000 != 0 { return None; }
+        let imm = (u32::from((first >> 10) & 1) << 11)
+            | (u32::from((second >> 12) & 7) << 8) | u32::from(second & 255);
+        let byte = imm & 255;
+        if imm >> 10 == 0 {
+            let value = match (imm >> 8) & 3 {
+                0 => byte, 1 => (byte << 16) | byte,
+                2 => (byte << 24) | (byte << 8), _ => byte * 0x0101_0101,
+            };
+            return Some((value, false));
+        }
+        return Some(((0x80 | (imm & 0x7f)).rotate_right((imm >> 7) & 31), true));
+    }
+    if bin.arch_at(addr) != Arch::Arm32 { return None; }
+    let bytes = <[u8; 4]>::try_from(bin.read(addr, 4)).ok()?;
+    let word = if bin.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) };
+    if word & 0x0e00_0000 != 0x0200_0000 { return None; }
+    let rotation = ((word >> 8) & 15) * 2;
+    Some(((word & 255).rotate_right(rotation), rotation != 0))
+}
+
 pub(super) fn rv_float_register_index(name: &str) -> Option<u8> {
     if let Some(index) = name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) {
         return Some(index);
@@ -35,7 +124,7 @@ pub(super) fn rv_float_register_index(name: &str) -> Option<u8> {
     }
 }
 
-fn float_abi_type_width(ty: &str) -> Option<u16> {
+pub(super) fn float_abi_type_width(ty: &str) -> Option<u16> {
     let ty = ty.split_whitespace().filter(|part| !matches!(*part, "const" | "volatile" | "restrict")).collect::<Vec<_>>().join(" ");
     if ty.contains('*') { return None; }
     match ty.as_str() {
@@ -55,7 +144,56 @@ fn a64_float_type(width: u8) -> &'static str {
     }
 }
 
-fn integer_abi_type_width(ty: &str, word_bytes: u8) -> Option<u16> {
+/// Extract the low lane of a widening shift when it feeds a scalar
+/// conversion. Other lanes remain represented by the vector operation.
+fn a64_widened_low_lane(source: &Ex, scalar_bytes: u8) -> Option<Ex> {
+    let Ex::Call(callee, args) = source else { return None };
+    let Ex::Var(name) = callee.as_ref() else { return None };
+    let (signed, high, shape) = if let Some(shape) = name.strip_prefix("__a64_vector_sshll2_") {
+        (true, true, shape)
+    } else if let Some(shape) = name.strip_prefix("__a64_vector_ushll2_") {
+        (false, true, shape)
+    } else if let Some(shape) = name.strip_prefix("__a64_vector_sshll_") {
+        (true, false, shape)
+    } else { (false, false, name.strip_prefix("__a64_vector_ushll_")?) };
+    let lane_bits = match (shape, scalar_bytes) {
+        ("4s", 4) => 16, ("2d", 8) => 32, _ => return None,
+    };
+    let [value, Ex::Num(shift)] = args.as_slice() else { return None };
+    if *shift < 0 || *shift >= lane_bits { return None; }
+    // A full vector load can be read directly at the selected half.
+    // Other vector expressions stay opaque because their lane values
+    // cannot be represented by a scalar cast.
+    let value = match value {
+        Ex::Deref(address, 16) => {
+            let address = if high {
+                bin("+", Ex::Cast("uintptr_t", address.clone()), Ex::Num(8))
+            } else { *address.clone() };
+            let (pointer, bytes) = if lane_bits == 16 { ("uint16_t *", 2) } else { ("uint32_t *", 4) };
+            Ex::Deref(Box::new(Ex::Cast(pointer, Box::new(address))), bytes)
+        }
+        Ex::Deref(_, 1 | 2 | 4 | 8) |
+        Ex::Cast("uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" |
+                 "int8_t" | "int16_t" | "int32_t" | "int64_t", _) if !high => value.clone(),
+        _ => return None,
+    };
+    let narrow = match (signed, lane_bits) {
+        (true, 16) => "int16_t", (false, 16) => "uint16_t",
+        (true, 32) => "int32_t", (false, 32) => "uint32_t", _ => return None,
+    };
+    let wide = match (signed, scalar_bytes) {
+        (true, 4) => "int32_t", (false, 4) => "uint32_t",
+        (true, 8) => "int64_t", (false, 8) => "uint64_t", _ => return None,
+    };
+    let unsigned = if scalar_bytes == 4 { "uint32_t" } else { "uint64_t" };
+    let value = Ex::Cast(wide, Box::new(Ex::Cast(narrow, Box::new(value))));
+    let shifted = if *shift == 0 { value } else {
+        Ex::Cast(wide, Box::new(bin("<<", Ex::Cast(unsigned, Box::new(value)), Ex::Num(*shift))))
+    };
+    Some(shifted)
+}
+
+pub(super) fn integer_abi_type_width(ty: &str, word_bytes: u8) -> Option<u16> {
     let ty = ty.split_whitespace()
         .filter(|part| !matches!(*part, "const" | "volatile" | "restrict"))
         .collect::<Vec<_>>()
@@ -111,9 +249,169 @@ fn sparc_stack_bias(arch: Arch, base: R) -> i64 {
     if arch == Arch::Sparc64 && matches!(base.i, 14 | 30) { 2047 } else { 0 }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(super) enum TypedArgLocation {
     Register(u8),
     Stack(i64),
+}
+
+/// Locate integer fields in the two AAPCS64 result registers.
+pub(super) fn a64_word_return_fields(record: &crate::types::StructDef, structs: &[crate::types::StructDef], big_endian: bool)
+    -> Option<Vec<(String, u8, u8, String)>>
+{
+    fn visit(record: &crate::types::StructDef, structs: &[crate::types::StructDef],
+        base: u32, prefix: &str, depth: usize, big_endian: bool,
+        result: &mut Vec<(String, u8, u8, String)>) -> Option<()>
+    {
+        if depth > 8 || record.is_union || record.is_enum || record.alias_of.is_some()
+            || !(1..=16).contains(&record.size) || record.fields.is_empty() { return None; }
+        let mut fields = record.fields.iter().collect::<Vec<_>>();
+        fields.sort_by_key(|field| field.off);
+        let mut end = 0;
+        for field in fields {
+            if field.off < end || field.bit_width.is_some() || field.name.is_empty()
+                || !field.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
+            end = field.off.checked_add(field.size)?;
+            if end > record.size { return None; }
+            let offset = base.checked_add(field.off)?;
+            let path = if prefix.is_empty() { field.name.clone() } else { format!("{prefix}.{}", field.name) };
+            let (element, dimensions) = if let Some((element, dimensions)) = field.ty.split_once('[') {
+                let mut suffix = format!("[{dimensions}");
+                let mut counts = Vec::new();
+                while let Some(rest) = suffix.strip_prefix('[') {
+                    let (count, remaining) = rest.split_once(']')?;
+                    counts.push(count.parse::<usize>().ok().filter(|n| (1..=16).contains(n))?);
+                    suffix = remaining.to_string();
+                }
+                if !suffix.is_empty() { return None; }
+                (element.trim(), counts)
+            } else { (field.ty.trim(), Vec::new()) };
+            let count = dimensions.iter().try_fold(1usize, |n, d| n.checked_mul(*d))?;
+            if count > 16 { return None; }
+            let nested_name = element.strip_prefix("struct ").unwrap_or(element);
+            let nested = structs.iter().find(|def| def.name == nested_name && !def.is_enum && def.alias_of.is_none());
+            let size = if let Some(nested) = nested { nested.size } else {
+                if float_abi_type_width(element).is_some() { return None; }
+                let bits = integer_abi_type_width(element, 8)?;
+                if !matches!(bits, 8 | 16 | 32 | 64) { return None; }
+                u32::from(bits / 8)
+            };
+            if size.checked_mul(count as u32)? != field.size { return None; }
+            for linear in 0..count {
+                let mut remainder = linear;
+                let mut indices = vec![0; dimensions.len()];
+                for (i, dimension) in dimensions.iter().enumerate().rev() {
+                    indices[i] = remainder % dimension;
+                    remainder /= dimension;
+                }
+                let mut member = path.clone();
+                for index in indices { member.push_str(&format!("[{index}]")); }
+                let at = offset.checked_add(size.checked_mul(linear as u32)?)?;
+                if let Some(nested) = nested {
+                    visit(nested, structs, at, &member, depth + 1, big_endian, result)?;
+                } else {
+                    if at % 8 + size > 8 || at.checked_add(size)? > 16 { return None; }
+                    let shift = if big_endian { (8 - at % 8 - size) * 8 } else { (at % 8) * 8 };
+                    result.push((member, (at / 8) as u8, shift as u8, element.to_string()));
+                }
+            }
+        }
+        Some(())
+    }
+    let mut result = Vec::new();
+    visit(record, structs, 0, "", 0, big_endian, &mut result)?;
+    Some(result)
+}
+
+/// Flatten a homogeneous floating aggregate into its scalar member paths.
+/// Reject unions, padding, cycles and unsupported leaves.
+pub(super) fn homogeneous_float_fields(
+    record: &crate::types::StructDef, structs: &[crate::types::StructDef],
+) -> Option<Vec<(u32, String, u32)>> {
+    fn visit(record: &crate::types::StructDef, structs: &[crate::types::StructDef],
+        base: u32, prefix: &str, depth: usize, fields: &mut Vec<(u32, String, u32)>) -> Option<()>
+    {
+        if depth > 8 || record.is_union || record.is_enum || record.alias_of.is_some() || record.fields.is_empty()
+            || !matches!(record.alignment, 0 | 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        for field in &record.fields {
+            if field.bit_width.is_some() || field.name.is_empty()
+                || !field.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || field.off.checked_add(field.size)? > record.size { return None; }
+            let offset = base.checked_add(field.off)?;
+            let path = if prefix.is_empty() { field.name.clone() } else { format!("{prefix}.{}", field.name) };
+            if let Some((element, dimensions)) = field.ty.split_once('[') {
+                let mut suffix = format!("[{dimensions}");
+                let mut counts = Vec::new();
+                while let Some(rest) = suffix.strip_prefix('[') {
+                    let (count, remaining) = rest.split_once(']')?;
+                    counts.push(count.parse::<usize>().ok().filter(|n| (1..=4).contains(n))?);
+                    suffix = remaining.to_string();
+                }
+                if !suffix.is_empty() { return None; }
+                let count = counts.iter().try_fold(1usize, |n, d| n.checked_mul(*d))?;
+                if count > 4 { return None; }
+                let element = element.trim();
+                let width = float_abi_type_width(element).filter(|w| matches!(w, 32 | 64));
+                let nested = if width.is_none() {
+                    let name = element.trim_start_matches("struct ").trim();
+                    Some(structs.iter().find(|def| def.name == name)?)
+                } else { None };
+                let size = width.map(|w| u32::from(w / 8)).or_else(|| nested.map(|def| def.size))?;
+                if size.checked_mul(count as u32)? != field.size { return None; }
+                for linear in 0..count {
+                    let mut remainder = linear;
+                    let mut indices = vec![0; counts.len()];
+                    for (i, dimension) in counts.iter().enumerate().rev() {
+                        indices[i] = remainder % dimension;
+                        remainder /= dimension;
+                    }
+                    let mut element_path = path.clone();
+                    for index in indices { element_path.push_str(&format!("[{index}]")); }
+                    let at = offset.checked_add(size.checked_mul(linear as u32)?)?;
+                    if let Some(nested) = nested {
+                        visit(nested, structs, at, &element_path, depth + 1, fields)?;
+                    } else {
+                        fields.push((at, element_path, size));
+                        if fields.len() > 4 { return None; }
+                    }
+                }
+                continue;
+            }
+            if let Some(width @ (32 | 64)) = float_abi_type_width(&field.ty) {
+                if field.size != u32::from(width / 8) { return None; }
+                fields.push((offset, path, field.size));
+                if fields.len() > 4 { return None; }
+            } else {
+                let name = field.ty.trim().trim_start_matches("struct ").trim();
+                let nested = structs.iter().find(|def| def.name == name && def.size == field.size)?;
+                visit(nested, structs, offset, &path, depth + 1, fields)?;
+            }
+        }
+        Some(())
+    }
+    let mut fields = Vec::new();
+    visit(record, structs, 0, "", 0, &mut fields)?;
+    let width = fields.first()?.2;
+    if fields.iter().enumerate().any(|(i, (offset, _, size))| *size != width || *offset != i as u32 * width)
+        || record.size != fields.len() as u32 * width { return None; }
+    Some(fields)
+}
+
+pub(super) fn a64_record_fields(record: &crate::types::StructDef, structs: &[crate::types::StructDef],
+    big_endian: bool) -> Option<Vec<(u32, u32, String, String, bool)>>
+{
+    if let Some(fields) = homogeneous_float_fields(record, structs) {
+        return Some(fields.into_iter().map(|(offset, path, size)|
+            (offset, size, path, if size == 4 { "float" } else { "double" }.to_string(), true)).collect());
+    }
+    a64_word_return_fields(record, structs, big_endian)?.into_iter().map(|(path, slot, shift, ty)| {
+        let size = u32::from(integer_abi_type_width(&ty, 8)? / 8);
+        let within = if big_endian { 8u32.checked_sub(u32::from(shift) / 8 + size)? }
+            else { u32::from(shift) / 8 };
+        Some((u32::from(slot) * 8 + within, size, path, ty, false))
+    }).collect()
 }
 
 fn sysz_condition_code(condition: &str, unsigned_compare: bool) -> Option<CC> {
@@ -285,6 +583,15 @@ fn sysz_bit_range_mask(start: u8, end: u8) -> u64 {
 }
 
 pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -> Vec<Option<TypedArgLocation>> {
+    typed_argument_locations_with_layouts(abi, params, &[], &mut Vec::new())
+}
+
+/// Map scalar arguments after a known AAPCS64 composite.
+/// The composite itself has no single register location in this model.
+pub(super) fn typed_argument_locations_with_layouts(
+    abi: &Abi, params: &[(String, String)], structs: &[crate::types::StructDef],
+    composites: &mut Vec<(usize, Vec<u8>)>,
+) -> Vec<Option<TypedArgLocation>> {
     let (mut integer, mut float) = (0usize, 0usize);
     let word = usize::from(abi.word_bytes.max(1));
     let sparc_v8 = abi.names.first().is_some_and(|name| name == "g0") && word == 4;
@@ -294,9 +601,12 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
     // relative to the unbiased frame pointer.
     let mut stack_offset: usize = if sparc_v8 { 92 } else if sparc_v9 { 176 } else { 0 };
     if sparc_v9 {
+        let mut layout_unknown = false;
         return params.iter().enumerate().map(|(slot, (ty, _))| {
+            if layout_unknown { return None; }
             let base_ty = ty.trim_start_matches("const ").trim_start_matches("volatile ").trim();
-            if base_ty.starts_with("struct ") || base_ty.starts_with("union ") {
+            if !base_ty.contains('*') && (base_ty.starts_with("struct ") || base_ty.starts_with("union ")) {
+                layout_unknown = true;
                 return None; // Struct member promotions need the imported field layout.
             }
             if let Some(width) = float_abi_type_width(ty) {
@@ -316,6 +626,7 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
             if integer_abi_type_width(ty, abi.word_bytes)
                 .is_some_and(|width| width > u16::from(abi.word_bytes) * 8)
             {
+                layout_unknown = true;
                 return None;
             }
             if slot < abi.args.len() {
@@ -328,9 +639,61 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
     let aarch64 = abi.names.get(32).is_some_and(|name| name == "v0");
     let aarch32 = abi.names.get(16).is_some_and(|name| name == "s0");
     let systemz = abi.names.first().is_some_and(|name| name == "r0");
-    params.iter().map(|(ty, _)| {
+    let mut layout_unknown = false;
+    params.iter().enumerate().map(|(index, (ty, _))| {
+        if layout_unknown { return None; }
         let base_ty = ty.trim_start_matches("const ").trim_start_matches("volatile ").trim();
-        if base_ty.starts_with("struct ") || base_ty.starts_with("union ") {
+        if !base_ty.contains('*') && (base_ty.starts_with("struct ") || base_ty.starts_with("union ")) {
+            if aarch64 {
+                let name = base_ty.trim_start_matches("struct ").trim_start_matches("union ").trim();
+                let record = structs.iter().find(|def| def.name == name && !def.is_enum && def.alias_of.is_none());
+                if let Some(record) = record {
+                    if let Some(fields) = homogeneous_float_fields(record, structs) {
+                            let slots = fields.len();
+                            if float + slots <= abi.float_args.len() {
+                                composites.push((index, abi.float_args[float..float + slots].to_vec()));
+                                float += slots;
+                            } else {
+                                float = abi.float_args.len();
+                                let alignment = (record.alignment as usize).clamp(8, 16);
+                                stack_offset = (stack_offset + alignment - 1) & !(alignment - 1);
+                                let offset = stack_offset;
+                                stack_offset += (record.size as usize + 7) & !7;
+                                return Some(TypedArgLocation::Stack(offset as i64));
+                            }
+                            return None;
+                    }
+                }
+                if let Some(record) = record.filter(|def| matches!(def.alignment, 0 | 1 | 2 | 4 | 8 | 16)
+                    && a64_word_return_fields(def, structs, false).is_some()) {
+                    let slots = (record.size as usize).div_ceil(8);
+                    // DWARF often omits alignment. For integer-only fields,
+                    // infer natural alignment when their offsets support it.
+                    let alignment = if record.alignment != 0 { record.alignment as usize } else {
+                        let natural = a64_word_return_fields(record, structs, false)?
+                            .iter().filter_map(|(_, _, _, ty)| integer_abi_type_width(ty, 8))
+                            .map(|bits| usize::from(bits / 8)).max().unwrap_or(1);
+                        if !matches!(natural, 1 | 2 | 4 | 8) { layout_unknown = true; return None; }
+                        natural
+                    };
+                    if alignment == 16 { integer = (integer + 1) & !1; }
+                    if integer + slots <= abi.args.len() {
+                        composites.push((index, abi.args[integer..integer + slots].to_vec()));
+                        integer += slots;
+                    } else {
+                        integer = abi.args.len();
+                        let alignment = alignment.clamp(8, 16);
+                        stack_offset = (stack_offset + alignment - 1) & !(alignment - 1);
+                        let offset = stack_offset;
+                        stack_offset += slots * 8;
+                        return Some(TypedArgLocation::Stack(offset as i64));
+                    }
+                    return None;
+                }
+            }
+            // An aggregate may consume multiple registers, stack slots, or
+            // an indirect argument. Later locations cannot be inferred safely.
+            layout_unknown = true;
             return None; // aggregate flattening requires the imported field layout
         }
         let float_width = float_abi_type_width(ty);
@@ -379,11 +742,13 @@ pub(super) fn typed_argument_locations(abi: &Abi, params: &[(String, String)]) -
         // RV32 (or a register pair on RV64 for quad). This mapper deliberately
         // declines it rather than assigning the whole value to one register.
         if float_width.is_some_and(|width| width > u16::from(abi.word_bytes) * 8) {
+            layout_unknown = true;
             return None;
         }
         if integer_abi_type_width(ty, abi.word_bytes)
             .is_some_and(|width| width > u16::from(abi.word_bytes) * 8)
         {
+            layout_unknown = true;
             return None;
         }
         if integer < abi.args.len() {
@@ -409,6 +774,20 @@ struct R {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a64_remainder_requires_matching_unsigned_registers_and_width() {
+        let a = var("a");
+        let b = var("b");
+        let (num, den) = unsigned_operands(4, a.clone(), b.clone());
+        let quotient = tern(bin("==", den.clone(), Ex::Num(0)), Ex::Num(0),
+            bin("/", num.clone(), den.clone()));
+        let result = a64_unsigned_remainder(&quotient, &b, &a, 4).unwrap();
+        assert_eq!(result, tern(bin("==", den.clone(), Ex::Num(0)), num.clone(), bin("%", num, den)));
+        assert!(a64_unsigned_remainder(&quotient, &b, &a, 8).is_none());
+        assert!(a64_unsigned_remainder(&quotient, &var("other"), &a, 4).is_none());
+        assert!(a64_unsigned_remainder(&quotient, &b, &var("other"), 4).is_none());
+    }
 
     #[test]
     fn ppc_masks_follow_most_significant_bit_numbering() {
@@ -803,6 +1182,66 @@ mod tests {
     }
 
     #[test]
+    fn unknown_aggregate_layout_does_not_shift_later_arguments() {
+        let params = ["int", "struct Pair", "int", "double"]
+            .map(|ty| (ty.to_string(), String::new()));
+        for arch in [Arch::Arm64, Arch::SysZ64, Arch::Sparc64] {
+            let locations = typed_argument_locations(&abi_for(arch), &params);
+            assert!(locations[0].is_some());
+            assert!(locations[1..].iter().all(Option::is_none), "{locations:?}");
+        }
+    }
+
+    #[test]
+    fn aapcs64_integer_return_fields_respect_byte_order() {
+        let record = crate::types::parse_c(
+            "struct Mixed { int8_t a; uint8_t b; int16_t c; uint32_t d; uint64_t e; };", 8, &[]
+        ).unwrap();
+        let little = a64_word_return_fields(&record, &[], false).unwrap();
+        let big = a64_word_return_fields(&record, &[], true).unwrap();
+        assert_eq!(little.iter().map(|(_, reg, shift, _)| (*reg, *shift)).collect::<Vec<_>>(),
+            [(0, 0), (0, 8), (0, 16), (0, 32), (1, 0)]);
+        assert_eq!(big.iter().map(|(_, reg, shift, _)| (*reg, *shift)).collect::<Vec<_>>(),
+            [(0, 56), (0, 48), (0, 32), (0, 0), (1, 0)]);
+        let floating = crate::types::parse_c("struct Floating { double a; };", 8, &[]).unwrap();
+        assert!(a64_word_return_fields(&floating, &[], false).is_none());
+    }
+
+    #[test]
+    fn aapcs64_integer_records_consume_their_register_slots() {
+        let pair = crate::types::parse_c("struct Pair { uint64_t first; uint64_t second; };", 8, &[]).unwrap();
+        let params = ["int", "struct Pair", "int", "double"]
+            .map(|ty| (ty.to_string(), String::new()));
+        let mut composites = Vec::new();
+        let locations = typed_argument_locations_with_layouts(&abi_for(Arch::Arm64), &params, &[pair], &mut composites);
+        assert_eq!(composites, [(1, vec![1, 2])]);
+        assert!(matches!(locations[0], Some(TypedArgLocation::Register(0))));
+        assert!(locations[1].is_none());
+        assert!(matches!(locations[2], Some(TypedArgLocation::Register(3))));
+        assert!(matches!(locations[3], Some(TypedArgLocation::Register(32))));
+
+        let floating = crate::types::parse_c("struct Pair { double first; double second; };", 8, &[]).unwrap();
+        let mut composites = Vec::new();
+        let locations = typed_argument_locations_with_layouts(&abi_for(Arch::Arm64), &params, &[floating], &mut composites);
+        assert_eq!(composites, [(1, vec![32, 33])]);
+        assert!(matches!(locations[2], Some(TypedArgLocation::Register(1))));
+        assert!(matches!(locations[3], Some(TypedArgLocation::Register(34))));
+    }
+
+    #[test]
+    fn aapcs64_hfa_exhaustion_uses_stack_and_closes_float_bank() {
+        let record = crate::types::parse_c("struct Quad { double a; double b; double c; double d; };", 8, &[]).unwrap();
+        let params = ["double", "double", "double", "double", "double", "struct Quad", "float", "int"]
+            .map(|ty| (ty.to_string(), String::new()));
+        let mut composites = Vec::new();
+        let locations = typed_argument_locations_with_layouts(&abi_for(Arch::Arm64), &params, &[record], &mut composites);
+        assert!(composites.is_empty());
+        assert!(matches!(locations[5], Some(TypedArgLocation::Stack(0))));
+        assert!(matches!(locations[6], Some(TypedArgLocation::Stack(32))));
+        assert!(matches!(locations[7], Some(TypedArgLocation::Register(0))));
+    }
+
+    #[test]
     fn sparc_v8_overflow_arguments_use_the_abi_parameter_area() {
         let abi = abi_for(Arch::Sparc32);
         let params = (0..8).map(|_| ("int".to_string(), String::new())).collect::<Vec<_>>();
@@ -1095,9 +1534,76 @@ fn unsigned_operands(width: u8, left: Ex, right: Ex) -> (Ex, Ex) {
     (Ex::Cast(ty, Box::new(left)), Ex::Cast(ty, Box::new(right)))
 }
 
+/// Recognize the unsigned remainder idiom produced by UDIV followed by MSUB.
+/// Only simple register values of the same width are eligible.
+fn a64_unsigned_remainder(quotient: &Ex, multiplier: &Ex, dividend: &Ex, width: u8) -> Option<Ex> {
+    let ty = match width { 4 => "uint32_t", 8 => "uint64_t", _ => return None };
+    fn same_register(typed: &Ex, raw: &Ex, ty: &str) -> bool {
+        matches!(raw, Ex::Var(_))
+            && matches!(typed, Ex::Cast(t, value) if *t == ty && value.as_ref() == raw)
+    }
+    let Ex::Tern(condition, zero, division) = quotient else { return None };
+    if **zero != Ex::Num(0) { return None; }
+    let Ex::Bin("/", numerator, denominator) = division.as_ref() else { return None };
+    let Ex::Bin("==", checked, zero) = condition.as_ref() else { return None };
+    if **zero != Ex::Num(0) || checked != denominator
+        || !same_register(numerator, dividend, ty)
+        || !same_register(denominator, multiplier, ty)
+    { return None; }
+    Some(tern((**condition).clone(), (**numerator).clone(),
+        bin("%", (**numerator).clone(), (**denominator).clone())))
+}
+
+/// Widen each 32-bit operand before multiplication.
+fn a64_wide_product(left: Ex, right: Ex, signed: bool) -> Ex {
+    let narrow = if signed { "int32_t" } else { "uint32_t" };
+    let wide = if signed { "int64_t" } else { "uint64_t" };
+    let extend = |value| Ex::Cast(wide, Box::new(Ex::Cast(narrow, Box::new(value))));
+    bin("*", extend(left), extend(right))
+}
+
+/// Recover the high word of a double-width product, including mixed signedness.
+fn multiply_high(left: Ex, right: Ex, bits: u32, signed_left: bool, signed_right: bool) -> Ex {
+    let (signed_word, unsigned_word, signed_wide, unsigned_wide) = if bits == 32 {
+        ("int32_t", "uint32_t", "int64_t", "uint64_t")
+    } else {
+        ("int64_t", "uint64_t", "__int128", "unsigned __int128")
+    };
+    let wide = if signed_left || signed_right { signed_wide } else { unsigned_wide };
+    let extend = |value, signed| {
+        Ex::Cast(wide, Box::new(Ex::Cast(if signed { signed_word } else { unsigned_word }, Box::new(value))))
+    };
+    let product = bin("*", extend(left, signed_left), extend(right, signed_right));
+    Ex::Cast(unsigned_word, Box::new(bin(">>", product, Ex::Num(i64::from(bits)))))
+}
+
 fn rv_word_arithmetic(operator: &'static str, left: Ex, right: Ex) -> Ex {
     let (left, right) = unsigned_operands(4, left, right);
-    Ex::Cast("int32_t", Box::new(bin(operator, left, right)))
+    rv_sign_extend_word(bin(operator, left, right))
+}
+
+fn rv_sign_extend_word(value: Ex) -> Ex {
+    Ex::Cast("int64_t", Box::new(Ex::Cast("int32_t", Box::new(value))))
+}
+
+/// RISC-V division defines both zero-divisor and signed-overflow results.
+/// Use guarded C arithmetic so the emitted expression has the same behavior.
+fn rv_division_result(bits: u8, unsigned: bool, remainder: bool, left: Ex, right: Ex) -> Ex {
+    let ty = match (bits, unsigned) {
+        (32, false) => "int32_t", (32, true) => "uint32_t",
+        (_, false) => "int64_t", (_, true) => "uint64_t",
+    };
+    let left = Ex::Cast(ty, Box::new(left));
+    let right = Ex::Cast(ty, Box::new(right));
+    let operation = bin(if remainder { "%" } else { "/" }, left.clone(), right.clone());
+    let operation = if unsigned { operation } else {
+        let minimum = if bits == 32 { i32::MIN as i64 } else { i64::MIN };
+        let overflow = bin("&&", bin("==", left.clone(), Ex::Num(minimum)),
+            bin("==", right.clone(), Ex::Num(-1)));
+        tern(overflow, if remainder { Ex::Num(0) } else { left.clone() }, operation)
+    };
+    let zero_result = if remainder { left } else { Ex::Cast(ty, Box::new(Ex::Num(-1))) };
+    tern(bin("==", right, Ex::Num(0)), zero_result, operation)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1159,7 +1665,7 @@ pub fn abi_for(arch: Arch) -> Abi {
             n.extend((0..32).map(|i| format!("v{i}")));
             // Vector lanes are invalidated conservatively: Lens tracks whole
             // registers, while AAPCS64 preserves only the low 64 bits of v8–v15.
-            (n, 0, 31, (0..8).collect(), (0..=17).chain(32..64).collect(), (19..=30).collect())
+            (n, 0, 31, (0..8).collect(), (0..=17).chain(32..64).collect(), (19..=30).chain(40..48).collect())
         }
         Fam::A32 => {
             let mut n: Vec<String> = (0..11).map(|i| format!("r{i}")).collect();
@@ -1412,6 +1918,7 @@ struct M {
     base: R,
     disp: i64,
     idx: Option<(R, u32)>,
+    index_extension: Option<bool>, // Some(true) for SXTW, Some(false) for UXTW.
     pre: bool,
     post: Option<i64>,
     indirect: bool,
@@ -1442,33 +1949,33 @@ fn parse_mem(f: Fam, ops: &[String], k: usize) -> Option<(M, usize)> {
                 } else {
                     (if offset.trim().is_empty() { 0 } else { parse_imm(offset.trim())? }, None)
                 };
-                return Some((M { base, disp: disp + pre_disp, idx, pre, post, indirect: true }, 1));
+                return Some((M { index_extension: None, base, disp: disp + pre_disp, idx, pre, post, indirect: true }, 1));
             }
             let disp = parse_imm(body)?;
-            return Some((M { base: R { i: ZERO, w: 2 }, disp, idx: None, pre: false, post: None, indirect: true }, 1));
+            return Some((M { index_extension: None, base: R { i: ZERO, w: 2 }, disp, idx: None, pre: false, post: None, indirect: true }, 1));
         }
         if let Some((offset, index)) = t.split_once(',') {
             let (base, pre_disp, pre, post) = m680x_index_operand(index)?;
             let disp = if offset.trim().is_empty() { 0 } else { parse_imm(offset.trim())? };
-            return Some((M { base, disp: disp + pre_disp, idx: None, pre, post, indirect: false }, 1));
+            return Some((M { index_extension: None, base, disp: disp + pre_disp, idx: None, pre, post, indirect: false }, 1));
         }
         if let Some((reg, pre_disp, pre, post)) = ops.get(k + 1).and_then(|next| m680x_index_operand(next)) {
             if let Some(disp) = parse_imm(t) {
-                return Some((M { base: reg, disp: disp + pre_disp, idx: None, pre, post, indirect: false }, 2));
+                return Some((M { index_extension: None, base: reg, disp: disp + pre_disp, idx: None, pre, post, indirect: false }, 2));
             }
             if let Some(index) = parse_reg(f, t) {
-                return Some((M { base: reg, disp: pre_disp, idx: Some((index, 0)), pre, post, indirect: false }, 2));
+                return Some((M { index_extension: None, base: reg, disp: pre_disp, idx: Some((index, 0)), pre, post, indirect: false }, 2));
             }
         }
         if let Some((base, disp, pre, post)) = m680x_index_operand(t) {
-            return Some((M { base, disp, idx: None, pre, post, indirect: false }, 1));
+            return Some((M { index_extension: None, base, disp, idx: None, pre, post, indirect: false }, 1));
         }
         if let Some(disp) = parse_imm(t) {
-            return Some((M { base: R { i: ZERO, w: 2 }, disp, idx: None, pre: false, post: None, indirect: false}, 1));
+            return Some((M { index_extension: None, base: R { i: ZERO, w: 2 }, disp, idx: None, pre: false, post: None, indirect: false}, 1));
         }
     }
     if f == Fam::SysZ && !t.contains('(') {
-        return Some((M { base: R { i: ZERO, w: 8 }, disp: parse_imm(t)?, idx: None, pre: false, post: None, indirect: false}, 1));
+        return Some((M { index_extension: None, base: R { i: ZERO, w: 8 }, disp: parse_imm(t)?, idx: None, pre: false, post: None, indirect: false}, 1));
     }
     if let Some(open) = t.find('(') {
         // imm(reg) — MIPS, RISC-V, PowerPC
@@ -1484,10 +1991,10 @@ fn parse_mem(f: Fam, ops: &[String], k: usize) -> Option<(M, usize)> {
             };
             let base = base.unwrap_or(R { i: ZERO, w: 8 });
             let idx = index.map(|reg| (reg, 0));
-            return Some((M { base, disp, idx, pre: false, post: None, indirect: false}, 1));
+            return Some((M { index_extension: None, base, disp, idx, pre: false, post: None, indirect: false}, 1));
         }
         let base = parse_reg(f, t[open + 1..].trim_end_matches(')'))?;
-        return Some((M { base, disp, idx: None, pre: false, post: None, indirect: false}, 1));
+        return Some((M { index_extension: None, base, disp, idx: None, pre: false, post: None, indirect: false}, 1));
     }
     let inner = t.strip_prefix('[')?;
     let (body, tail) = inner.split_once(']')?;
@@ -1498,13 +2005,13 @@ fn parse_mem(f: Fam, ops: &[String], k: usize) -> Option<(M, usize)> {
                 let base = parse_reg(f, base_text)?;
                 let sign = if separator == '-' { -1 } else { 1 };
                 if let Some(index) = parse_reg(f, offset_text) {
-                    return Some((M { base, disp: 0, idx: Some((index, 0)), pre: tail.contains('!'), post: None, indirect: false}, 1));
+                    return Some((M { index_extension: None, base, disp: 0, idx: Some((index, 0)), pre: tail.contains('!'), post: None, indirect: false}, 1));
                 }
                 let disp = parse_imm(offset_text)?.saturating_mul(sign);
-                return Some((M { base, disp, idx: None, pre: tail.contains('!'), post: None, indirect: false}, 1));
+                return Some((M { index_extension: None, base, disp, idx: None, pre: tail.contains('!'), post: None, indirect: false}, 1));
             }
         }
-        return Some((M { base: parse_reg(f, &body)?, disp: 0, idx: None, pre: tail.contains('!'), post: None, indirect: false}, 1));
+        return Some((M { index_extension: None, base: parse_reg(f, &body)?, disp: 0, idx: None, pre: tail.contains('!'), post: None, indirect: false}, 1));
     }
     // Capstone prints eBPF memory operands as `[r10 - 0xc]` rather than the
     // comma-separated base/index form used by ARM and other bracketed ISAs.
@@ -1516,10 +2023,10 @@ fn parse_mem(f: Fam, ops: &[String], k: usize) -> Option<(M, usize)> {
             let value = parse_imm(&compact[index + 1..]);
             base.zip(value).map(|(base, value)| {
                 let disp = if sign == '-' { value.saturating_neg() } else { value };
-                M { base, disp, idx: None, pre: tail.contains('!'), post: None, indirect: false}
+                M { index_extension: None, base, disp, idx: None, pre: tail.contains('!'), post: None, indirect: false}
             })
         } else {
-            parse_reg(f, &compact).map(|base| M { base, disp: 0, idx: None, pre: tail.contains('!'), post: None, indirect: false})
+            parse_reg(f, &compact).map(|base| M { index_extension: None, base, disp: 0, idx: None, pre: tail.contains('!'), post: None, indirect: false})
         };
         if let Some(memory) = parsed {
             return Some((memory, 1));
@@ -1548,7 +2055,9 @@ fn parse_mem(f: Fam, ops: &[String], k: usize) -> Option<(M, usize)> {
             }
         }
     }
-    Some((M { base, disp, idx, pre, post, indirect: false}, used))
+    Some((M { index_extension: if f == Fam::A64 { parts.get(2).and_then(|part| {
+        match part.split_whitespace().next()? { "sxtw" => Some(true), "uxtw" => Some(false), _ => None }
+    }) } else { None }, base, disp, idx, pre, post, indirect: false}, used))
 }
 
 fn cc_of(n: &str) -> Option<CC> {
@@ -1710,6 +2219,7 @@ fn m680x_push_registers(dc: &mut Dc, st: &mut St, mn: &str, ops: &[String], addr
             dc.g_rd(st, source)
         } else { continue };
         let memory = M {
+            index_extension: None,
             base: stack,
             disp: if system_stack { offset } else { -total + offset },
             idx: None,
@@ -1719,7 +2229,7 @@ fn m680x_push_registers(dc: &mut Dc, st: &mut St, mn: &str, ops: &[String], addr
         };
         let address = dc.g_addr(st, &memory);
         let (lvalue, _) = dc.g_mem_at(address, size);
-        dc.store(st, addr, lvalue, value);
+        dc.store(st, addr, lvalue, value, size);
         offset += i64::from(size);
     }
     if !system_stack {
@@ -1832,7 +2342,9 @@ pub(super) fn sp_pass(dc: &Dc, f: &Function, idx: &HashMap<u64, usize>) -> Vec<O
             if let Some(n) = fp_set(fm, &r.mnemonic, &ops) {
                 bp = Some(sp + n);
             }
-            sp += sp_delta(fm, &r.mnemonic, &ops);
+            if !decode_info(dc.bin, *a).is_some_and(|ins| ins.flow == Flow::CondRet) {
+                sp += sp_delta(fm, &r.mnemonic, &ops);
+            }
         }
         for (t, _) in &f.blocks[b].succs {
             if let Some(&ti) = idx.get(t) {
@@ -1844,6 +2356,24 @@ pub(super) fn sp_pass(dc: &Dc, f: &Function, idx: &HashMap<u64, usize>) -> Vec<O
         }
     }
     sp_in
+}
+
+/// Stack-pointer offsets actually observed at instruction boundaries.
+pub(super) fn debug_sp_offsets(dc: &Dc, f: &Function, incoming: &[Option<(i64, Option<i64>)>]) -> Vec<i64> {
+    let family = fam(dc.bin.arch);
+    let mut offsets = std::collections::BTreeSet::new();
+    for (block, state) in f.blocks.iter().zip(incoming) {
+        let Some((mut sp, _)) = *state else { continue; };
+        for address in &block.insns {
+            offsets.insert(sp);
+            if let Some(insn) = multiarch::one(dc.bin, *address) {
+                if !decode_info(dc.bin, *address).is_some_and(|ins| ins.flow == Flow::CondRet) {
+                    sp += sp_delta(family, &insn.mnemonic, &split_ops(&insn.ops));
+                }
+            }
+        }
+    }
+    offsets.into_iter().collect()
 }
 
 fn frame_off(e: &Ex) -> Option<i64> {
@@ -1908,9 +2438,16 @@ impl<'a> Dc<'a> {
             }
         }
         match st.env.get(&r.i) {
+            Some(e) if self.bin.arch == Arch::Arm64 && r.w == 8 && st.a64_zero_upper.contains(&r.i) =>
+                Ex::Cast("uint32_t", Box::new(e.clone())),
             Some(e) => e.clone(),
             None => {
                 st.uses.insert(r.i);
+                if self.bin.arch == Arch::Arm64 && r.i < 8 && matches!(r.w, 4 | 8) {
+                    self.a64_input_widths.entry(r.i)
+                        .and_modify(|width| *width = (*width).max(r.w))
+                        .or_insert(r.w);
+                }
                 Ex::Var(reg_name(r.i))
             }
         }
@@ -1922,7 +2459,8 @@ impl<'a> Dc<'a> {
 
     fn g_rd(&mut self, st: &mut St, r: R) -> Ex {
         match self.g_rd_raw(st, r) {
-            Ex::Num(n) if n > 0xFFF && is_named_addr(self, n as u64) => self.global_addr(n as u64),
+            Ex::Num(n) if !matches!(self.bin.arch, Arch::Arm64 | Arch::RiscV32 | Arch::RiscV64)
+                && n > 0xFFF && is_named_addr(self, n as u64) => self.global_addr(n as u64),
             e => e,
         }
     }
@@ -1939,12 +2477,22 @@ impl<'a> Dc<'a> {
             Ex::Deref(a, n) => Ex::Deref(Box::new(self.g_fix(a)), *n),
             Ex::Cast(t, a) => Ex::Cast(t, Box::new(self.g_fix(a))),
             Ex::Call(f, args) => Ex::Call(Box::new(self.g_fix(f)), args.iter().map(|x| self.g_fix(x)).collect()),
+            Ex::Aggregate(ty, fields) => Ex::Aggregate(ty.clone(), fields.iter()
+                .map(|(path, value)| (path.clone(), self.g_fix(value))).collect()),
+            Ex::Member(value, name) => Ex::Member(Box::new(self.g_fix(value)), name.clone()),
             Ex::Tern(a, b, c) => Ex::Tern(Box::new(self.g_fix(a)), Box::new(self.g_fix(b)), Box::new(self.g_fix(c))),
             other => other.clone(),
         }
     }
 
     fn g_wr(&mut self, st: &mut St, r: R, v: Ex, addr: u64) {
+        if self.bin.arch == Arch::Arm64 && (32..64).contains(&r.i) {
+            if matches!(r.w, 4 | 8) { st.a64_scalar_simd.insert(r.i, r.w); }
+            else { st.a64_scalar_simd.remove(&r.i); }
+        }
+        if self.bin.arch == Arch::Arm64 && r.i == 0 {
+            self.a64_last_return_width = Some(r.w);
+        }
         if fam(self.bin.arch) == Fam::M680x && r.i == 2 {
             let high = Ex::Cast("uint8_t", Box::new(bin(">>", v.clone(), Ex::Num(8))));
             let low = Ex::Cast("uint8_t", Box::new(v));
@@ -1956,6 +2504,12 @@ impl<'a> Dc<'a> {
         }
         if (r.i == ZERO && !matches!(fam(self.bin.arch), Fam::M68k)) || r.i == abi_sp() {
             return;
+        }
+        // Wn writes clear the upper half of Xn. Keep this fact separately
+        // so reads of Wn do not acquire a redundant unsigned source type.
+        if self.bin.arch == Arch::Arm64 && r.i < 31 {
+            if r.w == 4 { st.a64_zero_upper.insert(r.i); }
+            else { st.a64_zero_upper.remove(&r.i); }
         }
         let v = if ex_size(&v) > 16 {
             self.tmp += 1;
@@ -2028,6 +2582,10 @@ impl<'a> Dc<'a> {
         let mut addr = self.g_rd_raw(st, m.base);
         if let Some((ir, sh)) = m.idx {
             let mut ix = self.g_rd(st, ir);
+            if let Some(signed) = m.index_extension {
+                ix = Ex::Cast(if signed { "int64_t" } else { "uint64_t" },
+                    Box::new(Ex::Cast(if signed { "int32_t" } else { "uint32_t" }, Box::new(ix))));
+            }
             if fam(self.bin.arch) == Fam::M680x && matches!(ir.i, 0 | 1 | 2) {
                 ix = Ex::Cast(if ir.w == 1 { "int8_t" } else { "int16_t" }, Box::new(ix));
             }
@@ -2066,11 +2624,15 @@ impl<'a> Dc<'a> {
         if m.base.i == abi_sp() {
             return; // tracked through sp_delta
         }
+        // Loads using the old base must be evaluated before writeback.
+        // Otherwise later uses can observe the incremented address.
+        self.freeze(st, addr, true, None);
         let b = self.g_rd_raw(st, m.base);
         self.g_wr(st, m.base, bin("+", b, Ex::Num(d)), addr);
     }
 
     fn g_is_spill_reg(&self, r: R) -> bool {
+        if self.bin.arch == Arch::Arm64 && (40..48).contains(&r.i) && r.w > 8 { return false; }
         (fam(self.bin.arch) == Fam::SysZ && r.i == abi_sp())
             || ABI.with(|a| a.borrow().as_ref().map(|x| x.callee_saved.contains(&r.i)).unwrap_or(false))
     }
@@ -2082,19 +2644,107 @@ impl<'a> Dc<'a> {
     }
 
     fn g_load_at(&mut self, st: &mut St, rd: Option<R>, pre: Ex, size: u8, signed: bool, addr: u64) {
+        // A PC-relative ARM load may read a literal pool in executable
+        // memory. Fold only immutable, file-backed scalar bytes.
+        if matches!(self.bin.arch_at(addr), Arch::Arm32 | Arch::Thumb) && matches!(size, 1 | 2 | 4) {
+            if let Ex::Num(location) = pre {
+                let at = location as u32 as u64;
+                if self.bin.segment_of(at).is_some_and(|segment| !segment.write && segment.contains(at.saturating_add(u64::from(size) - 1))) {
+                    let bytes = self.bin.read(at, size as usize);
+                    if bytes.len() == size as usize {
+                        let value = if self.bin.big_endian {
+                            bytes.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b))
+                        } else { bytes.iter().rev().fold(0u32, |v, b| (v << 8) | u32::from(*b)) };
+                        let value = if signed { match size {
+                            1 => i64::from(value as i8), 2 => i64::from(value as i16), _ => i64::from(value as i32),
+                        } } else { i64::from(value) };
+                        if let Some(rd) = rd { self.g_wr(st, rd, Ex::Num(value), addr); }
+                        return;
+                    }
+                }
+            }
+        }
+        if self.bin.arch == Arch::Arm64 {
+            if let (Some(offset), Some(register)) = (frame_off(&pre), rd) {
+                if st.sp == 0 {
+                    if let Some(value) = self.a64_outgoing_stack_value(st, offset, u32::from(size), false) {
+                        self.g_wr(st, register, value, addr);
+                        return;
+                    }
+                }
+                let scalar = self.a64_stack_scalars.iter().find(|(at, _, _)| *at == offset)
+                    .map(|(_, index, floating)| (var(&format!("a{}", index + 1)), *floating));
+                let is_integer = scalar.as_ref().is_some_and(|(_, floating)| !floating);
+                let scalar = scalar.map(|(value, _)| value);
+                if let Some(value) = scalar.or_else(|| self.a64_stack_argument_value(offset, size)) {
+                    let value = if is_integer && size < 8 {
+                        Ex::Cast(match size { 1 => "uint8_t", 2 => "uint16_t", _ => "uint32_t" }, Box::new(value))
+                    } else { value };
+                    let value = if signed && size < 8 {
+                        Ex::Cast(match size { 1 => "int8_t", 2 => "int16_t", _ => "int32_t" }, Box::new(value))
+                    } else { value };
+                    self.g_wr(st, register, value, addr);
+                    return;
+                }
+            }
+        }
         if let (Some(off), Some(r)) = (frame_off(&pre), rd) {
             if self.spills.contains(&off) && self.g_is_spill_reg(r) { return; }
         }
-        let (lv, _slot) = self.g_mem_at(pre, size);
+        let (mut lv, slot) = self.g_mem_at(pre, size);
+        if self.bin.arch == Arch::Arm64 && rd.is_some_and(|r| r.i >= 32 && r.i < 64
+            && !self.a64_vector_regs.contains(&(r.i - 32))) {
+            let ty = match size { 4 => Some(("float", "float *")), 8 => Some(("double", "double *")), _ => None };
+            if let Some((ty, pointer)) = ty {
+                if let Ex::Deref(address, _) = lv {
+                    lv = Ex::Deref(Box::new(Ex::Cast(pointer, address)), size);
+                } else if slot.is_some() {
+                    if let Ex::Var(name) = &lv { self.scalar_stack_types.insert(name.clone(), Some(ty)); }
+                }
+            }
+        }
         let lv = if signed && size < 8 { Ex::Cast(match size { 1 => "int8_t", 2 => "int16_t", _ => "int32_t" }, Box::new(lv)) } else { lv };
         if let Some(r) = rd {
             self.g_wr(st, r, lv, addr);
         }
     }
 
+    fn a64_stack_argument_value(&self, offset: i64, size: u8) -> Option<Ex> {
+        if !matches!(size, 1 | 2 | 4 | 8) { return None; }
+        let end = offset.checked_add(i64::from(size))?;
+        let mut fields: Vec<_> = self.a64_stack_fields.iter().filter(|(at, width, ..)|
+            *at < end && at.saturating_add(i64::from(*width)) > offset).collect();
+        if fields.is_empty() || fields.iter().any(|(at, width, ..)| *at < offset || at + i64::from(*width) > end) {
+            return None;
+        }
+        fields.sort_by_key(|(at, ..)| *at);
+        let member = |index: usize, path: &str| Ex::Member(Box::new(var(&format!("a{}", index + 1))), path.to_string());
+        if fields.len() == 1 {
+            let (at, width, index, path, _, floating) = fields[0];
+            if *at == offset && *width == u32::from(size) {
+                let value = member(*index, path);
+                return Some(if *floating { value } else {
+                    Ex::CastOwned(format!("uint{}_t", width * 8), Box::new(value))
+                });
+            }
+        }
+        let mut value = None;
+        for (at, width, index, path, _, floating) in fields {
+            if *floating { return None; }
+            let shift = (if self.bin.big_endian { end - at - i64::from(*width) } else { at - offset }) * 8;
+            let part = Ex::CastOwned(format!("uint{}_t", width * 8), Box::new(member(*index, path)));
+            let part = Ex::Cast("uint64_t", Box::new(part));
+            let part = if shift == 0 { part } else { bin("<<", part, Ex::Num(shift)) };
+            value = Some(match value { None => part, Some(previous) => bin("|", previous, part) });
+        }
+        value
+    }
+
     fn g_store(&mut self, st: &mut St, val: Ex, src: Option<R>, m: &M, size: u8, addr: u64) {
         let pre = self.g_addr(st, m);
-        let outgoing_stack_offset = if m.base.i == abi_sp() {
+        let outgoing_stack_offset = if m.base.i == abi_sp()
+            || (matches!(self.bin.arch, Arch::Arm32 | Arch::Thumb) && self.bin.format.starts_with("ELF"))
+            || (self.bin.arch == Arch::Arm64 && (self.bin.format.starts_with("Mach-O") || self.bin.format.starts_with("ELF"))) {
             frame_off(&pre).map(|off| off.saturating_sub(st.sp)).filter(|off| *off >= 0)
         } else { None };
         if let (Some(off), Some(r)) = (frame_off(&pre), src) {
@@ -2103,14 +2753,62 @@ impl<'a> Dc<'a> {
                     || (fam(self.bin.arch) == Fam::SysZ && r.i == abi_sp() && val == bin("+", Ex::Raw("frame".into()), Ex::Num(st.sp)))
             );
             if off < 0 && unmodified && self.g_is_spill_reg(r) {
+                // Incoming argument registers can also be the values of
+                // Darwin's outgoing variadic stack slots. Preserve the store
+                // for call reconstruction even when it looks like a spill.
+                if matches!(self.bin.arch, Arch::Arm32 | Arch::Thumb) && self.bin.format.starts_with("ELF")
+                    || self.bin.arch == Arch::Arm64 && (self.bin.format.starts_with("Mach-O") || self.bin.format.starts_with("ELF")) {
+                    if let Some(offset) = outgoing_stack_offset {
+                        st.stack_writes.insert(offset, val.clone());
+                        st.stack_write_sizes.insert(offset, size);
+                    }
+                }
                 self.spills.insert(off);
                 self.g_writeback(st, m, addr);
                 return;
             }
         }
-        let (lv, _slot) = self.g_mem(st, m, size);
-        self.store(st, addr, lv, val.clone());
+        let (mut lv, slot) = self.g_mem(st, m, size);
+        if matches!(self.bin.arch, Arch::Arm32 | Arch::Thumb) && src.is_some_and(|r| r.i >= 16) {
+            if let Some((ty, pointer)) = match size { 4 => Some(("float", "float *")), 8 => Some(("double", "double *")), _ => None } {
+                if let Ex::Deref(address, _) = lv {
+                    lv = Ex::Deref(Box::new(Ex::Cast(pointer, address)), size);
+                } else if slot.is_some() {
+                    if let Ex::Var(name) = &lv { self.scalar_stack_types.insert(name.clone(), Some(ty)); }
+                }
+            }
+        }
+        if self.bin.arch == Arch::Arm64 && src.is_some_and(|r| r.i >= 32 && r.i < 64
+            && !self.a64_vector_regs.contains(&(r.i - 32))) {
+            if let Some((ty, pointer)) = match size { 4 => Some(("float", "float *")), 8 => Some(("double", "double *")), _ => None } {
+                if let Ex::Deref(address, _) = lv {
+                    lv = Ex::Deref(Box::new(Ex::Cast(pointer, address)), size);
+                } else if slot.is_some() {
+                    if let Ex::Var(name) = &lv { self.scalar_stack_types.insert(name.clone(), Some(ty)); }
+                }
+            }
+        }
+        // A compiler can copy an incoming stack record back to the same
+        // argument area before a tail call. Keep the write for ABI tracking
+        // without rendering it as an unrelated scalar parameter assignment.
+        let unchanged_incoming = self.bin.arch == Arch::Arm64 && st.sp == 0
+            && outgoing_stack_offset.is_some_and(|offset| {
+                let end = offset.saturating_add(i64::from(size));
+                !st.stack_write_sizes.iter().any(|(at, width)|
+                    *at < end && at.saturating_add(i64::from(*width)) > offset)
+                    && self.a64_stack_argument_value(offset, size).as_ref() == Some(&val)
+            });
+        let incoming_record_write = self.bin.arch == Arch::Arm64 && st.sp == 0
+            && outgoing_stack_offset.is_some_and(|offset| self.a64_stack_argument_value(offset, size).is_some());
+        if !unchanged_incoming && !incoming_record_write { self.store(st, addr, lv, val.clone(), size); }
         if let Some(offset) = outgoing_stack_offset {
+            if matches!(self.bin.arch, Arch::Arm64 | Arch::Arm32 | Arch::Thumb) {
+                let end = offset.saturating_add(i64::from(size));
+                let overlaps: Vec<_> = st.stack_write_sizes.iter().filter(|(at, width)|
+                    **at < end && at.saturating_add(i64::from(**width)) > offset).map(|(at, _)| *at).collect();
+                for at in overlaps { st.stack_writes.remove(&at); st.stack_write_sizes.remove(&at); }
+                st.stack_write_sizes.insert(offset, size);
+            }
             st.stack_writes.insert(offset, val);
         }
         self.g_writeback(st, m, addr);
@@ -2121,7 +2819,8 @@ impl<'a> Dc<'a> {
             self.g_rd(st, r)
         } else if let Some(n) = parse_imm(op) {
             let u = n as u64;
-            if n > 0xFFF && is_named_addr(self, u) { self.global_addr(u) } else { Ex::Num(n) }
+            if !matches!(self.bin.arch, Arch::Arm64 | Arch::RiscV32 | Arch::RiscV64)
+                && n > 0xFFF && is_named_addr(self, u) { self.global_addr(u) } else { Ex::Num(n) }
         } else {
             Ex::Raw(op.to_string())
         };
@@ -2130,12 +2829,19 @@ impl<'a> Dc<'a> {
                 let mut it = s.split_whitespace();
                 let kind = it.next().unwrap_or("");
                 let amt = it.next().and_then(parse_imm).unwrap_or(0);
+                let width = parse_reg(fam(self.bin.arch), op).map(|r| r.w).unwrap_or(8);
+                let unsigned = if width <= 4 { "uint32_t" } else { "uint64_t" };
+                let signed = if width <= 4 { "int32_t" } else { "int64_t" };
                 match kind {
-                    "lsl" => bin("<<", v, Ex::Num(amt)),
-                    "lsr" => bin(">>", v, Ex::Num(amt)),
-                    "asr" => bin(">>", Ex::Cast("int64_t", Box::new(v)), Ex::Num(amt)),
+                    "lsl" => bin("<<", Ex::Cast(unsigned, Box::new(v)), Ex::Num(amt)),
+                    "lsr" => bin(">>", Ex::Cast(unsigned, Box::new(v)), Ex::Num(amt)),
+                    "asr" => bin(">>", Ex::Cast(signed, Box::new(v)), Ex::Num(amt)),
                     "sxtw" => Ex::Cast("int32_t", Box::new(v)),
+                    "sxth" => Ex::Cast("int16_t", Box::new(v)),
+                    "sxtb" => Ex::Cast("int8_t", Box::new(v)),
                     "uxtw" => Ex::Cast("uint32_t", Box::new(v)),
+                    "uxth" => Ex::Cast("uint16_t", Box::new(v)),
+                    "uxtb" => Ex::Cast("uint8_t", Box::new(v)),
                     _ => v,
                 }
             }
@@ -2143,22 +2849,372 @@ impl<'a> Dc<'a> {
         }
     }
 
-    fn g_call(&mut self, st: &mut St, addr: u64, callee: Ex, noret: bool) {
+    fn a64_callee_inputs(&self, target: u64) -> HashMap<u8, u8> {
+        let Some(function) = self.an.functions.get(&target) else { return HashMap::new(); };
+        let Some(entry) = function.blocks.iter().find(|block| block.start == target) else { return HashMap::new(); };
+        let mut written = HashSet::new();
+        let mut inputs = HashMap::<u8, u8>::new();
+        for address in entry.insns.iter().take(24) {
+            let Some(raw) = multiarch::one(self.bin, *address) else { break; };
+            let ops = split_ops(&raw.ops);
+            let load = matches!(raw.mnemonic.as_str(), "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" | "ldur" | "ldurb" | "ldurh" | "ldursb" | "ldursh" | "ldursw" | "ldp" | "ldnp");
+            let store = matches!(raw.mnemonic.as_str(), "str" | "strb" | "strh" | "stur" | "sturb" | "sturh" | "stp" | "stnp");
+            if load || store {
+                let count = if matches!(raw.mnemonic.as_str(), "ldp" | "ldnp" | "stp" | "stnp") { 2 } else { 1 };
+                let Some((memory, _)) = parse_mem(Fam::A64, &ops, count) else { break; };
+                let mut read = |reg: R| {
+                    if reg.i < 8 && !written.contains(&reg.i) && matches!(reg.w, 4 | 8) {
+                        inputs.entry(reg.i).and_modify(|width| *width = (*width).max(reg.w)).or_insert(reg.w);
+                    }
+                };
+                read(memory.base);
+                if let Some((reg, _)) = memory.idx { read(reg); }
+                if store {
+                    for operand in ops.iter().take(count) {
+                        if let Some(reg) = parse_reg(Fam::A64, operand) { read(reg); }
+                    }
+                } else {
+                    for operand in ops.iter().take(count) {
+                        if let Some(reg) = parse_reg(Fam::A64, operand) {
+                            if reg.i < 8 { written.insert(reg.i); }
+                        }
+                    }
+                }
+                if memory.pre || memory.post.is_some() {
+                    if memory.base.i < 8 { written.insert(memory.base.i); }
+                }
+                continue;
+            }
+            let writes_first = matches!(raw.mnemonic.as_str(),
+                "mov" | "movz" | "movk" | "ror" | "rol" | "lsl" | "lsr" | "asr"
+                | "add" | "sub" | "mul" | "and" | "orr" | "eor" | "csel"
+                | "csinc" | "csinv" | "csneg" | "ubfx" | "sbfx" | "sxtw" | "uxtw");
+            let reads_all = matches!(raw.mnemonic.as_str(), "cmp" | "cmn" | "tst");
+            if !writes_first && !reads_all { break; }
+            for (index, operand) in ops.iter().enumerate() {
+                if writes_first && index == 0 && raw.mnemonic != "movk" { continue; }
+                if let Some(reg) = parse_reg(Fam::A64, operand) {
+                    if reg.i < 8 && !written.contains(&reg.i) && matches!(reg.w, 4 | 8) {
+                        inputs.entry(reg.i).and_modify(|width| *width = (*width).max(reg.w)).or_insert(reg.w);
+                    }
+                }
+            }
+            if writes_first {
+                if let Some(reg) = ops.first().and_then(|op| parse_reg(Fam::A64, op)) {
+                    if reg.i < 8 { written.insert(reg.i); }
+                }
+            }
+        }
+        inputs
+    }
+
+    fn a64_forwarded_arguments(&mut self, st: &St, target: u64) -> usize {
+        let inputs = self.a64_callee_inputs(target);
+        for (reg, width) in &inputs {
+            let source = st.env.get(reg).cloned().unwrap_or_else(|| var(&reg_name(*reg)));
+            if let Ex::Var(name) = source {
+                if let Some(original) = reg_by_name(&name).filter(|r| *r < 8) {
+                    self.a64_input_widths.entry(original)
+                        .and_modify(|previous| *previous = (*previous).max(*width)).or_insert(*width);
+                }
+            }
+        }
+        inputs.keys().max().map_or(0, |reg| usize::from(*reg) + 1)
+    }
+
+    fn a64_outgoing_stack_value(&self, st: &St, offset: i64, size: u32, floating: bool) -> Option<Ex> {
+        let (&start, &width) = st.stack_write_sizes.iter().find(|(start, width)|
+            **start <= offset && start.saturating_add(i64::from(**width)) >= offset.saturating_add(i64::from(size)))?;
+        let value = st.stack_writes.get(&start)?.clone();
+        if start == offset && u32::from(width) == size { return Some(value); }
+        if floating || !matches!(size, 1 | 2 | 4 | 8) { return None; }
+        let shift = (if self.bin.big_endian { start + i64::from(width) - offset - i64::from(size) }
+            else { offset - start }) * 8;
+        let value = Ex::Cast("uint64_t", Box::new(value));
+        let value = if shift == 0 { value } else { bin(">>", value, Ex::Num(shift)) };
+        Some(Ex::CastOwned(format!("uint{}_t", size * 8), Box::new(value)))
+    }
+
+    fn a64_tail_stack_scalar(&self, st: &St, offset: i64, ty: &str) -> Option<Ex> {
+        let floating = float_abi_type_width(ty).is_some();
+        let bits = float_abi_type_width(ty).or_else(|| integer_abi_type_width(ty, 8))?;
+        if !matches!(bits, 8 | 16 | 32 | 64) { return None; }
+        let size = u32::from(bits / 8);
+        let end = offset.checked_add(i64::from(size))?;
+        let overwritten = st.stack_write_sizes.iter()
+            .any(|(at, width)| *at < end && at.saturating_add(i64::from(*width)) > offset);
+        if overwritten { return self.a64_outgoing_stack_value(st, offset, size, floating); }
+        let (index, incoming_type) = self.a64_stack_types.get(&offset)?;
+        if incoming_type.trim() != ty.trim() { return None; }
+        Some(var(&format!("a{}", index + 1)))
+    }
+
+    fn a64_tail_call_args(&mut self, st: &mut St, abi: &Abi, proto: &crate::protos::Proto) -> Option<Vec<Ex>> {
+        if proto.variadic {
+            if self.bin.arch != Arch::Arm64 { return None; }
+            let (index, scanning) = super::format_spec(&proto.name)?;
+            let fixed = typed_argument_locations(abi, &proto.params);
+            let TypedArgLocation::Register(reg) = fixed.get(index)?.as_ref()? else { return None };
+            let value = st.env.get(reg)?;
+            let wide = matches!(proto.name.as_str(), "wprintf" | "fwprintf" | "swprintf" | "wscanf" | "fwscanf" | "swscanf");
+            let format = if wide { self.wide_format(value)? } else if let Ex::Raw(raw) = value {
+                raw.strip_prefix('"')?.strip_suffix('"')?.to_string()
+            } else {
+                let bytes = self.bin.read(self.format_address(value)?, 4096);
+                std::str::from_utf8(&bytes[..bytes.iter().position(|byte| *byte == 0)?]).ok()?.to_string()
+            };
+            let types = if scanning { super::scanf_argument_types(&format)? } else { super::printf_argument_types(&format)? };
+            let mut params = proto.params.clone();
+            params.extend(types.iter().map(|ty| (ty.clone(), String::new())));
+            let locations = typed_argument_locations(abi, &params);
+            let mut args = Vec::new();
+            for (position, location) in locations.into_iter().enumerate() {
+                let location = if self.bin.format.starts_with("Mach-O") && position >= proto.params.len() {
+                    TypedArgLocation::Stack(((position - proto.params.len()) * 8) as i64)
+                } else { location? };
+                let mut value = match location {
+                    TypedArgLocation::Register(reg) => self.g_rd(st, R { i: reg, w: 8 }),
+                    TypedArgLocation::Stack(offset) => st.stack_writes.get(&offset).cloned()?,
+                };
+                if position == index {
+                    value = if !wide && matches!(value, Ex::Raw(_)) { value }
+                        else { Ex::Raw(super::format_c_literal(&format, wide)) };
+                } else if position >= proto.params.len() && !params[position].0.contains('*')
+                    && !scalar_float(&params[position].0) {
+                    value = Ex::CastOwned(params[position].0.clone(), Box::new(value));
+                }
+                args.push(value);
+            }
+            return Some(args);
+        }
+        let locations = typed_argument_locations_with_layouts(abi, &proto.params, self.structs, &mut Vec::new());
+        let scalars = locations.into_iter().zip(&proto.params).map(|(loc, (ty, _))| {
+            match loc? {
+                TypedArgLocation::Register(reg) => Some(self.g_rd(st, R { i: reg, w: 8 })),
+                TypedArgLocation::Stack(offset) => self.a64_tail_stack_scalar(st, offset, ty),
+            }
+        }).collect::<Option<Vec<_>>>();
+        scalars.or_else(|| self.a64_aggregate_call_args(st, abi, proto, true))
+    }
+
+    fn a64_aggregate_call_args(&mut self, st: &mut St, abi: &Abi, proto: &crate::protos::Proto, tail: bool) -> Option<Vec<Ex>> {
+        if self.bin.arch != Arch::Arm64 || proto.variadic { return None; }
+        let mut composites = Vec::new();
+        let locations = typed_argument_locations_with_layouts(abi, &proto.params, self.structs, &mut composites);
+        let stack_records = locations.iter().enumerate().any(|(index, location)| {
+            matches!(location, Some(TypedArgLocation::Stack(_)))
+                && proto.params[index].0.trim().trim_start_matches("const ").starts_with("struct ")
+        });
+        if (composites.is_empty() && !stack_records) || locations.iter().enumerate()
+            .any(|(index, location)| location.is_none() && !composites.iter().any(|(i, _)| *i == index)) {
+            return None;
+        }
+        let mut args = Vec::new();
+        for (index, location) in locations.into_iter().enumerate() {
+            if let Some(TypedArgLocation::Stack(offset)) = location {
+                let ty = &proto.params[index].0;
+                let name = ty.trim().trim_start_matches("const ").trim_start_matches("volatile ").strip_prefix("struct ");
+                if let Some(record) = name.and_then(|name| self.structs.iter().find(|record| record.name == name)) {
+                    if tail {
+                        let end = offset.checked_add(i64::from(record.size))?;
+                        let overwritten = st.stack_write_sizes.iter()
+                            .any(|(at, width)| *at < end && at.saturating_add(i64::from(*width)) > offset);
+                        if !overwritten {
+                            if let Some((index, incoming_type)) = self.a64_stack_types.get(&offset) {
+                                if incoming_type.trim() == ty.trim() {
+                                    args.push(var(&format!("a{}", index + 1)));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let mut fields = Vec::new();
+                    for (at, size, path, field_type, floating) in a64_record_fields(record, self.structs, self.bin.big_endian)? {
+                        let value = self.a64_outgoing_stack_value(st, offset + i64::from(at), size, floating)?;
+                        let value = if floating { value } else { Ex::CastOwned(field_type, Box::new(value)) };
+                        fields.push((path, value));
+                    }
+                    args.push(Ex::Aggregate(ty.clone(), fields));
+                    continue;
+                }
+                let value = if tail {
+                    self.a64_tail_stack_scalar(st, offset, ty)?
+                } else {
+                    st.stack_writes.get(&offset).cloned().unwrap_or_else(|| Ex::Var(format!("stack_arg_{offset:X}")))
+                };
+                args.push(value);
+                continue;
+            }
+            if let Some(location) = location {
+                args.push(match location {
+                    TypedArgLocation::Register(reg) => self.g_rd(st, R { i: reg, w: 8 }),
+                    TypedArgLocation::Stack(offset) => st.stack_writes.get(&offset).cloned()
+                        .unwrap_or_else(|| Ex::Var(format!("stack_arg_{offset:X}"))),
+                });
+                continue;
+            }
+            let (_, registers) = composites.iter().find(|(i, _)| *i == index)?;
+            let ty = &proto.params[index].0;
+            let name = ty.trim().trim_start_matches("const ").trim_start_matches("volatile ").trim_start_matches("struct ");
+            let record = self.structs.iter().find(|record| record.name == name)?;
+            let mut fields = Vec::new();
+            if registers.first().is_some_and(|reg| (32..40).contains(reg)) {
+                for ((_, path, width), reg) in homogeneous_float_fields(record, self.structs)?.into_iter().zip(registers) {
+                    fields.push((path, self.g_rd(st, R { i: *reg, w: width as u8 })));
+                }
+            } else {
+                for (path, slot, shift, field_type) in a64_word_return_fields(record, self.structs, self.bin.big_endian)? {
+                    let reg = *registers.get(usize::from(slot))?;
+                    let value = self.g_rd(st, R { i: reg, w: 8 });
+                    let value = if shift == 0 { value } else {
+                        bin(">>", Ex::Cast("uint64_t", Box::new(value)), Ex::Num(i64::from(shift)))
+                    };
+                    fields.push((path, Ex::CastOwned(field_type, Box::new(value))));
+                }
+            }
+            args.push(Ex::Aggregate(ty.clone(), fields));
+        }
+        Some(args)
+    }
+
+    /// AAPCS32 variadic procedures use core registers and aligned stack
+    /// words even on hard-float targets.
+    fn a32_format_arguments(&mut self, st: &mut St, proto: &crate::protos::Proto) -> Option<Vec<Ex>> {
+        if !matches!(self.bin.arch, Arch::Arm32 | Arch::Thumb) || !self.bin.format.starts_with("ELF")
+            || !proto.variadic { return None; }
+        let (index, scanning) = super::format_spec(&proto.name)?;
+        if index >= proto.params.len() || index >= 4 { return None; }
+        let value = st.env.get(&(index as u8))?;
+        let wide = matches!(proto.name.as_str(), "wprintf" | "fwprintf" | "swprintf" | "wscanf" | "fwscanf" | "swscanf");
+        let format = if wide { self.wide_format(value)? } else if let Ex::Raw(raw) = value {
+            raw.strip_prefix('"')?.strip_suffix('"')?.to_string()
+        } else {
+            let bytes = self.bin.read(self.format_address(value)?, 4096);
+            std::str::from_utf8(&bytes[..bytes.iter().position(|byte| *byte == 0)?]).ok()?.to_string()
+        };
+        let types = if scanning { super::scanf_argument_types(&format)? } else { super::printf_argument_types(&format)? };
+        let mut all = proto.params.iter().map(|(ty, _)| ty.clone()).collect::<Vec<_>>();
+        all.extend(types);
+        let mut core = 0usize;
+        let mut stack = 0i64;
+        let mut args = Vec::new();
+        for (position, ty) in all.iter().enumerate() {
+            let bits = integer_abi_type_width(ty, 4)?;
+            let words = match bits { 1..=32 => 1, 64 => 2, _ => return None };
+            if words == 2 { core = (core + 1) & !1; stack = (stack + 7) & !7; }
+            if words == 2 && core >= 4 && st.stack_write_sizes.get(&stack) == Some(&8) {
+                let value = st.stack_writes.get(&stack)?.clone();
+                stack += 8;
+                args.push(value);
+                continue;
+            }
+            let mut pieces = Vec::new();
+            for _ in 0..words {
+                let piece = if core < 4 {
+                    let reg = core as u8;
+                    core += 1;
+                    self.g_rd(st, R { i: reg, w: 4 })
+                } else {
+                    let value = st.stack_writes.get(&stack).cloned()?;
+                    stack += 4;
+                    value
+                };
+                pieces.push(piece);
+            }
+            let mut value = if words == 2 {
+                let high = if self.bin.big_endian { pieces.remove(0) } else { pieces.pop()? };
+                let low = pieces.pop()?;
+                let packed = bin("|", Ex::Cast("uint64_t", Box::new(Ex::Cast("uint32_t", Box::new(low)))),
+                    bin("<<", Ex::Cast("uint64_t", Box::new(Ex::Cast("uint32_t", Box::new(high)))), Ex::Num(32)));
+                if scalar_float(ty) {
+                    Ex::Call(Box::new(var("__builtin_bit_cast")), vec![Ex::Raw(ty.clone()), packed])
+                } else { Ex::CastOwned(ty.clone(), Box::new(packed)) }
+            } else { pieces.pop()? };
+            if position == index {
+                value = if !wide && matches!(value, Ex::Raw(_)) { value }
+                    else { Ex::Raw(super::format_c_literal(&format, wide)) };
+            } else if position >= proto.params.len() && words == 1 && !ty.contains('*') {
+                value = Ex::CastOwned(ty.clone(), Box::new(value));
+            }
+            args.push(value);
+        }
+        Some(args)
+    }
+
+    fn g_call(&mut self, st: &mut St, addr: u64, callee: Ex, noret: bool, target: Option<u64>) {
         let abi = ABI.with(|a| a.borrow().as_ref().cloned());
         let (mut arg_regs, caller, hard_float): (Vec<u8>, Vec<u8>, bool) = abi.as_ref().map(|x| (x.args.clone(), x.caller_saved.clone(), x.hard_float)).unwrap_or_default();
         if fam(self.bin.arch) == Fam::Sparc { arg_regs = (8..14).collect(); }
-        let proto = if hard_float || self.bin.arch == Arch::Bpf || matches!(self.bin.arch, Arch::Sparc32 | Arch::Sparc64) {
-            match &callee { Ex::Var(name) => crate::protos::find(name), _ => None }
+        let proto = if hard_float || self.bin.arch == Arch::Bpf || matches!(self.bin.arch, Arch::Sparc32 | Arch::Sparc64)
+            || (matches!(self.bin.arch, Arch::Arm32 | Arch::Thumb)
+                && matches!(&callee, Ex::Var(name) if super::format_spec(name).is_some())) {
+            match &callee {
+                Ex::Var(name) => target.filter(|_| self.bin.arch == Arch::Arm64)
+                    .and_then(|address| crate::protos::for_function(self.bin, address, name))
+                    .or_else(|| crate::protos::find(name))
+                    .or_else(|| target.filter(|_| self.bin.arch == Arch::Arm64)
+                        .and_then(|_| self.inferred_callee_proto(name)))
+                    .or_else(|| {
+                        if !st.callback_inputs_live || target.is_some() { return None; }
+                        self.callback_inputs.get(name).cloned()
+                    }),
+                _ => None,
+            }
+        } else { None };
+        // Darwin passes unnamed arguments on the stack. AAPCS64 targets
+        // retain independent integer and floating-point argument banks.
+        let a64_format = if self.bin.arch == Arch::Arm64
+            && (self.bin.format.starts_with("Mach-O") || self.bin.format.starts_with("ELF")) {
+            proto.as_ref().filter(|p| p.variadic).and_then(|p| {
+                let (index, scanning) = super::format_spec(&p.name)?;
+                let abi = abi.as_ref()?;
+                let locations = typed_argument_locations(abi, &p.params);
+                let TypedArgLocation::Register(reg) = *locations.get(index)?.as_ref()? else { return None };
+                let value = st.env.get(&reg)?;
+                let wide = matches!(p.name.as_str(), "wprintf" | "fwprintf" | "swprintf" | "wscanf" | "fwscanf" | "swscanf");
+                let format = if wide { self.wide_format(value)? } else if let Ex::Raw(raw) = value {
+                    raw.strip_prefix('"')?.strip_suffix('"')?.to_string()
+                } else {
+                    let bytes = self.bin.read(self.format_address(value)?, 4096);
+                    std::str::from_utf8(&bytes[..bytes.iter().position(|byte| *byte == 0)?]).ok()?.to_string()
+                };
+                let types = if scanning { super::scanf_argument_types(&format)? } else { super::printf_argument_types(&format)? };
+                Some((index, format, wide, types))
+            })
         } else { None };
         let mut call_args_incomplete = false;
+        let aggregate_result = proto.as_ref().filter(|_| self.bin.arch == Arch::Arm64).and_then(|proto| {
+            let name = proto.ret.trim().strip_prefix("struct ")?;
+            let record = self.structs.iter().find(|record| record.name == name)?;
+            if let Some(fields) = homogeneous_float_fields(record, self.structs) {
+                return Some((proto.ret.clone(), Some(fields), None));
+            }
+            Some((proto.ret.clone(), None, Some(a64_word_return_fields(record, self.structs, self.bin.big_endian)?)))
+        });
+        let inferred_float_return = if self.bin.arch == Arch::Arm64 && proto.is_none() {
+            match &callee {
+                Ex::Var(name) => {
+                    let name = name.trim_start_matches("__imp_").trim_start_matches('_');
+                    self.callee_summaries.get(&function_return_summary_key(name))
+                        .is_some_and(|ty| scalar_float(ty))
+                }
+                _ => false,
+            }
+        } else { false };
         let ret = proto.as_ref().and_then(|proto| sparc_float_return_register(self.bin.arch, &proto.ret))
             .unwrap_or_else(|| match (&abi, &proto) {
             (Some(abi), Some(proto)) if float_abi_supports_type(abi.float_abi, &proto.ret) => abi.float_args.first().copied().unwrap_or(abi.integer_ret),
+            (Some(abi), _) if inferred_float_return => abi.float_args.first().copied().unwrap_or(abi.integer_ret),
             (Some(abi), _) => abi.integer_ret,
             _ => abi_ret(),
         });
         let mut args = vec![];
-        if let Some(proto) = proto {
+        let a32_format_args = proto.as_ref().and_then(|p| self.a32_format_arguments(st, p));
+        let aggregate_args = proto.as_ref().zip(abi.as_ref())
+            .and_then(|(proto, abi)| self.a64_aggregate_call_args(st, abi, proto, false));
+        if let Some(values) = a32_format_args.or(aggregate_args) {
+            args = values;
+        } else if let Some(proto) = &proto {
             if let Some(abi) = abi {
                 let mut call_abi = abi.clone();
                 if fam(self.bin.arch) == Fam::Sparc { call_abi.args = (8..14).collect(); }
@@ -2180,7 +3236,33 @@ impl<'a> Dc<'a> {
                                 .unwrap_or_else(|| Ex::Var(format!("stack_arg_{offset:X}"))),
                         });
                     }
-                    if proto.variadic {
+                    if let Some((index, format, wide, types)) = &a64_format {
+                        if let Some(arg) = args.get_mut(*index).filter(|arg|
+                            !matches!(arg, Ex::Raw(raw) if raw.starts_with('"') || raw.starts_with("L\""))) {
+                            *arg = Ex::Raw(super::format_c_literal(format, *wide));
+                        }
+                        let darwin = self.bin.format.starts_with("Mach-O");
+                        let mut full_params = proto.params.clone();
+                        full_params.extend(types.iter().map(|ty| (ty.clone(), String::new())));
+                        let locations = typed_argument_locations(&call_abi, &full_params);
+                        for (slot, ty) in types.iter().enumerate() {
+                            let location = if darwin { Some(TypedArgLocation::Stack((slot as i64) * 8)) }
+                                else { locations.get(proto.params.len() + slot).copied().flatten() };
+                            let mut value = match location {
+                                Some(TypedArgLocation::Register(reg)) => st.env.get(&reg).cloned().unwrap_or_else(|| {
+                                    st.uses.insert(reg);
+                                    Ex::Var(reg_name(reg))
+                                }),
+                                Some(TypedArgLocation::Stack(offset)) => st.stack_writes.get(&offset).cloned()
+                                    .unwrap_or_else(|| Ex::Var(format!("stack_arg_{offset:X}"))),
+                                None => { call_args_incomplete = true; break; }
+                            };
+                            if !ty.contains('*') && !scalar_float(ty) {
+                                value = Ex::CastOwned(ty.clone(), Box::new(value));
+                            }
+                            args.push(value);
+                        }
+                    } else if proto.variadic {
                         let mut n_regs = integer_params;
                         for (index, reg) in call_abi.args.iter().enumerate().skip(integer_params) {
                             if st.dirty.contains(reg) { n_regs = index + 1; }
@@ -2201,6 +3283,9 @@ impl<'a> Dc<'a> {
             for (k, r) in arg_regs.iter().enumerate() {
                 if st.dirty.contains(r) { n_regs = k + 1; }
             }
+            if self.bin.arch == Arch::Arm64 {
+                if let Some(target) = target { n_regs = n_regs.max(self.a64_forwarded_arguments(st, target)); }
+            }
             for r in arg_regs.iter().take(n_regs) {
                 let argument = st.env.get(r).cloned().unwrap_or_else(|| {
                     st.uses.insert(*r);
@@ -2211,13 +3296,31 @@ impl<'a> Dc<'a> {
                 args.push(argument);
             }
         }
+        if self.bin.arch == Arch::Arm64 { self.a64_last_return_width = None; }
         st.stack_writes.clear();
+        st.callback_inputs_live = false;
+        st.stack_write_sizes.clear();
         for d in &caller {
+            // AAPCS64 preserves the low 64 bits of V8–V15. Keep values
+            // written through scalar S/D aliases across a call.
+            if self.bin.arch == Arch::Arm64 && (40..48).contains(d) && st.a64_scalar_simd.contains_key(d) {
+                continue;
+            }
             st.env.remove(d);
+            st.a64_scalar_simd.remove(d);
         }
         self.freeze(st, addr, true, None);
         if call_args_incomplete {
-            st.stmts.push((addr, Stmt::Comment("RISC-V call argument layout exceeds the modeled scalar ABI; arguments omitted".into())));
+            st.stmts.push((addr, Stmt::Comment("Call argument layout exceeds the modeled ABI; arguments omitted".into())));
+        }
+        if let Some(proto) = &proto {
+            for (arg, (ty, _)) in args.iter_mut().zip(&proto.params) {
+                if summary_record_pointer(ty, self.structs).is_some()
+                    && !matches!(arg, Ex::Cast(_, _) | Ex::CastOwned(_, _)) {
+                    let value = std::mem::replace(arg, Ex::Num(0));
+                    *arg = Ex::CastOwned(ty.clone(), Box::new(value));
+                }
+            }
         }
         let call = Ex::Call(Box::new(callee), args);
         if noret {
@@ -2228,9 +3331,46 @@ impl<'a> Dc<'a> {
             return;
         }
         self.tmp += 1;
-        let t = format!("v{}", self.tmp);
+        let t = if self.bin.arch == Arch::Arm64 {
+            format!("t{}", self.tmp)
+        } else {
+            format!("v{}", self.tmp)
+        };
         st.stmts.push((addr, Stmt::Assign(var(&t), call)));
-        if fam(self.bin.arch) == Fam::M680x && ret == 2 {
+        let mut result_registers = Vec::new();
+        if let Some((ty, floats, words)) = aggregate_result {
+            self.aggregate_temp_types.insert(t.clone(), ty.clone());
+            let member = |path: String| Ex::Member(Box::new(var(&t)), path);
+            if let Some(fields) = floats {
+                for (index, (_, path, _)) in fields.into_iter().enumerate() {
+                    let reg = 32 + index as u8;
+                    st.env.insert(reg, member(path));
+                    result_registers.push(reg);
+                }
+            } else if let Some(fields) = words {
+                let mut packed = std::collections::BTreeMap::<u8, Ex>::new();
+                let mut paths = std::collections::BTreeMap::<u8, std::collections::HashSet<String>>::new();
+                for (path, reg, shift, ty) in fields {
+                    let Some(width) = integer_abi_type_width(&ty, 8) else { continue };
+                    paths.entry(reg).or_default().insert(path.clone());
+                    let value = Ex::CastOwned(format!("uint{width}_t"), Box::new(member(path)));
+                    let value = Ex::Cast("uint64_t", Box::new(value));
+                    let value = if shift == 0 { value } else { bin("<<", value, Ex::Num(i64::from(shift))) };
+                    packed.entry(reg).and_modify(|previous| *previous = bin("|", previous.clone(), value.clone())).or_insert(value);
+                }
+                for (reg, value) in packed {
+                    if let Some(paths) = paths.remove(&reg) {
+                        self.a64_packed_results.insert(reg, (value.clone(), t.clone(),
+                            self.aggregate_temp_types[&t].clone(), paths));
+                    }
+                    st.env.insert(reg, value);
+                    result_registers.push(reg);
+                }
+            }
+        }
+        if !result_registers.is_empty() {
+            st.modified.extend(result_registers.iter().copied());
+        } else if fam(self.bin.arch) == Fam::M680x && ret == 2 {
             self.g_wr(st, R { i: 2, w: 2 }, var(&t), addr);
         } else {
             st.env.insert(ret, var(&t));
@@ -2239,6 +3379,7 @@ impl<'a> Dc<'a> {
         st.modified.extend(caller.iter().copied());
         st.dirty.clear();
         st.dirty.insert(ret);
+        st.dirty.extend(result_registers);
         st.flags = Flags::None;
     }
 
@@ -2248,6 +3389,25 @@ impl<'a> Dc<'a> {
         let skip = matches!(n.as_str(), "chkstk" | "alloca_probe" | "security_check_cookie" | "__chkstk");
         (Ex::Var(n), nr, skip)
     }
+}
+
+fn a64_lse_operation(mnemonic: &str) -> Option<(&'static str, i64, Option<u8>)> {
+    for operation in ["cas", "swp", "ldadd", "ldset", "ldclr", "ldeor", "ldsmin", "ldsmax", "ldumin", "ldumax"] {
+        let Some(suffix) = mnemonic.strip_prefix(operation) else { continue };
+        let (suffix, width) = if let Some(rest) = suffix.strip_suffix('b') { (rest, Some(1)) }
+            else if let Some(rest) = suffix.strip_suffix('h') { (rest, Some(2)) } else { (suffix, None) };
+        let order = match suffix { "" => 0, "a" => 2, "l" => 3, "al" => 4, _ => continue };
+        return Some((operation, order, width));
+    }
+    for (alias, operation) in [("stadd", "ldadd"), ("stset", "ldset"), ("stclr", "ldclr"), ("steor", "ldeor"),
+        ("stsmin", "ldsmin"), ("stsmax", "ldsmax"), ("stumin", "ldumin"), ("stumax", "ldumax")] {
+        let Some(suffix) = mnemonic.strip_prefix(alias) else { continue };
+        let (suffix, width) = if let Some(rest) = suffix.strip_suffix('b') { (rest, Some(1)) }
+            else if let Some(rest) = suffix.strip_suffix('h') { (rest, Some(2)) } else { (suffix, None) };
+        let order = match suffix { "" => 0, "l" => 3, _ => continue };
+        return Some((operation, order, width));
+    }
+    None
 }
 
 fn mem_size_of(fm: Fam, mn: &str, reg: Option<R>) -> (u8, bool) {
@@ -2266,27 +3426,146 @@ fn mem_size_of(fm: Fam, mn: &str, reg: Option<R>) -> (u8, bool) {
     (size, signed)
 }
 
+/// Thumb IT encodes the first condition and a mask describing up to four slots.
+fn thumb_it_start(bytes: &[u8], big: bool) -> Option<u8> {
+    let bytes: [u8; 2] = bytes.get(..2)?.try_into().ok()?;
+    let word = if big { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) };
+    let state = word as u8;
+    (word & 0xff00 == 0xbf00 && state & 15 != 0 && state >> 4 < 14).then_some(state)
+}
+
+fn thumb_it_advance(state: u8) -> u8 {
+    if state & 7 == 0 { 0 } else { (state & 0xe0) | ((state << 1) & 0x1f) }
+}
+
+fn thumb_it_condition(state: u8) -> Option<CC> {
+    let names = ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc",
+        "hi", "ls", "ge", "lt", "gt", "le"];
+    names.get(usize::from(state >> 4)).and_then(|name| cc_of(name))
+}
+
+#[cfg(test)]
+mod thumb_it_tests {
+    use super::*;
+
+    #[test]
+    fn masks_select_then_and_else_conditions() {
+        assert_eq!(thumb_it_start(&[0x0c, 0xbf], false), Some(0x0c));
+        assert_eq!(thumb_it_start(&[0xbf, 0x0c], true), Some(0x0c));
+        assert_eq!(thumb_it_start(&[0x00, 0xbf], false), None);
+        assert_eq!(thumb_it_start(&[0xe8, 0xbf], false), None);
+        let mut state = 0x0c;
+        assert_eq!(thumb_it_condition(state), Some(CC::e));
+        state = thumb_it_advance(state);
+        assert_eq!(thumb_it_condition(state), Some(CC::ne));
+        assert_eq!(thumb_it_advance(state), 0);
+        let mut state = 0x01;
+        let mut slots = 0;
+        while state != 0 { slots += 1; state = thumb_it_advance(state); }
+        assert_eq!(slots, 4);
+    }
+}
+
+// A reservation is usable at a block entry only when every reachable
+// predecessor carries the same exclusive load. Calls and stores consume it.
+pub(super) fn exclusive_inputs(bin: &crate::loader::Binary, f: &Function, idx: &HashMap<u64, usize>)
+    -> (HashMap<u64, A64ReservationInput>, Vec<u64>)
+{
+    type Reservation = A64ReservationInput;
+    // None leaves the incoming reservation unchanged. Some(None) clears it.
+    let mut effects: Vec<Option<Option<Reservation>>> = Vec::with_capacity(f.blocks.len());
+    let mut loads = Vec::new();
+    for block in &f.blocks {
+        let mut effect = None;
+        for &addr in &block.insns {
+            let Some(raw) = multiarch::one(bin, addr) else { effect = Some(None); continue };
+            let mnemonic = raw.mnemonic.as_str();
+            if matches!(mnemonic, "ldxr" | "ldaxr" | "ldxrb" | "ldaxrb" | "ldxrh" | "ldaxrh") {
+                let ops = split_ops(&raw.ops);
+                let width = if mnemonic.ends_with('b') { 1 } else if mnemonic.ends_with('h') { 2 }
+                    else if ops.first().and_then(|op| parse_reg(Fam::A64, op)).is_some_and(|r| r.w <= 4) { 4 } else { 8 };
+                effect = Some(Some(A64ReservationInput::Loaded(addr, width, mnemonic.starts_with("ldax"))));
+                loads.push(addr);
+            } else if matches!(mnemonic, "stxr" | "stlxr" | "stxrb" | "stlxrb" | "stxrh" | "stlxrh" | "clrex") {
+                effect = Some(Some(A64ReservationInput::Cleared));
+            } else if decode_info(bin, addr).is_some_and(|ins| matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall)) {
+                effect = Some(None);
+            }
+        }
+        effects.push(effect);
+    }
+    let Some(entry) = idx.get(&f.start).copied() else { return (HashMap::new(), loads) };
+    let mut incoming: Vec<Option<Option<Reservation>>> = vec![None; f.blocks.len()];
+    incoming[entry] = Some(None);
+    let mut work = vec![entry];
+    while let Some(block) = work.pop() {
+        let state = effects[block].unwrap_or(incoming[block].flatten());
+        for (target, _) in &f.blocks[block].succs {
+            let Some(&next) = idx.get(target) else { continue };
+            let merged = match incoming[next] {
+                None => Some(state),
+                Some(previous) => Some(if previous == state { state } else { None }),
+            };
+            if incoming[next] != merged {
+                incoming[next] = merged;
+                work.push(next);
+            }
+        }
+    }
+    let inputs = f.blocks.iter().zip(incoming).filter_map(|(block, state)|
+        state.flatten().map(|reservation| (block.start, reservation))).collect();
+    (inputs, loads)
+}
+
+fn exclusive_names(addr: u64) -> (Ex, Ex) {
+    // Decimal digits keep these in the existing generated-temporary namespace.
+    (var(&format!("t9{addr}0")), var(&format!("t9{addr}1")))
+}
+
 pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Option<i64>) -> BlockOut {
     let blk = &f.blocks[bi];
     let fm = fam(dc.bin.arch);
+    dc.a64_last_return_width = None;
     let ret_idx = abi_ret();
     let mut st = St {
+        frame_stores: Vec::new(),
+        vector_stack_values: HashMap::new(),
+        x87_depth: None,
+        callback_inputs_live: blk.start == f.start,
+        callback_slots: HashMap::new(),
         env: HashMap::new(),
+        a64_scalar_simd: HashMap::new(),
+        a64_exclusive: None,
+        a64_exclusive_cleared: false,
+        a64_zero_upper: BTreeSet::new(),
+        x86_zero_upper: BTreeSet::new(),
         flags: Flags::None,
+        x86_direction: None,
         sparc_fcc: std::array::from_fn(|_| None),
         sp: sp_in,
         bp: bp_in,
+        stack_aliases: HashMap::new(),
         pending: vec![],
         dirty: BTreeSet::new(),
         uses: BTreeSet::new(),
         modified: BTreeSet::new(),
         stack_writes: HashMap::new(),
+        stack_write_sizes: HashMap::new(),
         stmts: vec![],
         out_args_used: false,
     };
+    match dc.a64_exclusive_inputs.get(&blk.start) {
+        Some(A64ReservationInput::Loaded(source, width, acquire)) => {
+            let (address, value) = exclusive_names(*source);
+            st.a64_exclusive = Some((address, value, *width, *acquire));
+        }
+        Some(A64ReservationInput::Cleared) => st.a64_exclusive_cleared = true,
+        None => {}
+    }
     let mut term = Term::Fall(blk.end);
     let mut term_addr = blk.end;
     let mut skipped_delay_slot = None;
+    let mut thumb_it = multiarch::thumb_it_state_at(dc.bin, blk.start).unwrap_or(0);
     let fp_idx: u8 = match fm { Fam::A64 => 29, Fam::A32 => 11, Fam::Rv => 8, Fam::Mips => 30, Fam::Ppc => 31, Fam::M68k => 14, Fam::M680x => 4, Fam::Sparc => 30, Fam::SysZ => 11 };
     'insns: for a in &blk.insns {
         let addr = *a;
@@ -2298,6 +3577,125 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
         let Some(info) = decode_info(dc.bin, addr) else { continue };
         let mn = raw.mnemonic.as_str();
         let ops = split_ops(&raw.ops);
+        if dc.bin.arch_at(addr) == Arch::Thumb {
+            if let Some(state) = thumb_it_start(&raw.bytes, dc.bin.big_endian) {
+                thumb_it = state;
+                continue;
+            }
+        }
+        let it_condition = if thumb_it != 0 {
+            let condition = thumb_it_condition(thumb_it);
+            thumb_it = thumb_it_advance(thumb_it);
+            condition
+        } else { None };
+        if let Some(cc) = it_condition.filter(|_| !matches!(info.flow, Flow::CondJump | Flow::CondRet | Flow::CondCall)) {
+            // Register-only instructions can be represented as conditional
+            // values. Thumb's 16-bit implicit flag updates are suppressed
+            // inside IT, except for explicit comparisons.
+            let base = base_mnemonic(mn);
+            let implicit = raw.len == 2 && matches!(base,
+                "movs" | "adds" | "subs" | "ands" | "orrs" | "eors" | "bics" | "mvns"
+                | "lsls" | "lsrs" | "asrs" | "rors");
+            let normalized = if implicit { base.trim_end_matches('s') } else { base };
+            // Writeback changes the base only on the executed path. Keep the
+            // memory access lazy as well, so a skipped access can use a null
+            // base without introducing a dereference in the recovered C.
+            let writeback_memory = matches!(normalized, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh"
+                | "str" | "strb" | "strh")
+                && ops.first().and_then(|op| parse_reg(fm, op)).is_some_and(|r|
+                    parse_mem(fm, &ops, 1).is_some_and(|(m, _)|
+                        (m.pre || m.post.is_some()) && m.idx.is_none()
+                        && !matches!(m.base.i, 7 | 11 | 13) && r.i != m.base.i));
+            if writeback_memory {
+                dc.freeze(&mut st, addr, false, None);
+                let mut before = st.clone();
+                let condition = cc_expr(cc, &before.flags);
+                let first = st.stmts.len();
+                let (memory, _) = parse_mem(fm, &ops, 1).unwrap();
+                let register = parse_reg(fm, &ops[0]).unwrap();
+                let delta = if memory.pre { memory.disp } else { memory.post.unwrap() };
+                let old_base = dc.g_rd_raw(&mut st, memory.base);
+                let next_base = bin("+", old_base, Ex::Num(delta));
+                let access = M { pre: false, post: None, ..memory.clone() };
+                let size = if normalized.ends_with('b') { 1 }
+                    else if normalized.ends_with('h') { 2 } else { 4 };
+                if normalized.starts_with("ldr") {
+                    let effective = dc.g_addr(&mut st, &access);
+                    dc.g_load_at(&mut st, Some(register), effective, size,
+                        matches!(normalized, "ldrsb" | "ldrsh"), addr);
+                } else {
+                    let value = dc.g_rd(&mut st, register);
+                    dc.g_store(&mut st, value, Some(register), &access, size, addr);
+                }
+                dc.g_wr(&mut st, memory.base, next_base, addr);
+                for (_, stmt) in &mut st.stmts[first..] {
+                    if let Stmt::Assign(lhs @ Ex::Deref(..), rhs) = stmt.clone() {
+                        let assign = Ex::Bin("=", Box::new(lhs), Box::new(rhs));
+                        *stmt = Stmt::Expr(Ex::Tern(Box::new(condition.clone()),
+                            Box::new(assign), Box::new(Ex::Num(0))));
+                    }
+                }
+                let changed: Vec<u8> = st.env.iter()
+                    .filter(|(r, value)| before.env.get(r) != Some(value))
+                    .map(|(r, _)| *r).collect();
+                for r in changed {
+                    let old = dc.g_rd(&mut before, R { i: r, w: 4 });
+                    let new = st.env[&r].clone();
+                    st.env.insert(r, Ex::Tern(Box::new(condition.clone()), Box::new(new), Box::new(old)));
+                }
+                st.uses.extend(before.uses);
+                continue;
+            }
+            let register_only = ops.first().and_then(|op| parse_reg(fm, op)).is_some()
+                && ops.iter().all(|op| parse_reg(fm, op).is_some() || parse_imm(op).is_some());
+            let simple_load = matches!(normalized, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh")
+                && ops.first().and_then(|op| parse_reg(fm, op)).is_some()
+                && parse_mem(fm, &ops, 1).is_some_and(|(m, _)| !m.pre && m.post.is_none());
+            let simple_store = matches!(normalized, "str" | "strb" | "strh")
+                && ops.first().and_then(|op| parse_reg(fm, op)).is_some()
+                && parse_mem(fm, &ops, 1).is_some_and(|(m, _)|
+                    !m.pre && m.post.is_none() && !matches!(m.base.i, 7 | 11 | 13));
+            if simple_store {
+                let condition = cc_expr(cc, &st.flags);
+                let first = st.stmts.len();
+                g_data(dc, &mut st, fm, addr, normalized, &ops, fp_idx);
+                if st.stmts.len() > first {
+                    if let Some((_, statement @ Stmt::Assign(_, _))) = st.stmts.last_mut() {
+                        if let Stmt::Assign(lhs, rhs) = statement.clone() {
+                            let assign = Ex::Bin("=", Box::new(lhs), Box::new(rhs));
+                            *statement = Stmt::Expr(Ex::Tern(Box::new(condition),
+                                Box::new(assign), Box::new(Ex::Num(0))));
+                        }
+                    }
+                }
+                continue;
+            }
+            if simple_load || register_only && matches!(normalized, "mov" | "movs" | "mvn" | "mvns"
+                | "add" | "adds" | "sub" | "subs" | "and" | "ands" | "orr"
+                | "eor" | "bic" | "bics" | "cmp" | "cmn" | "tst"
+                | "lsl" | "lsr" | "asr" | "ror" | "lsls" | "lsrs" | "asrs" | "rors") {
+                let mut before = st.clone();
+                let condition = cc_expr(cc, &before.flags);
+                g_data(dc, &mut st, fm, addr, normalized, &ops, fp_idx);
+                let changed: Vec<u8> = st.env.iter()
+                    .filter(|(r, value)| before.env.get(r) != Some(value))
+                    .map(|(r, _)| *r).collect();
+                for r in changed {
+                    let old = dc.g_rd(&mut before, R { i: r, w: 4 });
+                    let new = st.env[&r].clone();
+                    st.env.insert(r, Ex::Tern(Box::new(condition.clone()), Box::new(new), Box::new(old)));
+                }
+                st.uses.extend(before.uses);
+                if matches!(normalized, "movs" | "mvns" | "adds" | "subs" | "ands" | "bics"
+                    | "lsls" | "lsrs" | "asrs" | "rors" | "cmp" | "cmn" | "tst") {
+                    st.flags = Flags::ConditionalFlags {
+                        condition, current: Box::new(st.flags.clone()), previous: Box::new(before.flags),
+                    };
+                }
+                continue;
+            }
+            st.stmts.push((addr, Stmt::Comment(format!("Thumb IT predicate not lifted for {mn}"))));
+        }
         let o = |k: usize| ops.get(k).map(|s| s.as_str()).unwrap_or("");
         let reg = |k: usize| parse_reg(fm, o(k));
         // ---- stack frame housekeeping: skipped, only tracked
@@ -2362,27 +3760,84 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
         }
         let is_fn_flow = info.flow != Flow::Normal;
         match info.flow {
+            Flow::CondRet => {
+                let cond = it_condition.map(|cc| cc_expr(cc, &st.flags))
+                    .unwrap_or_else(|| Ex::Raw("__thumb_it_condition()".into()));
+                let value = if st.modified.contains(&ret_idx) || st.uses.contains(&ret_idx)
+                    || st.env.contains_key(&ret_idx) {
+                    Some(dc.g_rd(&mut st, R { i: ret_idx, w: 4 }))
+                } else { None };
+                term = Term::CondRet { cond, value, fall: addr + u64::from(info.len) };
+                term_addr = addr;
+                break 'insns;
+            }
             Flow::Ret => {
                 if matches!(dc.bin.arch, Arch::Sparc32 | Arch::Sparc64) {
                     sparc_delay_slot(dc, &mut st, blk, addr, fp_idx, None);
                 }
-                let result_idx = if mn == "retl" && fm == Fam::Sparc && ret_idx == 24 { 8 } else { ret_idx };
+                if fm == Fam::A64 {
+                    if let Some((ty, fields)) = dc.a64_return_words.clone() {
+                        let values = fields.into_iter().map(|(path, index, shift, field_type)| {
+                            let register = dc.g_rd(&mut st, R { i: index, w: 8 });
+                            if let Some((packed, temporary, result_type, paths)) = dc.a64_packed_results.get(&index) {
+                                if packed == &register && result_type == &ty && paths.contains(&path) {
+                                    return (path.clone(), Ex::Member(Box::new(var(temporary)), path));
+                                }
+                            }
+                            let value = if shift == 0 { register } else {
+                                bin(">>", Ex::Cast("uint64_t", Box::new(register)), Ex::Num(i64::from(shift)))
+                            };
+                            let value = Ex::CastOwned(field_type, Box::new(value));
+                            (path, value)
+                        }).collect();
+                        term = Term::Ret(Some(Ex::Aggregate(ty, values)));
+                        term_addr = addr;
+                        break 'insns;
+                    }
+                    if let Some((ty, fields)) = dc.a64_return_hfa.clone() {
+                        let values = fields.into_iter().enumerate().map(|(index, (_, path, width))| {
+                            let value = dc.g_rd(&mut st, R { i: 32 + index as u8, w: width as u8 });
+                            (path, value)
+                        }).collect();
+                        term = Term::Ret(Some(Ex::Aggregate(ty, values)));
+                        term_addr = addr;
+                        break 'insns;
+                    }
+                }
+                let result_idx = if fm == Fam::A64 && dc.a64_float_return.is_some() { 32 }
+                    else if mn == "retl" && fm == Fam::Sparc && ret_idx == 24 { 8 } else { ret_idx };
                 let set_here = st.modified.contains(&result_idx) || st.env.contains_key(&result_idx)
                     || (fm == Fam::M680x && st.uses.contains(&result_idx));
-                let v = if set_here { Some(dc.g_rd(&mut st, R { i: result_idx, w: 8 })) } else { None };
+                if fm == Fam::A64 && set_here {
+                    dc.a64_return_widths.push(dc.a64_last_return_width.unwrap_or(0));
+                }
+                // The ABI return register can contain a W result. Its upper
+                // bits are known zero, but that does not make the source
+                // return type unsigned.
+                let result_width = if fm == Fam::A64 && dc.a64_float_return.is_some() { dc.a64_float_return.unwrap() }
+                    else if fm == Fam::A64 && st.a64_zero_upper.contains(&result_idx) { 4 } else { 8 };
+                let v = if set_here { Some(dc.g_rd(&mut st, R { i: result_idx, w: result_width })) } else { None };
                 term = Term::Ret(v);
                 term_addr = addr;
                 break 'insns;
             }
-            Flow::Call | Flow::IndirectCall => {
-                let (callee, nr, skip) = if info.flow == Flow::Call && info.target != 0 {
+            Flow::Call | Flow::IndirectCall | Flow::CondCall => {
+                let (callee, nr, skip) = if matches!(info.flow, Flow::Call | Flow::CondCall) && info.target != 0 {
                     dc.g_target_call(&info)
+                } else if let Some(target) = crate::analysis::riscv_direct_call_target(dc.bin, addr) {
+                    let name = dc.callee_name(target);
+                    let nr = is_noreturn_name(&name);
+                    (Ex::Var(name), nr, false)
                 } else if dc.bin.arch == Arch::Bpf && mn == "call" {
                     ops.first().and_then(|operand| parse_imm(operand)).and_then(bpf_helper_name)
                         .map(|name| (Ex::Var(name.into()), false, false))
                         .unwrap_or_else(|| (Ex::Raw(raw.ops.clone()), false, false))
                 } else if info.mem != 0 && (dc.names.contains_key(&info.mem) || dc.an.import_slot.contains_key(&info.mem)) {
                     let n = dc.callee_name(info.mem);
+                    let nr = is_noreturn_name(&n);
+                    (Ex::Var(n), nr, false)
+                } else if let Some(slot) = crate::analysis::arm64_call_import(dc.bin, addr, &dc.an.import_slot) {
+                    let n = dc.callee_name(slot);
                     let nr = is_noreturn_name(&n);
                     (Ex::Var(n), nr, false)
                 } else if let Some(r) = reg(0) {
@@ -2404,7 +3859,54 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
                     if delay_len > 0 { skipped_delay_slot = Some(addr.saturating_add(u64::from(info.len))); }
                 }
                 if !skip {
-                    dc.g_call(&mut st, addr, callee, nr);
+                    // Preserve values that the call could overwrite before
+                    // constructing the conditional call expression.
+                    let guarded = if info.flow == Flow::CondCall {
+                        dc.freeze(&mut st, addr, true, None);
+                        let condition = it_condition.map(|cc| cc_expr(cc, &st.flags))
+                            .unwrap_or_else(|| Ex::Raw("__thumb_it_condition()".into()));
+                        dc.tmp += 1;
+                        let predicate = format!("t{}", dc.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&predicate), condition)));
+                        let condition = var(&predicate);
+                        let old = st.env.get(&ret_idx).cloned().unwrap_or_else(|| Ex::Var(reg_name(ret_idx)));
+                        Some((condition, st.clone(), old, st.stmts.len()))
+                    } else { None };
+                    dc.g_call(&mut st, addr, callee, nr,
+                        matches!(info.flow, Flow::Call | Flow::CondCall).then_some(info.target).filter(|target| *target != 0));
+                    if let Some((condition, previous, old, first)) = guarded {
+                        for (_, stmt) in &mut st.stmts[first..] {
+                            match stmt {
+                                Stmt::Assign(_, value @ Ex::Call(..)) => {
+                                    *value = Ex::Tern(Box::new(condition.clone()), Box::new(value.clone()), Box::new(Ex::Num(0)));
+                                }
+                                Stmt::Expr(value @ Ex::Call(..)) => {
+                                    *value = Ex::Tern(Box::new(condition.clone()), Box::new(value.clone()), Box::new(Ex::Num(0)));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !nr {
+                            if let Some(value) = st.env.get(&ret_idx).cloned() {
+                                st.env.insert(ret_idx, Ex::Tern(Box::new(condition.clone()), Box::new(value), Box::new(old)));
+                                st.uses.insert(ret_idx);
+                            }
+                        }
+                        if nr {
+                            st.stmts.retain(|(at, stmt)| !(*at == addr && matches!(stmt, Stmt::Comment(text) if text == "does not return")));
+                            // Only the skipped path reaches the next instruction.
+                            let stmts = std::mem::take(&mut st.stmts);
+                            let uses = std::mem::take(&mut st.uses);
+                            st = previous;
+                            st.stmts = stmts;
+                            st.uses.extend(uses);
+                        } else {
+                            st.flags = Flags::ConditionalFlags {
+                                condition, current: Box::new(Flags::None), previous: Box::new(previous.flags),
+                            };
+                        }
+                        st.out_args_used = false;
+                    }
                     if fm == Fam::Mips {
                         // MIPS ABIs treat HI/LO as caller-clobbered state. Do
                         // not let a pre-call accumulator leak into an MADD,
@@ -2422,7 +3924,10 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
                 continue;
             }
             Flow::CondJump => {
-                let cond = g_condition(dc, &mut st, fm, mn, &ops, addr);
+                let cond = match it_condition {
+                    Some(cc) if dc.bin.arch_at(addr) == Arch::Thumb => cc_expr(cc, &st.flags),
+                    _ => g_condition(dc, &mut st, fm, mn, &ops, addr),
+                };
                 let delay = if fm == Fam::Sparc { sparc_delay_slot(dc, &mut st, blk, addr, fp_idx, Some(&cond)) } else { 0 };
                 term = Term::Cond { cond, taken: info.target, fall: addr + info.len as u64 + delay };
                 term_addr = addr;
@@ -2449,7 +3954,43 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
                 if fm == Fam::Sparc {
                     sparc_delay_slot(dc, &mut st, blk, addr, fp_idx, None);
                 }
-                term = Term::Indirect(v);
+                // AArch64 often tail calls a callback with BR after moving
+                // the callback out of the argument registers. Recognize only
+                // targets derived directly from an incoming argument and
+                // frames whose stack has been restored. Computed targets
+                // remain indirect jumps for switch recovery.
+                let typed_tail = if fm == Fam::A64 && mn == "br" && st.sp == 0 && st.callback_inputs_live {
+                    if let Ex::Var(target) = &v {
+                        let proto = dc.callback_inputs.get(target).cloned();
+                        let abi = ABI.with(|a| a.borrow().as_ref().cloned());
+                        match (proto, abi) {
+                            (Some(proto), Some(abi)) => dc.a64_tail_call_args(&mut st, &abi, &proto),
+                            _ => None,
+                        }
+                    } else { None }
+                } else { None };
+                let tail_args = typed_tail.or_else(|| if fm == Fam::A64 && mn == "br" && st.sp == 0 {
+                    let abi = ABI.with(|a| a.borrow().as_ref().cloned());
+                    abi.and_then(|abi| {
+                        let Ex::Var(target) = &v else { return None };
+                        let source = reg_by_name(target)?;
+                        if !abi.args.contains(&source) { return None; }
+                        let target_register = reg(0)?.i;
+                        let last = abi.args.iter().enumerate()
+                            .filter(|(_, r)| **r != target_register && st.dirty.contains(r))
+                            .map(|(index, _)| index + 1).max()?;
+                        Some(abi.args.iter().take(last).map(|r| {
+                            st.env.get(r).cloned().unwrap_or_else(|| {
+                                st.uses.insert(*r);
+                                var(&reg_name(*r))
+                            })
+                        }).collect::<Vec<_>>())
+                    })
+                } else { None });
+                term = match tail_args {
+                    Some(args) => Term::Ret(Some(Ex::Call(Box::new(v), args))),
+                    None => Term::Indirect(v),
+                };
                 term_addr = addr;
                 break 'insns;
             }
@@ -2471,12 +4012,33 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
             let callee = Ex::Var(dc.callee_name(*t));
             let arg_regs: Vec<u8> = ABI.with(|a| a.borrow().as_ref().map(|x| x.args.clone()).unwrap_or_default());
             let mut args = vec![];
-            for r in &arg_regs {
-                if st.dirty.contains(r) {
-                    args.push(st.env.get(r).cloned().unwrap_or_else(|| var(&reg_name(*r))));
+            let typed_args = if fm == Fam::A64 {
+                let proto = match &callee {
+                    Ex::Var(name) => crate::protos::for_function(dc.bin, *t, name)
+                        .or_else(|| crate::protos::find(name))
+                        .or_else(|| dc.inferred_callee_proto(name)),
+                    _ => None,
+                };
+                let abi = ABI.with(|a| a.borrow().as_ref().cloned());
+                match (abi, proto) {
+                    (Some(abi), Some(proto)) => dc.a64_tail_call_args(&mut st, &abi, &proto),
+                    _ => None,
                 }
+            } else { None };
+            if let Some(typed_args) = typed_args {
+                args = typed_args;
+                term = Term::Ret(Some(Ex::Call(Box::new(callee), args)));
+            } else {
+            let forwarded = if fm == Fam::A64 { dc.a64_forwarded_arguments(&st, *t) } else { 0 };
+            let dirty_count = arg_regs.iter().rposition(|r| st.dirty.contains(r)).map_or(0, |i| i + 1);
+            for r in arg_regs.iter().take(dirty_count.max(forwarded)) {
+                args.push(st.env.get(r).cloned().unwrap_or_else(|| {
+                    st.uses.insert(*r);
+                    var(&reg_name(*r))
+                }));
             }
             term = Term::Ret(Some(Ex::Call(Box::new(callee), args)));
+            }
         }
     }
     if let Term::Fall(_) = term {
@@ -2484,6 +4046,11 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
             Some(n) => Term::Fall(n),
             None => Term::Stop,
         };
+    }
+    if fm == Fam::A64 {
+        let has_call = blk.insns.iter().any(|addr| decode_info(dc.bin, *addr)
+            .is_some_and(|ins| matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall)));
+        dc.a64_block_zero.insert(blk.start, (st.a64_zero_upper.clone(), has_call));
     }
     let defs: BTreeMap<u8, Ex> = st.modified.iter().filter_map(|r| st.env.get(r).map(|e| (*r, e.clone()))).filter(|(r, e)| *e != Ex::Var(reg_name(*r))).collect();
     let stmts: Vec<(u64, Stmt)> = st
@@ -2501,6 +4068,9 @@ pub(super) fn exec(dc: &mut Dc, f: &Function, bi: usize, sp_in: i64, bp_in: Opti
     let defs: BTreeMap<u8, Ex> = defs.into_iter().map(|(r, e)| (r, dc.g_fix(&e))).collect();
     let term = match term {
         Term::Ret(Some(e)) => Term::Ret(Some(dc.g_fix(&e))),
+        Term::CondRet { cond, value, fall } => Term::CondRet {
+            cond: dc.g_fix(&cond), value: value.map(|v| dc.g_fix(&v)), fall,
+        },
         Term::Indirect(e) => Term::Indirect(dc.g_fix(&e)),
         Term::Cond { cond, taken, fall } => Term::Cond { cond: dc.g_fix(&cond), taken, fall },
         t => t,
@@ -2870,12 +4440,58 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
     } else { ops };
     let o = |k: usize| ops.get(k).map(|s| s.as_str()).unwrap_or("");
     let reg = |k: usize| parse_reg(fm, o(k));
-    let base_mn = if dc.bin.arch == Arch::Bpf {
+    let base_mn = if fm == Fam::Rv && matches!(mn,
+        "sext.w" | "sext.b" | "sext.h" | "zext.w" | "zext.b" | "zext.h"
+        | "sh1add.uw" | "sh2add.uw" | "sh3add.uw" | "slli.uw" | "add.uw" | "sub.uw"
+        | "c.sext.w" | "c.sext.b" | "c.sext.h" | "c.zext.w" | "c.zext.b" | "c.zext.h")
+    {
+        mn
+    } else if dc.bin.arch == Arch::Bpf {
         mn.strip_suffix("64").or_else(|| mn.strip_suffix("32")).unwrap_or(mn)
     } else { base_mnemonic(mn) };
+    let a32_operand = |dc: &mut Dc, st: &mut St, k: usize| -> (Ex, Ex) {
+        let value = dc.g_val(st, o(k), None);
+        let carry = cc_expr(CC::ae, &st.flags);
+        if parse_imm(o(k)).is_some() {
+            return match arm32_immediate(dc.bin, addr) {
+                Some((expanded, rotated)) => (Ex::Num(i64::from(expanded)),
+                    if rotated { Ex::Num(i64::from(expanded >> 31)) } else { carry }),
+                None => (value, Ex::Raw("__arm32_immediate_carry()".into())),
+            };
+        }
+        let Some(modifier) = ops.get(k + 1) else {
+            return (value, carry);
+        };
+        let mut words = modifier.split_whitespace();
+        let kind = words.next().unwrap_or("");
+        let amount = words.next().unwrap_or("");
+        let (amount, register) = if let Some(n) = parse_imm(amount) { (Ex::Num(n), false) }
+            else if parse_reg(fm, amount).is_some() { (dc.g_val(st, amount, None), true) }
+            else { (Ex::Num(0), false) };
+        arm32_barrel_shift(value.clone(), kind, amount, register, carry)
+            .unwrap_or((value, Ex::Raw("__arm32_shifter_carry()".into())))
+    };
     // shifted last operand: ["x1", "lsl #3"]
     let shifted = |dc: &mut Dc, st: &mut St, k: usize| -> Ex {
+        if fm == Fam::A32 && parse_imm(o(k)).is_some() {
+            return a32_operand(dc, st, k).0;
+        }
         match ops.get(k + 1) {
+            Some(s) if fm == Fam::A32 && (s.starts_with("lsl") || s.starts_with("lsr")
+                || s.starts_with("asr") || s.starts_with("ror") || s.starts_with("rrx")) => a32_operand(dc, st, k).0,
+            Some(s) if fm == Fam::A64 && s.starts_with("ror") => {
+                let width = reg(0).map(|r| if r.w <= 4 { 32 } else { 64 }).unwrap_or(64);
+                let amount = s.split_whitespace().nth(1).and_then(parse_imm).unwrap_or(0);
+                rotate_bits(dc.g_val(st, o(k), None), Ex::Num(amount), width, false)
+            }
+            Some(s) if fm == Fam::A64 && (s.starts_with("sxt") || s.starts_with("uxt")) => {
+                let value = dc.g_val(st, o(k), Some(s));
+                let amount = s.split_whitespace().nth(1).and_then(parse_imm).unwrap_or(0);
+                if amount == 0 { value } else {
+                    let ty = if reg(0).is_some_and(|r| r.w <= 4) { "uint32_t" } else { "uint64_t" };
+                    bin("<<", Ex::Cast(ty, Box::new(value)), Ex::Num(amount))
+                }
+            }
             Some(s) if s.starts_with("lsl") || s.starts_with("lsr") || s.starts_with("asr") || s.starts_with("sxt") || s.starts_with("uxt") => dc.g_val(st, o(k), Some(s)),
             _ => dc.g_val(st, o(k), None),
         }
@@ -2885,8 +4501,64 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             dc.g_wr(st, r, v, addr);
         }
     };
+    let a64_logic_flags = |st: &mut St, value: Ex, width: u8| {
+        let (unsigned, signed) = if width <= 4 { ("uint32_t", "int32_t") } else { ("uint64_t", "int64_t") };
+        let result = Ex::Cast(unsigned, Box::new(value));
+        let n = bin("<", Ex::Cast(signed, Box::new(result.clone())), Ex::Num(0));
+        let z = bin("==", result, Ex::Num(0));
+        st.flags = Flags::A64Nzcv { n, z, c: Ex::Num(0), v: Ex::Num(0) };
+    };
+    let a32_logic_flags = |st: &mut St, value: Ex, carry: Ex| {
+        let overflow = cc_expr(CC::o, &st.flags);
+        let value = Ex::Cast("uint32_t", Box::new(value));
+        let n = bin("<", Ex::Cast("int32_t", Box::new(value.clone())), Ex::Num(0));
+        let z = bin("==", value, Ex::Num(0));
+        st.flags = Flags::A64Nzcv { n, z, c: carry, v: overflow };
+    };
+    let a64_mark_logic_inputs = |dc: &mut Dc, st: &mut St, width: u8, indices: &[usize]| {
+        if width != 8 { return; }
+        for &index in indices {
+            if let Ex::Var(name) = dc.g_val(st, o(index), None) {
+                dc.a64_flag_wide_inputs.insert(name);
+            }
+        }
+    };
     if fm == Fam::A64 {
+        if base_mn == "mov" && ops.len() == 2 && a64_vector_arrangement(&ops[..1]).is_some()
+            && a64_vector_arrangement(&ops[1..]).is_some()
+        {
+            // A vector MOV copies the complete register. Preserve its value
+            // so subsequent scalar lane reads can retain their original type.
+            let source = o(1).split('.').next().unwrap_or(o(1));
+            let value = dc.g_val(st, source, None);
+            set(dc, st, 0, value);
+            return;
+        }
+        if matches!(base_mn, "mov" | "ins") && ops.len() == 2 {
+            if let Some((destination, element, lane)) = a64_lane_selector(o(0)) {
+                let old = dc.g_val(st, destination, None);
+                let value = if let Some((source, source_element, source_lane)) = a64_lane_selector(o(1)) {
+                    Ex::Call(Box::new(var(&format!("__a64_extract_{source_element}"))),
+                        vec![dc.g_val(st, source, None), Ex::Num(source_lane as i64)])
+                } else { dc.g_val(st, o(1), None) };
+                let inserted = Ex::Call(Box::new(var(&format!("__a64_insert_{element}"))),
+                    vec![old, value, Ex::Num(lane as i64)]);
+                set(dc, st, 0, inserted);
+                return;
+            }
+        }
+        if matches!(base_mn, "addv" | "saddlv" | "uaddlv" | "smaxv" | "sminv" | "umaxv" | "uminv")
+            && ops.len() == 2
+        {
+            if let Some(arrangement) = a64_vector_arrangement(&ops[1..]) {
+                let source = dc.g_val(st, o(1), None);
+                let helper = format!("__a64_vector_{base_mn}_{arrangement}");
+                set(dc, st, 0, Ex::Call(Box::new(var(&helper)), vec![source]));
+                return;
+            }
+        }
         if let Some(arrangement) = a64_vector_arrangement(&ops[..ops.len().min(1)]) {
+            dc.opaque_operations.insert(addr, mn.to_string());
             // Keep the lane shape for every destination-vector instruction,
             // including families whose lane semantics are not lifted yet.
             // This prevents a 128-bit register from being presented as one
@@ -3151,9 +4823,52 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         } else {
             (dc.g_val(st, o(0), None), shifted(dc, st, 1), 0)
         };
-        let v = bin(op, a.clone(), b.clone());
+        let remainder = if fm == Fam::A64 && op == "-" {
+            let width = reg(0).map(|r| r.w).unwrap_or(8);
+            if let Ex::Bin("*", left, right) = &b {
+                a64_unsigned_remainder(left, right, &a, width)
+                    .or_else(|| a64_unsigned_remainder(right, left, &a, width))
+            } else { None }
+        } else { None };
+        let v = remainder.unwrap_or_else(|| bin(op, a.clone(), b.clone()));
         if flags_set {
-            st.flags = if op == "-" { Flags::Cmp(a, b) } else { Flags::Op(v.clone()) };
+            st.flags = if op == "-" && matches!(fm, Fam::A64 | Fam::A32) {
+                Flags::IntegerSub {
+                    left: a, right: b,
+                    width: if fm == Fam::A32 { 4 } else { reg(0).map(|r| r.w as usize).unwrap_or(8) },
+                }
+            } else if op == "+" && matches!(fm, Fam::A64 | Fam::A32) {
+                let (signed, unsigned) = if fm == Fam::A32 || reg(0).is_some_and(|r| r.w == 4) {
+                    ("int32_t", "uint32_t")
+                } else { ("int64_t", "uint64_t") };
+                if fm == Fam::A64 && signed == "int64_t" {
+                    for operand in [&a, &b] {
+                        if let Ex::Var(name) = operand { dc.a64_flag_wide_inputs.insert(name.clone()); }
+                    }
+                }
+                let cast = |ty, x| Ex::Cast(ty, Box::new(x));
+                let sign = |x| bin("<", cast(signed, x), Ex::Num(0));
+                // Perform the addition in the unsigned domain before testing
+                // flags. A cast around a signed sum would still overflow in C.
+                let result = cast(unsigned, bin("+", cast(unsigned, a.clone()), cast(unsigned, b.clone())));
+                let n = sign(result.clone());
+                let z = bin("==", result.clone(), Ex::Num(0));
+                let c = bin("<", result, cast(unsigned, a.clone()));
+                let vflag = bin("&&", bin("==", sign(a.clone()), sign(b.clone())),
+                    bin("!=", n.clone(), sign(a.clone())));
+                let flags = Flags::A64Nzcv { n, z, c, v: vflag };
+                let width = if signed == "int32_t" { 4 } else { 8 };
+                let immediate = match b {
+                    Ex::Num(n) if width == 4 => Some(n as i32 as i64),
+                    Ex::Num(n) => Some(n),
+                    _ => None,
+                };
+                let flags = if let Some(threshold) = immediate.and_then(i64::checked_neg)
+                    .filter(|n| width != 4 || i32::try_from(*n).is_ok()) {
+                    Flags::IntegerAddImmediate { left: a, threshold, width, flags: Box::new(flags) }
+                } else { flags };
+                Flags::A64Add { result: v.clone(), flags: Box::new(flags) }
+            } else if op == "-" { Flags::Cmp(a, b) } else { Flags::Op(v.clone()) };
         }
         if fm == Fam::M68k {
             if let Some((mem, _)) = parse_mem(fm, ops, dst) {
@@ -3570,6 +5285,19 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         dc.g_wr(st, R { i: first.i, w: 8 }, Ex::Cast("int64_t", Box::new(remainder)), addr);
         dc.g_wr(st, second, Ex::Cast("int64_t", Box::new(quotient)), addr);
     };
+    if fm == Fam::A32 && ops.len() >= 2 && matches!(base_mn,
+        "lsl" | "lsr" | "asr" | "ror" | "lsls" | "lsrs" | "asrs" | "rors") {
+        let kind = base_mn.trim_end_matches('s');
+        let (source, count) = if ops.len() >= 3 { (1, 2) } else { (0, 1) };
+        let value = dc.g_val(st, o(source), None);
+        let amount = dc.g_val(st, o(count), None);
+        let carry = cc_expr(CC::ae, &st.flags);
+        if let Some((result, carry)) = arm32_barrel_shift(value, kind, amount, reg(count).is_some(), carry) {
+            if base_mn.ends_with('s') { a32_logic_flags(st, result.clone(), carry); }
+            set(dc, st, 0, result);
+            return;
+        }
+    }
     match (fm, base_mn) {
         (Fam::SysZ, m) if matches!(m, "ark" | "agrk" | "srk" | "sgrk" | "alrk" | "algrk" | "slrk" | "slgrk" | "nrk" | "ngrk" | "ork" | "ogrk" | "xrk" | "xgrk") && ops.len() >= 3 => sysz_distinct_arithmetic(dc, st),
         (Fam::SysZ, "ahik" | "aghik" | "alhsik" | "alghsik") if ops.len() >= 3 => sysz_distinct_immediate(dc, st),
@@ -3872,8 +5600,52 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let value = Ex::Cast(ty, Box::new(dc.g_val(st, o(2), None)));
             dc.g_wr(st, destination, Ex::Tern(Box::new(condition), Box::new(value), Box::new(old)), addr);
         }
+        (Fam::A32, "vmov") if ops.len() == 2 && mn.contains(".f") => {
+            if let Some(value) = o(1).trim_start_matches('#').parse::<f64>().ok().filter(|v| v.is_finite()) {
+                let single = mn.contains("f32");
+                let literal = if single { format!("{:?}f", value as f32) } else { format!("{value:?}") };
+                set(dc, st, 0, Ex::Raw(literal));
+            } else if let Some(source) = reg(1) {
+                let value = dc.g_rd(st, source);
+                set(dc, st, 0, value);
+            }
+        }
+        (Fam::A32, "movt") if ops.len() >= 2 => {
+            if let Some(immediate) = parse_imm(o(1)) {
+                let old = dc.g_val(st, o(0), None);
+                let low = bin("&", old, Ex::Num(0xffff));
+                let high = Ex::Num((immediate & 0xffff) << 16);
+                set(dc, st, 0, bin("|", low, high));
+            }
+        }
         (Fam::A64, "mov" | "movz" | "fmov") | (Fam::A32, "mov" | "movw") | (Fam::Rv, "mv" | "c.mv" | "li" | "c.li") | (Fam::Mips, "move" | "li") | (Fam::Ppc, "mr" | "li" | "lis") | (Fam::M68k, "move" | "moveq") | (Fam::Sparc, "mov") | (Fam::SysZ, "lgr" | "lr" | "lghi" | "lgfi" | "lhi" | "lfi" | "larl" | "lbr" | "lhr" | "llcr" | "llhr" | "lgbr" | "lghr" | "lgfr" | "llgcr" | "llghr" | "llgfr" | "lrvr" | "lrvgr" | "iihf" | "iilf" | "iihh" | "iihl" | "iilh" | "iill") => {
+            // A full-width register copy can carry a narrower source value.
+            // Defer its width until an arithmetic use or a callee consumes it.
+            let copied = if fm == Fam::A64 && base_mn == "mov" {
+                reg(0).zip(reg(1)).filter(|(dst, src)| dst.w == 8 && src.w == 8 && src.i < 8)
+                    .map(|(_, src)| (src.i, dc.a64_input_widths.get(&src.i).copied()))
+            } else { None };
             let mut v = dc.g_val(st, o(1), None);
+            if fm == Fam::A64 && base_mn == "fmov" {
+                if let Some(width) = reg(0).map(|r| r.w).filter(|w| matches!(w, 4 | 8)) {
+                    if let Some(literal) = o(1).trim().strip_prefix('#') {
+                        if let Ok(value) = literal.parse::<f64>() {
+                            if value.is_finite() {
+                                let mut number = literal.to_owned();
+                                if !number.contains(['.', 'e', 'E']) { number.push_str(".0"); }
+                                if width == 4 { number.push('f'); }
+                                v = Ex::Raw(number);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((source, previous)) = copied {
+                match previous {
+                    Some(width) => { dc.a64_input_widths.insert(source, width); }
+                    None => { dc.a64_input_widths.remove(&source); }
+                }
+            }
             if fm == Fam::SysZ {
                 if matches!(base_mn, "iihf" | "iilf" | "iihh" | "iihl" | "iilh" | "iill") {
                     if let Some(destination) = reg(0) {
@@ -4429,13 +6201,11 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let left = dc.g_val(st, o(1), None);
             let right = dc.g_val(st, o(2), None);
             let addend = dc.g_val(st, o(3), None);
-            let stem = base_mn;
-            let subtract_addend = matches!(stem, "fmsub" | "fnmsub");
-            let negate_result = matches!(stem, "fnmadd" | "fnmsub");
-            let addend = if subtract_addend { Ex::Un("-", Box::new(addend)) } else { addend };
+            let left = if matches!(base_mn, "fmsub" | "fnmadd") { Ex::Un("-", Box::new(left)) } else { left };
+            let addend = if matches!(base_mn, "fnmadd" | "fnmsub") { Ex::Un("-", Box::new(addend)) } else { addend };
             let helper = if reg(0).is_some_and(|r| r.w == 4) { "fmaf" } else { "fma" };
             let fused = Ex::Call(Box::new(var(helper)), vec![left, right, addend]);
-            set(dc, st, 0, if negate_result { Ex::Un("-", Box::new(fused)) } else { fused });
+            set(dc, st, 0, fused);
         }
         (Fam::Ppc, "fmadd" | "fmsub" | "fnmadd" | "fnmsub" | "fmadds" | "fmsubs" | "fnmadds" | "fnmsubs") if ops.len() >= 4 => {
             let left = dc.g_val(st, o(1), None);
@@ -4539,6 +6309,23 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                         (true, 4) => "uint32_t", (true, _) => "uint64_t",
                     };
                     let target_ty = a64_float_type(dst_width);
+                    // SCVTF/UCVTF interpret the source SIMD register as
+                    // integer bits. A preceding LDR S/D does not establish a
+                    // floating memory type by itself.
+                    let source = if dc.bin.big_endian { source } else { a64_widened_low_lane(&source, src_width).unwrap_or(source) };
+                    let source = match source {
+                        Ex::Deref(address, width) if width == src_width => match *address {
+                            Ex::Cast("float *" | "double *", inner) => {
+                                let pointer = match source_ty {
+                                    "int32_t" => "int32_t *", "int64_t" => "int64_t *",
+                                    "uint32_t" => "uint32_t *", _ => "uint64_t *",
+                                };
+                                Ex::Deref(Box::new(Ex::Cast(pointer, inner)), width)
+                            }
+                            other => Ex::Deref(Box::new(other), width),
+                        },
+                        other => other,
+                    };
                     let integer_source = Ex::Cast(source_ty, Box::new(source));
                     let value = Ex::Cast(target_ty, Box::new(integer_source.clone()));
                     if let Some(fbits) = ops.get(2).and_then(|op| parse_imm(op)) {
@@ -4629,6 +6416,40 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 );
                 st.flags = Flags::A64Nzcv { n: choose(n, 3), z: choose(z, 2), c: choose(c, 1), v: choose(v, 0) };
             }
+        }
+        (Fam::A64, "adc" | "adcs" | "sbc" | "sbcs" | "ngc" | "ngcs")
+            if ops.len() >= if matches!(base_mn, "ngc" | "ngcs") { 2 } else { 3 } => {
+            let width = reg(0).map(|r| r.w).unwrap_or(8);
+            let (ut, it) = if width == 4 { ("uint32_t", "int32_t") } else { ("uint64_t", "int64_t") };
+            let subtract = matches!(base_mn, "sbc" | "sbcs" | "ngc" | "ngcs");
+            let negate = matches!(base_mn, "ngc" | "ngcs");
+            let cast = |x| Ex::Cast(ut, Box::new(x));
+            let a = if negate { Ex::Num(0) } else { dc.g_val(st, o(1), None) };
+            let b = dc.g_val(st, o(if negate { 1 } else { 2 }), None);
+            if width == 8 {
+                for operand in [&a, &b] {
+                    if let Ex::Var(name) = operand { dc.a64_flag_wide_inputs.insert(name.clone()); }
+                }
+            }
+            let a = cast(a);
+            let b = cast(b);
+            let carry = cc_expr(if subtract { CC::b } else { CC::ae }, &st.flags);
+            let carry = cast(carry);
+            let intermediate = cast(bin(if subtract { "-" } else { "+" }, a.clone(), b.clone()));
+            let result = cast(bin(if subtract { "-" } else { "+" }, intermediate.clone(), carry.clone()));
+            if matches!(base_mn, "adcs" | "sbcs" | "ngcs") {
+                let negative = |x| bin("<", Ex::Cast(it, Box::new(x)), Ex::Num(0));
+                let c = if subtract {
+                    bin("&&", bin(">=", a.clone(), b.clone()), bin(">=", intermediate, carry))
+                } else {
+                    bin("||", bin("<", intermediate.clone(), a.clone()), bin("<", result.clone(), intermediate))
+                };
+                let n = negative(result.clone());
+                let same = bin(if subtract { "!=" } else { "==" }, negative(a.clone()), negative(b));
+                let v = bin("&&", same, bin("!=", n.clone(), negative(a)));
+                st.flags = Flags::A64Nzcv { n, z: bin("==", result.clone(), Ex::Num(0)), c, v };
+            }
+            set(dc, st, 0, result);
         }
         (Fam::A64, "fcsel") if ops.len() >= 4 => {
             let c = ops.last().and_then(|s| cc_of(s)).unwrap_or(CC::e);
@@ -4722,9 +6543,11 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 let r = immr as u32;
                 let s = imms as u32;
                 let diff = (s + bits - r) % bits;
-                let wmask = width_mask(s + 1).rotate_right(r) & full;
+                let mask = width_mask(s + 1);
+                let wmask = if bits == 32 { u64::from((mask as u32).rotate_right(r)) }
+                    else { mask.rotate_right(r) };
                 let tmask = width_mask(diff + 1);
-                let src = bin("&", src, Ex::Num(full as i64));
+                let src = Ex::Cast(if bits == 32 { "uint32_t" } else { "uint64_t" }, Box::new(src));
                 let rotated = if r == 0 { src.clone() } else {
                     bin("|", bin(">>", src.clone(), Ex::Num(r as i64)), bin("<<", src, Ex::Num((bits - r) as i64)))
                 };
@@ -4772,9 +6595,11 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 let r = immr as u32;
                 let s = imms as u32;
                 let diff = (s + bits - r) % bits;
-                let wmask = width_mask(s + 1).rotate_right(r) & full;
+                let mask = width_mask(s + 1);
+                let wmask = if bits == 32 { u64::from((mask as u32).rotate_right(r)) }
+                    else { mask.rotate_right(r) };
                 let tmask = width_mask(diff + 1);
-                let src = bin("&", src, Ex::Num(full as i64));
+                let src = Ex::Cast(if bits == 32 { "uint32_t" } else { "uint64_t" }, Box::new(src));
                 let rotated = if r == 0 { src.clone() } else {
                     bin("|", bin(">>", src.clone(), Ex::Num(r as i64)), bin("<<", src, Ex::Num((bits - r) as i64)))
                 };
@@ -4793,27 +6618,40 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             if shift == 0 {
                 set(dc, st, 0, right);
             } else if shift < width {
-                set(dc, st, 0, bin("|", bin("<<", left, Ex::Num((width - shift) as i64)), bin(">>", right, Ex::Num(shift as i64))));
+                let ty = if width == 32 { "uint32_t" } else { "uint64_t" };
+                let left = Ex::Cast(ty, Box::new(left));
+                let right = Ex::Cast(ty, Box::new(right));
+                let result = bin("|", bin("<<", left, Ex::Num((width - shift) as i64)),
+                    bin(">>", right, Ex::Num(shift as i64)));
+                set(dc, st, 0, Ex::Cast(ty, Box::new(result)));
             } else {
                 st.stmts.push((addr, Stmt::Comment(format!("{mn} {}", ops.join(", ")))));
             }
         }
-        (Fam::A64, "ror") if ops.len() >= 3 => {
+        (Fam::A64, "ror" | "rorv") if ops.len() >= 3 => {
             let value = dc.g_val(st, o(1), None);
-            let shift = parse_imm(o(2)).unwrap_or(0).clamp(0, 63) as u32;
             let width = reg(0).map(|r| if r.w <= 4 { 32 } else { 64 }).unwrap_or(64);
-            if shift == 0 || shift >= width {
-                set(dc, st, 0, value);
-            } else {
-                set(dc, st, 0, bin("|", bin(">>", value.clone(), Ex::Num(shift as i64)), bin("<<", value, Ex::Num((width - shift) as i64))));
-            }
+            let amount = match parse_imm(o(2)) {
+                Some(shift) => Ex::Num(shift & (width as i64 - 1)),
+                None => dc.g_val(st, o(2), None),
+            };
+            set(dc, st, 0, rotate_bits(value, amount, width, false));
         }
         (Fam::A64, "fmla" | "fmls") if ops.len() >= 3 => {
-            let a = dc.g_val(st, o(1), None);
-            let b = dc.g_val(st, o(2), None);
-            let c = dc.g_val(st, o(0), None);
-            let product = bin("*", b, c);
-            set(dc, st, 0, if base_mn == "fmla" { bin("+", a, product) } else { bin("-", a, product) });
+            let accumulator = dc.g_val(st, o(0), None);
+            let left = dc.g_val(st, o(1), None);
+            let right = if let Some((source, element, lane)) = a64_lane_selector(o(2)) {
+                if lane == 0 {
+                    let scalar = format!("{element}{}", source.trim_start_matches('v'));
+                    dc.g_val(st, &scalar, None)
+                } else {
+                    Ex::Call(Box::new(var(&format!("__a64_extract_{element}"))),
+                        vec![dc.g_val(st, source, None), Ex::Num(lane as i64)])
+                }
+            } else { dc.g_val(st, o(2), None) };
+            let left = if base_mn == "fmls" { Ex::Un("-", Box::new(left)) } else { left };
+            let helper = if reg(0).is_some_and(|r| r.w == 4) { "fmaf" } else { "fma" };
+            set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![left, right, accumulator]));
         }
         (Fam::A64, "movk") => {
             let old = reg(0).map(|r| dc.g_rd_raw(st, r)).unwrap_or(Ex::Num(0));
@@ -4860,6 +6698,9 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 "c.sext.w" => Ex::Cast("int32_t", Box::new(value)),
                 _ => unreachable!("compressed extension mnemonics were matched above"),
             };
+            let result = if base_mn == "c.sext.w" && dc.bin.bitness() == 64 {
+                rv_sign_extend_word(result)
+            } else { result };
             set(dc, st, 0, result);
         }
         (Fam::A32, "rbit") if ops.len() >= 2 => {
@@ -4868,12 +6709,19 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::A64, "adrp" | "adr") | (Fam::A32, "adr") => {
             if let Some(n) = parse_imm(o(1)) {
-                set(dc, st, 0, Ex::Num(n));
+                let value = if is_named_addr(dc, n as u64) { dc.global_addr(n as u64) } else { Ex::Num(n) };
+                set(dc, st, 0, value);
             }
         }
         (Fam::Rv, "auipc") => {
             if let Some(n) = parse_imm(o(1)) {
-                set(dc, st, 0, Ex::Num(((n << 12) as i64).wrapping_add(addr as i64)));
+                let upper = ((n as u32 & 0x000f_ffff) << 12) as i32 as i64;
+                let value = if dc.bin.arch == Arch::RiscV32 {
+                    (addr as u32).wrapping_add(upper as u32) as i64
+                } else {
+                    (addr as i64).wrapping_add(upper)
+                };
+                set(dc, st, 0, Ex::Num(value));
             }
         }
         (Fam::Rv, "rdcycle" | "rdtime" | "rdinstret" | "rdcycleh" | "rdtimeh" | "rdinstreth") if !ops.is_empty() => {
@@ -4914,7 +6762,11 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::Rv | Fam::Mips, "lui") | (Fam::Rv, "c.lui") => {
             if let Some(n) = parse_imm(o(1)) {
-                set(dc, st, 0, Ex::Num(if fm == Fam::Rv { n << 12 } else { n << 16 }));
+                let value = if fm == Fam::Rv {
+                    let upper = (n as u32 & 0x000f_ffff) << 12;
+                    if dc.bin.arch == Arch::RiscV32 { upper as i64 } else { upper as i32 as i64 }
+                } else { n << 16 };
+                set(dc, st, 0, Ex::Num(value));
             }
         }
         // ---------------------------------------------------------- arithmetic
@@ -4989,6 +6841,24 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             st.flags = Flags::SparcLogical { result: result.clone(), width };
             set(dc, st, 0, result);
         }
+        (Fam::A32, "add") if ops.len() == 2 && reg(1).is_some_and(|r| r.i == 15) => {
+            let pc = if dc.bin.arch_at(addr) == Arch::Thumb { (addr + 4) as u32 } else { (addr + 8) as u32 };
+            let value = dc.g_val(st, o(0), None);
+            let result = match value {
+                Ex::Num(n) => Ex::Num(i64::from(pc.wrapping_add(n as u32))),
+                other => bin("+", other, Ex::Num(i64::from(pc))),
+            };
+            set(dc, st, 0, result);
+        }
+        (Fam::A32, "add") if ops.len() == 3 && reg(1).is_some_and(|r| r.i == 15) && reg(2).is_some() => {
+            let pc = if dc.bin.arch_at(addr) == Arch::Thumb { (addr + 4) as u32 } else { (addr + 8) as u32 };
+            let value = dc.g_val(st, o(2), None);
+            let result = match value {
+                Ex::Num(n) => Ex::Num(i64::from(pc.wrapping_add(n as u32))),
+                other => bin("+", Ex::Num(i64::from(pc)), other),
+            };
+            set(dc, st, 0, result);
+        }
         (Fam::A64 | Fam::A32, "add") | (Fam::Rv, "add" | "addi" | "c.add" | "c.addi") | (Fam::Mips, "add" | "addu" | "addi" | "addiu" | "daddu" | "daddiu") | (Fam::Ppc, "add" | "addi" | "addis" | "addic" | "addic.") | (Fam::M68k, "add" | "adda" | "addq") | (Fam::Sparc, "add") | (Fam::SysZ, "ar" | "agr" | "agfr" | "ahi" | "aghi") => {
             if fm == Fam::SysZ {
                 sysz_signed_arith(dc, st, false);
@@ -5003,19 +6873,22 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::Ppc, "add.") => arith(dc, st, "+", true),
         (Fam::Rv, "sh1add" | "sh2add" | "sh3add" | "sh1add.uw" | "sh2add.uw" | "sh3add.uw") if ops.len() >= 3 => {
-            let base = dc.g_val(st, o(1), None);
-            let index = dc.g_val(st, o(2), None);
+            let index = dc.g_val(st, o(1), None);
+            let base = dc.g_val(st, o(2), None);
             let shift = if base_mn.starts_with("sh1") { 1 } else if base_mn.starts_with("sh2") { 2 } else { 3 };
-            let base = if base_mn.ends_with(".uw") { bin("&", base, Ex::Num(0xffff_ffff)) } else { base };
+            let index = if base_mn.ends_with(".uw") { Ex::Cast("uint32_t", Box::new(index)) } else { index };
+            let ty = if dc.bin.bitness() == 64 { "uint64_t" } else { "uint32_t" };
+            let index = Ex::Cast(ty, Box::new(index));
             set(dc, st, 0, bin("+", base, bin("<<", index, Ex::Num(shift))));
         }
         (Fam::Rv, "slli.uw") if ops.len() >= 3 => {
             let value = dc.g_val(st, o(1), None);
             let amount = dc.g_val(st, o(2), None);
-            set(dc, st, 0, bin("<<", bin("&", value, Ex::Num(0xffff_ffff)), amount));
+            let value = Ex::Cast("uint64_t", Box::new(Ex::Cast("uint32_t", Box::new(value))));
+            set(dc, st, 0, bin("<<", value, amount));
         }
         (Fam::Rv, "add.uw" | "sub.uw") if ops.len() >= 3 => {
-            let left = bin("&", dc.g_val(st, o(1), None), Ex::Num(0xffff_ffff));
+            let left = Ex::Cast("uint32_t", Box::new(dc.g_val(st, o(1), None)));
             let right = dc.g_val(st, o(2), None);
             let op = if base_mn == "add.uw" { "+" } else { "-" };
             set(dc, st, 0, bin(op, left, right));
@@ -5108,18 +6981,19 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         (Fam::Rv, "mulh" | "mulhu" | "mulhsu") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
-            let helper = match base_mn {
-                "mulhu" => "__riscv_mulhu",
-                "mulhsu" => "__riscv_mulhsu",
-                _ => "__riscv_mulh",
-            };
-            set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![a, b]));
+            let result = multiply_high(a, b, dc.bin.bitness(), base_mn != "mulhu", base_mn == "mulh");
+            set(dc, st, 0, result);
         }
         (Fam::Ppc, "mulhw" | "mulhwu" | "mulhd" | "mulhdu") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
-            let helper = if base_mn.ends_with('u') { "__ppc_mulhiu" } else { "__ppc_mulhi" };
-            set(dc, st, 0, Ex::Call(Box::new(var(helper)), vec![a, b]));
+            let signed = !base_mn.ends_with('u');
+            let bits = if base_mn.starts_with("mulhw") { 32 } else { 64 };
+            let high = multiply_high(a, b, bits, signed, signed);
+            let high = if signed && bits == 32 && dc.bin.bitness() == 64 {
+                Ex::Cast("int64_t", Box::new(Ex::Cast("int32_t", Box::new(high))))
+            } else { high };
+            set(dc, st, 0, high);
         }
         (Fam::Ppc, "isel") if ops.len() >= 4 => {
             let yes = dc.g_val(st, o(1), None);
@@ -5222,18 +7096,25 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::A64, "madd") => {
             let (a, b, c) = (dc.g_val(st, o(1), None), dc.g_val(st, o(2), None), dc.g_val(st, o(3), None));
-            set(dc, st, 0, bin("+", bin("*", a, b), c));
+            let width = reg(0).map(|register| register.w).unwrap_or(8);
+            let ty = if width <= 4 { "uint32_t" } else { "uint64_t" };
+            let product = bin("*", Ex::Cast(ty, Box::new(a)), Ex::Cast(ty, Box::new(b)));
+            set(dc, st, 0, bin("+", product, Ex::Cast(ty, Box::new(c))));
         }
         (Fam::A64, "mneg") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
-            set(dc, st, 0, bin("-", Ex::Num(0), bin("*", a, b)));
+            let width = reg(0).map(|register| register.w).unwrap_or(8);
+            let ty = if width <= 4 { "uint32_t" } else { "uint64_t" };
+            let product = bin("*", Ex::Cast(ty, Box::new(a)), Ex::Cast(ty, Box::new(b)));
+            set(dc, st, 0, bin("-", Ex::Num(0), product));
         }
         (Fam::A64, "smaddl" | "umaddl" | "smsubl" | "umsubl") if ops.len() >= 4 => {
             let a = dc.g_val(st, o(1), None);
             let b = dc.g_val(st, o(2), None);
             let c = dc.g_val(st, o(3), None);
-            let product = bin("*", a, b);
+            // Accumulation wraps at 64 bits, including for signed products.
+            let product = Ex::Cast("uint64_t", Box::new(a64_wide_product(a, b, base_mn.starts_with('s'))));
             let value = if base_mn.ends_with("subl") { bin("-", c, product) } else { bin("+", product, c) };
             set(dc, st, 0, value);
         }
@@ -5251,9 +7132,26 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::A64, "msub") => {
             let (a, b, c) = (dc.g_val(st, o(1), None), dc.g_val(st, o(2), None), dc.g_val(st, o(3), None));
-            set(dc, st, 0, bin("-", c, bin("*", a, b)));
+            let width = reg(0).map(|register| register.w).unwrap_or(8);
+            let remainder = a64_unsigned_remainder(&a, &b, &c, width)
+                .or_else(|| a64_unsigned_remainder(&b, &a, &c, width));
+            set(dc, st, 0, remainder.unwrap_or_else(|| {
+                let ty = if width <= 4 { "uint32_t" } else { "uint64_t" };
+                let product = bin("*", Ex::Cast(ty, Box::new(a)), Ex::Cast(ty, Box::new(b)));
+                bin("-", Ex::Cast(ty, Box::new(c)), product)
+            }));
         }
-        (Fam::A64, "smull" | "umull") => arith(dc, st, "*", false),
+        (Fam::A64, "smull" | "umull") if ops.len() >= 3 => {
+            let a = dc.g_val(st, o(1), None);
+            let b = dc.g_val(st, o(2), None);
+            set(dc, st, 0, a64_wide_product(a, b, base_mn == "smull"));
+        }
+        (Fam::A64, "smulh" | "umulh") if ops.len() >= 3 => {
+            let signed = base_mn == "smulh";
+            let a = dc.g_val(st, o(1), None);
+            let b = dc.g_val(st, o(2), None);
+            set(dc, st, 0, multiply_high(a, b, 64, signed, signed));
+        }
         (Fam::Mips, "mult" | "multu" | "dmult" | "dmultu") if ops.len() >= 2 => {
             let a = dc.g_val(st, o(0), None);
             let b = dc.g_val(st, o(1), None);
@@ -5302,8 +7200,14 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let lsb = parse_imm(&ops[2]).unwrap_or(0).clamp(0, 31) as u32;
             let width = parse_imm(&ops[3]).unwrap_or(32).clamp(1, i64::from(32 - lsb)) as u32;
             let mask = if width == 32 { u64::from(u32::MAX) } else { (1u64 << width) - 1 };
-            let extracted = bin("&", bin(">>", src, Ex::Num(lsb as i64)), Ex::Num(mask as i64));
-            let value = if base_mn == "sbfx" { Ex::Cast("int32_t", Box::new(extracted)) } else { extracted };
+            let extracted = bin("&", bin(">>", Ex::Cast("uint32_t", Box::new(src)), Ex::Num(lsb as i64)), Ex::Num(mask as i64));
+            let value = if base_mn == "sbfx" {
+                // Move the field's sign bit to bit 31 before arithmetic shift.
+                // Casting the masked field alone would leave narrow negatives positive.
+                let shift = 32 - width;
+                let aligned = bin("<<", Ex::Cast("uint32_t", Box::new(extracted)), Ex::Num(shift as i64));
+                bin(">>", Ex::Cast("int32_t", Box::new(aligned)), Ex::Num(shift as i64))
+            } else { extracted };
             set(dc, st, 0, value);
         }
         (Fam::A32, "bfi") if ops.len() >= 4 => {
@@ -5334,33 +7238,25 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let field = if width == 32 { u64::from(u32::MAX) } else { ((1u64 << width) - 1) << lsb };
             set(dc, st, 0, bin("&", dst, Ex::Num((!(field as u32)) as i64)));
         }
-        // RISC-V defines integer division results for zero divisors and
-        // signed overflow. C '/' and '%' leave those cases undefined, so keep
-        // the architectural operation explicit in pseudocode.
+        // Guard the cases where C division would be undefined.
         (Fam::Rv, "div" | "divu" | "divw" | "divuw" | "rem" | "remu" | "remw" | "remuw") if ops.len() >= 3 => {
             let word = matches!(base_mn, "divw" | "divuw" | "remw" | "remuw");
             let unsigned = matches!(base_mn, "divu" | "divuw" | "remu" | "remuw");
             let remainder = matches!(base_mn, "rem" | "remu" | "remw" | "remuw");
-            let input_type = if unsigned { "uint32_t" } else { "int32_t" };
-            let left = dc.g_val(st, o(1), None);
-            let right = dc.g_val(st, o(2), None);
-            let args = if word {
-                (Ex::Cast(input_type, Box::new(left)), Ex::Cast(input_type, Box::new(right)))
-            } else {
-                (left, right)
+            let mut operand = |index: usize| {
+                let value = dc.g_val(st, o(index), None);
+                if matches!(value, Ex::Var(_) | Ex::Num(_)) { return value; }
+                // The guards may reference an operand several times.
+                dc.tmp += 1;
+                let name = format!("v{}", dc.tmp);
+                st.stmts.push((addr, Stmt::Assign(var(&name), value)));
+                var(&name)
             };
-            let helper = match (word, unsigned, remainder) {
-                (true, false, false) => "__riscv_divw",
-                (true, true, false) => "__riscv_divuw",
-                (true, false, true) => "__riscv_remw",
-                (true, true, true) => "__riscv_remuw",
-                (false, false, false) => "__riscv_div",
-                (false, true, false) => "__riscv_divu",
-                (false, false, true) => "__riscv_rem",
-                (false, true, true) => "__riscv_remu",
-            };
-            let result = Ex::Call(Box::new(var(helper)), vec![args.0, args.1]);
-            let result = if word { Ex::Cast("int32_t", Box::new(result)) } else { result };
+            let left = operand(1);
+            let right = operand(2);
+            let bits = if word { 32 } else { dc.bin.arch.bits() as u8 };
+            let result = rv_division_result(bits, unsigned, remainder, left, right);
+            let result = if word { rv_sign_extend_word(result) } else { result };
             set(dc, st, 0, result);
         }
         (Fam::A64 | Fam::A32, "udiv")
@@ -5372,14 +7268,29 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             };
             let (a, b) = unsigned_operands(width, dc.g_val(st, o(1), None), dc.g_val(st, o(2), None));
             let operator = if matches!(base_mn, "remu" | "remuw" | "moduw" | "modud") { "%" } else { "/" };
-            let value = Ex::Bin(operator, Box::new(a), Box::new(b));
+            let value = if matches!(fm, Fam::A64 | Fam::A32) {
+                // ARM integer division returns zero for a zero divisor.
+                tern(bin("==", b.clone(), Ex::Num(0)), Ex::Num(0), bin(operator, a, b))
+            } else {
+                Ex::Bin(operator, Box::new(a), Box::new(b))
+            };
             let value = if width == 4 && dc.bin.bitness() == 64 && matches!(fm, Fam::Rv | Fam::Ppc) {
                 Ex::Cast("int32_t", Box::new(value))
             } else { value };
             set(dc, st, 0, value);
         }
-        (Fam::A64 | Fam::A32, "sdiv")
-        | (Fam::Ppc, "divw" | "divd" | "modsw" | "modsd") => {
+        (Fam::A64 | Fam::A32, "sdiv") if ops.len() >= 3 => {
+            let width = if fm == Fam::A32 { 4 } else { reg(0).map(|r| r.w).unwrap_or(8) };
+            let ty = if width == 4 { "int32_t" } else { "int64_t" };
+            let minimum = if width == 4 { i64::from(i32::MIN) } else { i64::MIN };
+            let a = Ex::Cast(ty, Box::new(dc.g_val(st, o(1), None)));
+            let b = Ex::Cast(ty, Box::new(dc.g_val(st, o(2), None)));
+            let overflow = bin("&&", bin("==", a.clone(), Ex::Num(minimum)), bin("==", b.clone(), Ex::Num(-1)));
+            let quotient = tern(overflow, a.clone(), bin("/", a, b.clone()));
+            let value = tern(bin("==", b, Ex::Num(0)), Ex::Num(0), quotient);
+            set(dc, st, 0, value);
+        }
+        (Fam::Ppc, "divw" | "divd" | "modsw" | "modsd") => {
             let operator = if matches!(base_mn, "rem" | "remw" | "modsw" | "modsd") { "%" } else { "/" };
             arith(dc, st, operator, false)
         }
@@ -5393,10 +7304,19 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         (Fam::A64 | Fam::A32, "and") | (Fam::Rv | Fam::Mips, "and" | "andi") | (Fam::Rv, "c.and" | "c.andi") | (Fam::Ppc, "and" | "and." | "andi." | "andis.") | (Fam::M68k, "and") | (Fam::Sparc, "and") => arith(dc, st, "&", fm == Fam::M68k || fm == Fam::Ppc && matches!(base_mn, "and." | "andi." | "andis.")),
         (Fam::A64 | Fam::A32, "bic" | "bics" | "orn" | "orns" | "eon" | "eons") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
-            let b = dc.g_val(st, o(2), None);
+            let b = shifted(dc, st, 2);
             let base = base_mn.trim_end_matches('s');
             let op = if base == "bic" { "&" } else if base == "orn" { "|" } else { "^" };
-            set(dc, st, 0, bin(op, a, Ex::Un("~", Box::new(b))));
+            let value = bin(op, a, Ex::Un("~", Box::new(b)));
+            if fm == Fam::A64 && base_mn == "bics" {
+                let width = reg(0).map(|r| r.w).unwrap_or(8);
+                a64_mark_logic_inputs(dc, st, width, &[1, 2]);
+                a64_logic_flags(st, value.clone(), width);
+            } else if fm == Fam::A32 && base_mn == "bics" {
+                let (_, carry) = a32_operand(dc, st, 2);
+                a32_logic_flags(st, value.clone(), carry);
+            }
+            set(dc, st, 0, value);
         }
         (Fam::Mips, "nor") | (Fam::Ppc, "nor" | "nor." | "nand" | "eqv" | "andc" | "orc") if ops.len() >= 3 => {
             let a = dc.g_val(st, o(1), None);
@@ -5412,7 +7332,28 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             if base_mn == "nor." { st.flags = Flags::Op(value.clone()); }
             set(dc, st, 0, value);
         }
-        (Fam::A64 | Fam::A32, "ands") => arith(dc, st, "&", true),
+        (Fam::A32, "movs") if ops.len() >= 2 => {
+            let (value, carry) = if parse_imm(o(1)).is_some() {
+                a32_operand(dc, st, 1)
+            } else {
+                (dc.g_val(st, o(1), None), cc_expr(CC::ae, &st.flags))
+            };
+            a32_logic_flags(st, value.clone(), carry);
+            set(dc, st, 0, value);
+        }
+        (Fam::A64, "ands") if ops.len() >= 3 => {
+            let width = reg(0).map(|r| r.w).unwrap_or(8);
+            a64_mark_logic_inputs(dc, st, width, &[1, 2]);
+            let value = bin("&", dc.g_val(st, o(1), None), shifted(dc, st, 2));
+            a64_logic_flags(st, value.clone(), width);
+            set(dc, st, 0, value);
+        }
+        (Fam::A32, "ands") if ops.len() >= 3 => {
+            let (right, carry) = a32_operand(dc, st, 2);
+            let value = bin("&", dc.g_val(st, o(1), None), right);
+            a32_logic_flags(st, value.clone(), carry);
+            set(dc, st, 0, value);
+        }
         (Fam::SysZ, "or" | "ogr") => sysz_logical_regs(dc, st, "|"),
         (Fam::Sparc, "orn") if ops.len() >= 3 => {
             let left = dc.g_val(st, o(1), None);
@@ -5435,11 +7376,6 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             set(dc, st, 0, Ex::Un("~", Box::new(bin("^", left, right))));
         }
         (Fam::A64 | Fam::A32, "eor") | (Fam::Rv | Fam::Mips, "xor" | "xori") | (Fam::Rv, "c.xor") | (Fam::Ppc, "xor" | "xor." | "xori") | (Fam::M68k, "eor") | (Fam::Sparc, "xor") => arith(dc, st, "^", fm == Fam::M68k || fm == Fam::Ppc && base_mn == "xor."),
-        (Fam::A64 | Fam::A32, "bic") => {
-            let a = dc.g_val(st, o(1), None);
-            let b = shifted(dc, st, 2);
-            set(dc, st, 0, bin("&", a, Ex::Un("~", Box::new(b))));
-        }
         (Fam::A32, "clz") if ops.len() >= 2 => {
             let v = dc.g_val(st, o(1), None);
             set(dc, st, 0, Ex::Call(Box::new(var("clz")), vec![v]));
@@ -5602,10 +7538,18 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let (value, amount) = unsigned_operands(width, dc.g_val(st, o(value_index), None), dc.g_val(st, o(amount_index), None));
             let amount = bin("&", amount, Ex::Num(i64::from(width * 8 - 1)));
             let result = bin("<<", value, amount);
-            let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else { result };
+            let result = if word_result && dc.bin.bitness() == 64 { rv_sign_extend_word(result) } else { result };
             set(dc, st, 0, result);
         }
-        (Fam::A64, "lsl" | "lslv") | (Fam::A32, "lsl") | (Fam::Mips, "sll" | "sllv" | "dsll") | (Fam::Ppc, "slw" | "slwi" | "sld") | (Fam::M68k, "lsl" | "asl") => arith(dc, st, "<<", fm == Fam::M68k),
+        (Fam::A64, "lsl" | "lslv") if ops.len() >= 3 => {
+            let width = reg(0).map(|r| r.w).unwrap_or(8);
+            let (value, amount) = unsigned_operands(width, dc.g_val(st, o(1), None), dc.g_val(st, o(2), None));
+            let amount = if parse_imm(o(2)).is_some() { amount } else {
+                bin("&", amount, Ex::Num(i64::from(width * 8 - 1)))
+            };
+            set(dc, st, 0, bin("<<", value, amount));
+        }
+        (Fam::A32, "lsl") | (Fam::Mips, "sll" | "sllv" | "dsll") | (Fam::Ppc, "slw" | "slwi" | "sld") | (Fam::M68k, "lsl" | "asl") => arith(dc, st, "<<", fm == Fam::M68k),
         (Fam::A64, "lsr" | "lsrv") | (Fam::A32, "lsr") | (Fam::Rv, "srl" | "srli" | "srlw" | "srliw" | "c.srli") | (Fam::Mips, "srl" | "srlv" | "dsrl") | (Fam::Ppc, "srw" | "srwi" | "srd") | (Fam::M68k, "lsr") => {
             let word_result = fm == Fam::Rv && matches!(base_mn, "srlw" | "srliw");
             let (value, amount, dst) = if fm == Fam::M68k && ops.len() >= 2 {
@@ -5617,9 +7561,9 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             };
             let width = if fm == Fam::M68k { m68k_size() } else if word_result { 4 } else { reg(0).map(|register| register.w).unwrap_or(8) };
             let (value, amount) = unsigned_operands(width, value, amount);
-            let amount = if fm == Fam::Rv { bin("&", amount, Ex::Num(i64::from(width * 8 - 1))) } else { amount };
+            let amount = if matches!(fm, Fam::Rv | Fam::A64) { bin("&", amount, Ex::Num(i64::from(width * 8 - 1))) } else { amount };
             let result = bin(">>", value, amount);
-            let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else { result };
+            let result = if word_result && dc.bin.bitness() == 64 { rv_sign_extend_word(result) } else { result };
             if fm == Fam::M68k {
                 st.flags = Flags::Op(result.clone());
                 if let Some((memory, _)) = parse_mem(fm, ops, dst) {
@@ -5632,7 +7576,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let amount = dc.g_val(st, o(2), None);
             let (_, amount) = unsigned_operands(4, Ex::Num(0), amount);
             let amount = bin("&", amount, Ex::Num(31));
-            let result = Ex::Cast("int32_t", Box::new(bin(">>", value, amount)));
+            let result = rv_sign_extend_word(bin(">>", value, amount));
             set(dc, st, 0, result);
         }
         (Fam::Rv, "sra" | "srai" | "c.srai") if ops.len() >= 2 => {
@@ -5667,19 +7611,30 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             } else {
                 (dc.g_val(st, o(0), None), dc.g_val(st, o(1), None), 0)
             };
-            let result = bin(">>", Ex::Cast("int64_t", Box::new(a)), b);
+            let width = reg(0).map(|register| register.w).unwrap_or(8);
+            let signed = if width <= 4 { "int32_t" } else { "int64_t" };
+            let b = if fm == Fam::A64 { bin("&", b, Ex::Num(i64::from(width * 8 - 1))) } else { b };
+            let result = bin(">>", Ex::Cast(signed, Box::new(a)), b);
             if fm == Fam::M68k { st.flags = Flags::Op(result.clone()); }
             set(dc, st, dst, result);
         }
         (Fam::A64, "sxtw" | "sxth" | "sxtb") | (Fam::A32, "sxtb" | "sxth") | (Fam::Rv, "sext.w" | "sext.b" | "sext.h") | (Fam::Ppc, "extsw" | "extsh" | "extsb") => {
             let v = dc.g_val(st, o(1), None);
             let t = if base_mn.ends_with('b') { "int8_t" } else if base_mn.ends_with('h') { "int16_t" } else { "int32_t" };
-            set(dc, st, 0, Ex::Cast(t, Box::new(v)));
+            let value = Ex::Cast(t, Box::new(v));
+            let value = if fm == Fam::Rv && dc.bin.bitness() == 64 {
+                Ex::Cast("int64_t", Box::new(value))
+            } else { value };
+            set(dc, st, 0, value);
         }
         (Fam::A64, "uxtw" | "uxth" | "uxtb") | (Fam::A32, "uxtb" | "uxth") | (Fam::Rv, "zext.b" | "zext.h" | "zext.w") => {
             let v = dc.g_val(st, o(1), None);
             let t = if base_mn.ends_with('b') { "uint8_t" } else if base_mn.ends_with('h') { "uint16_t" } else { "uint32_t" };
-            set(dc, st, 0, Ex::Cast(t, Box::new(v)));
+            let value = Ex::Cast(t, Box::new(v));
+            let value = if fm == Fam::Rv && dc.bin.bitness() == 64 {
+                Ex::Cast("uint64_t", Box::new(value))
+            } else { value };
+            set(dc, st, 0, value);
         }
         (Fam::Rv | Fam::Mips, "slt" | "slti" | "sltu" | "sltiu") => {
             let (a, b) = (dc.g_val(st, o(1), None), dc.g_val(st, o(2), None));
@@ -5700,16 +7655,31 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::Rv, "clz" | "clzw" | "ctz" | "ctzw" | "cpop" | "cpopw") if ops.len() >= 2 => {
             let word_result = matches!(base_mn, "clzw" | "ctzw" | "cpopw");
-            let width = if word_result { 4 } else { reg(0).map(|register| register.w).unwrap_or(8) };
+            let width = if word_result { 4 } else if dc.bin.bitness() == 32 { 4 } else { 8 };
             let mut a = dc.g_val(st, o(1), None);
-            if word_result { a = Ex::Cast("uint32_t", Box::new(a)); }
+            a = Ex::Cast(if width == 4 { "uint32_t" } else { "uint64_t" }, Box::new(a));
             let helper = match base_mn {
-                "ctz" | "ctzw" => "ctz",
-                "cpop" | "cpopw" => "popcount",
-                _ => "clz",
+                "ctz" | "ctzw" => if width == 4 { "__builtin_ctz" } else { "__builtin_ctzll" },
+                "cpop" | "cpopw" => if width == 4 { "__builtin_popcount" } else { "__builtin_popcountll" },
+                _ => if width == 4 { "__builtin_clz" } else { "__builtin_clzll" },
             };
-            let result = Ex::Call(Box::new(var(helper)), vec![a]);
-            let result = if word_result && dc.bin.bitness() == 64 { Ex::Cast("int32_t", Box::new(result)) } else if width == 4 { Ex::Cast("uint32_t", Box::new(result)) } else { result };
+            // CLZ and CTZ define a zero input in Zbb, unlike the C builtins.
+            // A side-effecting operand must only be evaluated once.
+            let needs_zero = !matches!(base_mn, "cpop" | "cpopw");
+            let result = if needs_zero && !side_effect_free(&a) {
+                let helper = match (base_mn, width) {
+                    ("ctz" | "ctzw", 4) => "__riscv_ctz32",
+                    ("ctz" | "ctzw", _) => "__riscv_ctz64",
+                    (_, 4) => "__riscv_clz32",
+                    _ => "__riscv_clz64",
+                };
+                Ex::Call(Box::new(var(helper)), vec![a])
+            } else {
+                let call = Ex::Call(Box::new(var(helper)), vec![a.clone()]);
+                if needs_zero {
+                    Ex::Tern(Box::new(bin("==", a, Ex::Num(0))), Box::new(Ex::Num(width * 8)), Box::new(call))
+                } else { call }
+            };
             set(dc, st, 0, result);
         }
         (Fam::Rv, "andn" | "orn" | "xnor") if ops.len() >= 3 => {
@@ -5724,28 +7694,24 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         // RISC-V Zbs single-bit operations are common in packed flags and
         // bitmap code. Keep their mask/value flow explicit in pseudocode.
-        (Fam::Rv, "bset" | "bclr" | "binv" | "bext") if ops.len() >= 3 => {
+        (Fam::Rv, "bset" | "bclr" | "binv" | "bext" | "bseti" | "bclri" | "binvi" | "bexti") if ops.len() >= 3 => {
             let value = dc.g_val(st, o(1), None);
             let bit = dc.g_val(st, o(2), None);
-            let mask = bin("<<", Ex::Num(1), bit);
+            let wide = dc.bin.bitness() == 64;
+            let bit = bin("&", bit, Ex::Num(if wide { 63 } else { 31 }));
+            let ty = if wide { "uint64_t" } else { "uint32_t" };
+            let value = Ex::Cast(ty, Box::new(value));
+            // A cast of a numeric literal can be folded away by the renderer.
+            // Keep the unsigned literal width for shifts into the high bit.
+            let one = Ex::Raw(if wide { "1ULL" } else { "1U" }.into());
+            let mask = bin("<<", one, bit.clone());
             let result = match base_mn {
-                "bset" => bin("|", value, mask),
-                "bclr" => bin("&", value, Ex::Un("~", Box::new(mask))),
-                "binv" => bin("^", value, mask),
-                _ => bin("!=", bin("&", value, mask), Ex::Num(0)),
+                "bset" | "bseti" => bin("|", value, mask),
+                "bclr" | "bclri" => bin("&", value, Ex::Un("~", Box::new(mask))),
+                "binv" | "binvi" => bin("^", value, mask),
+                _ => bin("&", bin(">>", value, bit), Ex::Num(1)),
             };
             set(dc, st, 0, result);
-        }
-        (Fam::Rv, "sh1add" | "sh2add" | "sh3add") if ops.len() >= 3 => {
-            let left = dc.g_val(st, o(1), None);
-            let right = dc.g_val(st, o(2), None);
-            let shift = match base_mn { "sh1add" => 1, "sh2add" => 2, _ => 3 };
-            set(dc, st, 0, bin("+", bin("<<", left, Ex::Num(shift)), right));
-        }
-        (Fam::Rv, "adduw") if ops.len() >= 3 => {
-            let left = dc.g_val(st, o(1), None);
-            let right = dc.g_val(st, o(2), None);
-            set(dc, st, 0, bin("+", Ex::Cast("uint32_t", Box::new(left)), right));
         }
         (Fam::Rv, "rol" | "rolw" | "ror" | "rorw" | "rori" | "roriw") if ops.len() >= 3 => {
             let word_result = matches!(base_mn, "rolw" | "rorw" | "roriw");
@@ -5850,7 +7816,12 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let destination = m68k_value(dc, st, 1);
             st.flags = Flags::Cmp(destination, source);
         }
-        (Fam::A64 | Fam::A32, "cmp") | (Fam::Sparc, "cmp") => {
+        (Fam::A64 | Fam::A32, "cmp") => {
+            let (left, right) = (dc.g_val(st, o(0), None), shifted(dc, st, 1));
+            let width = if fm == Fam::A32 { 4 } else { reg(0).map(|r| r.w as usize).unwrap_or(8) };
+            st.flags = Flags::IntegerCmp { left, right, width };
+        }
+        (Fam::Sparc, "cmp") => {
             let (a, b) = (dc.g_val(st, o(0), None), shifted(dc, st, 1));
             st.flags = Flags::Cmp(a, b);
         }
@@ -6366,9 +8337,17 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
             let (a, b) = (dc.g_val(st, o(0), None), dc.g_val(st, o(1), None));
             st.flags = Flags::Op(bin("+", a, b));
         }
-        (Fam::A64 | Fam::A32, "tst") => {
-            let (a, b) = (dc.g_val(st, o(0), None), dc.g_val(st, o(1), None));
-            st.flags = Flags::Op(if a == b { a } else { bin("&", a, b) });
+        (Fam::A64, "tst") => {
+            let width = reg(0).map(|r| r.w).unwrap_or(8);
+            a64_mark_logic_inputs(dc, st, width, &[0, 1]);
+            let (a, b) = (dc.g_val(st, o(0), None), shifted(dc, st, 1));
+            a64_logic_flags(st, bin("&", a, b), width);
+        }
+        (Fam::A32, "tst") => {
+            let a = dc.g_val(st, o(0), None);
+            let (b, carry) = a32_operand(dc, st, 1);
+            let value = if a == b { a } else { bin("&", a, b) };
+            a32_logic_flags(st, value, carry);
         }
         (Fam::Ppc, "cmpwi" | "cmpw" | "cmplwi" | "cmplw" | "cmpdi" | "cmpd" | "cmpldi" | "cmpld") => {
             let n = ops.len();
@@ -6862,6 +8841,29 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                 }
             }
         }
+        (Fam::A64, m) if matches!(m, "ldar" | "ldarb" | "ldarh" | "ldapr" | "ldaprb" | "ldaprh" | "stlr" | "stlrb" | "stlrh") => {
+            let width = if m.ends_with('b') { 1 } else if m.ends_with('h') { 2 }
+                else if reg(0).map(|r| r.w).unwrap_or(8) <= 4 { 4 } else { 8 };
+            if let Some((memory, _)) = parse_mem(fm, ops, 1) {
+                let address = dc.g_addr(st, &memory);
+                let pointer = Ex::Cast(match width {
+                    1 => "uint8_t *", 2 => "uint16_t *", 4 => "uint32_t *", _ => "uint64_t *",
+                }, Box::new(address));
+                if m.starts_with("ld") {
+                    // Capture the load at its instruction boundary even if the
+                    // destination is overwritten or used more than once.
+                    dc.tmp += 1;
+                    let name = format!("t{}", dc.tmp);
+                    let load = Ex::Call(Box::new(var("__atomic_load_n")), vec![pointer, Ex::Num(2)]);
+                    st.stmts.push((addr, Stmt::Assign(var(&name), load)));
+                    if let Some(rd) = reg(0) { dc.g_wr(st, rd, var(&name), addr); }
+                } else {
+                    let value = reg(0).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                    let store = Ex::Call(Box::new(var("__atomic_store_n")), vec![pointer, value, Ex::Num(3)]);
+                    st.stmts.push((addr, Stmt::Expr(store)));
+                }
+            }
+        }
         (Fam::A64, m) if m.starts_with("ldr") || m.starts_with("ldur") => {
             let rd = reg(0);
             if let Some((mm, _)) = parse_mem(fm, ops, 1) {
@@ -6883,27 +8885,153 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         (Fam::A64, m) if matches!(m, "ldxr" | "ldaxr" | "ldxrb" | "ldaxrb" | "ldxrh" | "ldaxrh") => {
             let width = if m.ends_with('b') { 1 } else if m.ends_with('h') { 2 } else if reg(0).map(|r| r.w).unwrap_or(8) <= 4 { 4 } else { 8 };
-            if let Some((mm, _)) = parse_mem(fm, ops, 1) { dc.g_load(st, reg(0), &mm, width, false, addr); }
-        }
-        (Fam::A64, m) if matches!(m, "stxr" | "stlxr" | "stxrb" | "stlxrb" | "stxrh" | "stlxrh") => {
-            let width = if m.ends_with('b') { 1 } else if m.ends_with('h') { 2 } else if reg(1).map(|r| r.w).unwrap_or(8) <= 4 { 4 } else { 8 };
-            if let Some((mm, _)) = parse_mem(fm, ops, 2) {
-                let value = reg(1).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
-                dc.g_store(st, value, reg(1), &mm, width, addr);
-                if let Some(status) = reg(0) { dc.g_wr(st, status, Ex::Num(0), addr); }
+            if let Some((memory, _)) = parse_mem(fm, ops, 1) {
+                let address = dc.g_addr(st, &memory);
+                let pointer_type = match width { 1 => "uint8_t *", 2 => "uint16_t *", 4 => "uint32_t *", _ => "uint64_t *" };
+                let acquire = m.starts_with("ldax");
+                let (saved_address, loaded) = exclusive_names(addr);
+                st.stmts.push((addr, Stmt::Assign(saved_address.clone(), Ex::Cast("uintptr_t", Box::new(address)))));
+                let load = Ex::Call(Box::new(var("__atomic_load_n")), vec![
+                    Ex::Cast(pointer_type, Box::new(saved_address.clone())), Ex::Num(if acquire { 2 } else { 0 }),
+                ]);
+                st.stmts.push((addr, Stmt::Assign(loaded.clone(), load)));
+                st.a64_exclusive = Some((saved_address, loaded.clone(), width, acquire));
+                st.a64_exclusive_cleared = false;
+                if let Some(rd) = reg(0) { dc.g_wr(st, rd, loaded, addr); }
             }
         }
-        (Fam::A64, m) if m.starts_with("cas") && ops.len() >= 3 => {
-            let args = ops.iter().skip(1).enumerate().map(|(i, _)| dc.g_val(st, o(i + 1), None)).collect();
-            set(dc, st, 0, Ex::Call(Box::new(var(m)), args));
+        (Fam::A64, "clrex") => { st.a64_exclusive = None; st.a64_exclusive_cleared = true; }
+        (Fam::A64, m) if matches!(m, "stxr" | "stlxr" | "stxrb" | "stlxrb" | "stxrh" | "stlxrh") => {
+            let width = if m.ends_with('b') { 1 } else if m.ends_with('h') { 2 } else if reg(1).map(|r| r.w).unwrap_or(8) <= 4 { 4 } else { 8 };
+            if let Some((memory, _)) = parse_mem(fm, ops, 2) {
+                let address = dc.g_addr(st, &memory);
+                let value = reg(1).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                let pointer_type = match width { 1 => "uint8_t *", 2 => "uint16_t *", 4 => "uint32_t *", _ => "uint64_t *" };
+                let scalar_type = match width { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                let reservation = st.a64_exclusive.take().filter(|(_, _, size, _)| *size == width);
+                let status = if st.a64_exclusive_cleared {
+                    Ex::Num(1)
+                } else if let Some((saved_address, loaded, _, acquire)) = reservation {
+                    // A compare-exchange models a locally paired reservation.
+                    // It cannot detect an intervening write of the same value.
+                    dc.tmp += 1;
+                    let expected = var(&format!("t{}", dc.tmp));
+                    st.stmts.push((addr, Stmt::Assign(expected.clone(), Ex::Cast(scalar_type, Box::new(loaded)))));
+                    let release = m.starts_with("stlx");
+                    let order = match (acquire, release) { (true, true) => 4, (true, false) => 2, (false, true) => 3, _ => 0 };
+                    let compare = Ex::Call(Box::new(var("__atomic_compare_exchange_n")), vec![
+                        Ex::Cast(pointer_type, Box::new(address.clone())),
+                        Ex::Cast(pointer_type, Box::new(Ex::Un("&", Box::new(expected)))),
+                        value, Ex::Num(0), Ex::Num(order), Ex::Num(if acquire { 2 } else { 0 }),
+                    ]);
+                    let same_address = bin("==", Ex::Cast("uintptr_t", Box::new(address)), saved_address);
+                    Ex::Un("!", Box::new(bin("&&", same_address, compare)))
+                } else {
+                    // A reservation originating in another block is unknown.
+                    // Keep the conditional store explicit instead of assuming success.
+                    Ex::Call(Box::new(var("__aarch64_store_exclusive")), vec![
+                        Ex::Cast(pointer_type, Box::new(address)), value, Ex::Num(if m.starts_with("stlx") { 3 } else { 0 }),
+                    ])
+                };
+                st.a64_exclusive_cleared = true;
+                dc.tmp += 1;
+                let result = var(&format!("t{}", dc.tmp));
+                st.stmts.push((addr, Stmt::Assign(result.clone(), status)));
+                if let Some(rd) = reg(0) { dc.g_wr(st, rd, result, addr); }
+            }
         }
-        (Fam::A64, m) if matches!(m, "swp" | "swpa" | "swpl" | "swpal" | "swpb" | "swph" | "swpab" | "swpah" | "swplb" | "swplh" | "swpalb" | "swpalh") && ops.len() >= 3 => {
-            let args = ops.iter().skip(1).enumerate().map(|(i, _)| dc.g_val(st, o(i + 1), None)).collect();
-            set(dc, st, 0, Ex::Call(Box::new(var(m)), args));
+        (Fam::A64, m) if matches!(m, "casp" | "caspa" | "caspl" | "caspal") && ops.len() >= 5 => {
+            if let Some((memory, _)) = parse_mem(fm, ops, 4) {
+                let width = if reg(0).map(|r| r.w).unwrap_or(8) <= 4 { 4 } else { 8 };
+                let (half, wide, pointer_type) = if width == 4 {
+                    ("uint32_t", "uint64_t", "uint64_t *")
+                } else { ("uint64_t", "unsigned __int128", "unsigned __int128 *") };
+                let big_endian = dc.bin.big_endian;
+                let pack = |first: Ex, second: Ex| {
+                    let first = Ex::Cast(wide, Box::new(Ex::Cast(half, Box::new(first))));
+                    let second = Ex::Cast(wide, Box::new(Ex::Cast(half, Box::new(second))));
+                    let (low, high) = if big_endian { (second, first) } else { (first, second) };
+                    bin("|", low, bin("<<", high, Ex::Num(i64::from(width) * 8)))
+                };
+                let a = reg(0).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                let b = reg(1).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                let c = reg(2).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                let d = reg(3).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                let expected_value = pack(a, b);
+                let desired_value = pack(c, d);
+                let address = dc.g_addr(st, &memory);
+                dc.tmp += 1;
+                let expected = var(&format!("t{}", dc.tmp));
+                st.stmts.push((addr, Stmt::Assign(expected.clone(), Ex::Cast(wide, Box::new(expected_value)))));
+                let order = match m { "caspa" => 2, "caspl" => 3, "caspal" => 4, _ => 0 };
+                let failure_order = if order == 2 || order == 4 { 2 } else { 0 };
+                let compare = Ex::Call(Box::new(var("__atomic_compare_exchange_n")), vec![
+                    Ex::Cast(pointer_type, Box::new(address)),
+                    Ex::Cast(pointer_type, Box::new(Ex::Un("&", Box::new(expected.clone())))),
+                    desired_value, Ex::Num(0), Ex::Num(order), Ex::Num(failure_order),
+                ]);
+                st.stmts.push((addr, Stmt::Expr(compare)));
+                let high = bin(">>", expected.clone(), Ex::Num(i64::from(width) * 8));
+                let low = Ex::Cast(half, Box::new(expected));
+                let high = Ex::Cast(half, Box::new(high));
+                let (first, second) = if dc.bin.big_endian { (high, low) } else { (low, high) };
+                if let Some(rd) = reg(0) { dc.g_wr(st, rd, first, addr); }
+                if let Some(rd) = reg(1) { dc.g_wr(st, rd, second, addr); }
+            }
         }
-        (Fam::A64, m) if matches!(m, "ldadd" | "ldadda" | "ldaddl" | "ldaddal" | "ldset" | "ldseta" | "ldsetl" | "ldsetal" | "ldclr" | "ldclra" | "ldclrl" | "ldclral" | "ldeor" | "ldeora" | "ldeorl" | "ldeoral") && ops.len() >= 3 => {
-            let args = ops.iter().skip(1).enumerate().map(|(i, _)| dc.g_val(st, o(i + 1), None)).collect();
-            set(dc, st, 0, Ex::Call(Box::new(var(m)), args));
+        (Fam::A64, m) if a64_lse_operation(m).is_some() && ops.len() >= if m.starts_with("st") { 2 } else { 3 } => {
+            let (operation, order, narrow) = a64_lse_operation(m).unwrap();
+            let store_alias = m.starts_with("st");
+            let width = narrow.unwrap_or_else(|| if reg(0).map(|r| r.w).unwrap_or(8) <= 4 { 4 } else { 8 });
+            if let Some((memory, _)) = parse_mem(fm, ops, if store_alias { 1 } else { 2 }) {
+                let address = dc.g_addr(st, &memory);
+                let signed = matches!(operation, "ldsmin" | "ldsmax");
+                let pointer_type = match (width, signed) {
+                    (1, true) => "int8_t *", (2, true) => "int16_t *",
+                    (4, true) => "int32_t *", (8, true) => "int64_t *",
+                    (1, false) => "uint8_t *", (2, false) => "uint16_t *",
+                    (4, false) => "uint32_t *", _ => "uint64_t *",
+                };
+                let pointer = Ex::Cast(pointer_type, Box::new(address));
+                let first = reg(0).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                if operation == "cas" {
+                    let desired = reg(1).map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
+                    dc.tmp += 1;
+                    let name = format!("t{}", dc.tmp);
+                    let expected = var(&name);
+                    let scalar = match width { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                    let pointer_type = match width { 1 => "uint8_t *", 2 => "uint16_t *", 4 => "uint32_t *", _ => "uint64_t *" };
+                    st.stmts.push((addr, Stmt::Assign(expected.clone(), Ex::Cast(scalar, Box::new(first)))));
+                    let failure_order = if order == 2 || order == 4 { 2 } else { 0 };
+                    let compare = Ex::Call(Box::new(var("__atomic_compare_exchange_n")), vec![
+                        pointer, Ex::Cast(pointer_type, Box::new(Ex::Un("&", Box::new(expected.clone())))), desired, Ex::Num(0),
+                        Ex::Num(order), Ex::Num(failure_order),
+                    ]);
+                    st.stmts.push((addr, Stmt::Expr(compare)));
+                    if let Some(rd) = reg(0) { dc.g_wr(st, rd, expected, addr); }
+                } else {
+                    let intrinsic = match operation {
+                        "swp" => "__atomic_exchange_n", "ldadd" => "__atomic_fetch_add",
+                        "ldset" => "__atomic_fetch_or", "ldclr" => "__atomic_fetch_and",
+                        "ldeor" => "__atomic_fetch_xor",
+                        "ldsmin" | "ldumin" => "__atomic_fetch_min",
+                        "ldsmax" | "ldumax" => "__atomic_fetch_max", _ => unreachable!(),
+                    };
+                    let operand = if operation == "ldclr" { Ex::Un("~", Box::new(first)) } else { first };
+                    dc.tmp += 1;
+                    let result = var(&format!("t{}", dc.tmp));
+                    let call = Ex::Call(Box::new(var(intrinsic)), vec![pointer, operand, Ex::Num(order)]);
+                    let call = if signed {
+                        Ex::Cast(match width { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" }, Box::new(call))
+                    } else { call };
+                    if store_alias {
+                        st.stmts.push((addr, Stmt::Expr(call)));
+                    } else {
+                        st.stmts.push((addr, Stmt::Assign(result.clone(), call)));
+                        if let Some(rd) = reg(1) { dc.g_wr(st, rd, result, addr); }
+                    }
+                }
+            }
         }
         (Fam::A32, m) if matches!(m, "ldrex" | "ldrexb" | "ldrexh" | "ldrexd" | "strex" | "strexb" | "strexh" | "strexd") => {
             let load = m.starts_with("ld");
@@ -6937,15 +9065,30 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         (Fam::A32, m) if m.starts_with("ldr") || m.starts_with("str") => {
             let r0 = reg(0);
             if let Some((mm, _)) = parse_mem(fm, ops, 1) {
-                let (size, signed) = (if m.contains('b') { 1 } else if m.contains('h') { 2 } else { 4 }, m.contains("sb") || m.contains("sh"));
+                let byte = m.starts_with("ldrb") || m.starts_with("ldrsb") || m.starts_with("strb");
+                let half = m.starts_with("ldrh") || m.starts_with("ldrsh") || m.starts_with("strh");
+                let (size, signed) = (if byte { 1 } else if half { 2 } else { 4 }, m.starts_with("ldrsb") || m.starts_with("ldrsh"));
                 if m.starts_with("ldr") {
-                    dc.g_load(st, r0, &mm, size, signed, addr);
+                    if mm.base.i == 15 && mm.idx.is_none() && !mm.pre && mm.post.is_none() {
+                        // ARM reads PC eight bytes ahead. Thumb reads an
+                        // aligned PC four bytes ahead for literal loads.
+                        let pc = if dc.bin.arch_at(addr) == Arch::Thumb {
+                            addr.wrapping_add(4) & !3
+                        } else {
+                            addr.wrapping_add(8)
+                        };
+                        let location = (pc as u32).wrapping_add(mm.disp as u32) as i64;
+                        dc.g_load_at(st, r0, Ex::Num(location), size, signed, addr);
+                    } else {
+                        dc.g_load(st, r0, &mm, size, signed, addr);
+                    }
                 } else {
                     let v = r0.map(|r| dc.g_rd(st, r)).unwrap_or(Ex::Num(0));
                     dc.g_store(st, v, r0, &mm, size, addr);
                 }
             } else if let Some(n) = parse_imm(o(1)) {
-                if let Some(r) = r0 { dc.g_wr(st, r, Ex::Deref(Box::new(Ex::Num(n)), 4), addr); }
+                if m.starts_with("ldr") { dc.g_load_at(st, r0, Ex::Num(n), 4, false, addr); }
+
             }
         }
         (Fam::Rv, m) if matches!(m, "lr.w" | "lr.d") => {
@@ -7014,7 +9157,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
                     }
                     _ => Ex::Call(Box::new(var(m)), vec![old_value.clone(), operand]),
                 };
-                dc.store(st, addr, location.clone(), replacement);
+                dc.store(st, addr, location.clone(), replacement, width);
                 set(dc, st, 0, previous);
                 dc.g_writeback(st, &memory, addr);
             }
@@ -7072,6 +9215,7 @@ fn g_data(dc: &mut Dc, st: &mut St, fm: Fam, addr: u64, mn: &str, ops: &[String]
         }
         // ---------------------------------------------------------- everything else stays visible
         _ => {
+            dc.opaque_operations.insert(addr, mn.to_string());
             let name = format!("__{}", mn.replace('.', "_"));
             let writes = reg(0).is_some() && !mn.starts_with("st") && !mn.starts_with('b') && !matches!(mn, "cmp" | "tst" | "cmn");
             if writes {

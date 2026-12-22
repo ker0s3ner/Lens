@@ -5,7 +5,7 @@
 use crate::loader::{Arch, Binary};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -13,9 +13,11 @@ pub enum Flow {
     Normal,
     Call,
     IndirectCall,
+    CondCall,
     Jump,
     IndirectJump,
     CondJump,
+    CondRet,
     Ret,
     Stop,
 }
@@ -174,6 +176,7 @@ pub enum NameKind {
 pub struct Analysis {
     pub insns: BTreeMap<u64, Insn>,
     pub functions: BTreeMap<u64, Function>,
+    function_ranges: FunctionRangeIndex,
     pub xrefs_to: HashMap<u64, Vec<Xref>>,
     pub strings: Vec<StrLit>,
     pub string_at: HashMap<u64, usize>,
@@ -200,6 +203,45 @@ pub struct Analysis {
     pub vtable_names: HashMap<u64, String>,
     /// Validated pointer tables in non-executable data, including data and code pointers.
     pub pointer_tables: HashMap<u64, Vec<u64>>,
+}
+
+/// An interval index for function blocks, including noncontiguous and shared
+/// blocks. Prefix maxima let lookup stop as soon as earlier ranges cannot
+/// contain the address.
+struct FunctionRangeIndex {
+    ranges: Vec<(u64, u64, u64)>,
+    max_end: Vec<u64>,
+}
+
+impl FunctionRangeIndex {
+    fn new(functions: &BTreeMap<u64, Function>) -> Self {
+        let mut ranges: Vec<_> = functions.iter().flat_map(|(&owner, function)| {
+            function.blocks.iter().filter(|block| block.start < block.end)
+                .map(move |block| (block.start, block.end, owner))
+        }).collect();
+        ranges.sort_unstable();
+        let mut end = 0;
+        let max_end = ranges.iter().map(|&(_, stop, _)| {
+            end = end.max(stop);
+            end
+        }).collect();
+        Self { ranges, max_end }
+    }
+
+    fn owner(&self, address: u64) -> Option<u64> {
+        let mut i = self.ranges.partition_point(|&(start, _, _)| start <= address);
+        let mut best = None;
+        while i > 0 && self.max_end[i - 1] > address {
+            i -= 1;
+            let (_, end, owner) = self.ranges[i];
+            if address < end {
+                // Prefer a preceding entry point, then the nearest entry.
+                let rank = (owner > address, owner.abs_diff(address));
+                if best.is_none_or(|(old, _)| rank < old) { best = Some((rank, owner)); }
+            }
+        }
+        best.map(|(_, owner)| owner)
+    }
 }
 
 pub struct Settings {
@@ -278,7 +320,7 @@ fn function_may_return(
         if has_terminal_call { continue; }
         let last = block.insns.last().and_then(|address| insns.get(address));
         match last.map(|insn| insn.flow) {
-            Some(Flow::Ret) => return true,
+            Some(Flow::Ret | Flow::CondRet) => return true,
             Some(Flow::Stop) => continue,
             Some(Flow::Call) if block.succs.is_empty() => {
                 let target = last.map(|insn| insn.target).unwrap_or(0);
@@ -344,7 +386,7 @@ fn resolve_x86_indirect_tail_target(
     let mut wanted = jump.op0_register().full_register();
     for &address in preceding.iter().rev().take(16) {
         let (setup, setup_info) = decode_at(bin, address)?;
-        if matches!(setup_info.flow, Flow::Call | Flow::Jump | Flow::IndirectJump | Flow::CondJump | Flow::Ret | Flow::Stop) {
+        if matches!(setup_info.flow, Flow::Call | Flow::Jump | Flow::IndirectJump | Flow::CondJump | Flow::CondRet | Flow::Ret | Flow::Stop) {
             return None;
         }
         if setup.op0_kind() != OpKind::Register || setup.op0_register().full_register() != wanted {
@@ -365,6 +407,50 @@ fn resolve_x86_indirect_tail_target(
             OpKind::Register => wanted = setup.op1_register().full_register(),
             _ => return None,
         }
+    }
+    None
+}
+
+/// Recover an ARM64 import loaded by ADRP and an unsigned-offset LDR before BLR.
+pub(crate) fn arm64_call_import(bin: &Binary, address: u64, slots: &HashMap<u64, usize>) -> Option<u64> {
+    if bin.arch != Arch::Arm64 { return None; }
+    let word = |a| -> Option<u32> { Some(u32::from_le_bytes(bin.read(a, 4).try_into().ok()?)) };
+    let call = word(address)?;
+    if call & 0xffff_fc1f != 0xd63f_0000 { return None; }
+    let target = (call >> 5) & 31;
+    let mentions = |a: u64, reg: u32| -> Option<bool> {
+        let decoded = crate::multiarch::one(bin, a)?;
+        let x = format!("x{reg}");
+        let w = format!("w{reg}");
+        Some(decoded.ops.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| s == x || s == w)
+            || decode_info(bin, a)?.flow != Flow::Normal)
+    };
+    let mut found = None;
+    for distance in 1..=8 {
+        let a = address.checked_sub(distance * 4)?;
+        let ins = word(a)?;
+        if ins & 0xffc0_0000 == 0xf940_0000 && ins & 31 == target {
+            found = Some((a, ins));
+            break;
+        }
+        if mentions(a, target)? { return None; }
+    }
+    let (load_addr, load) = found?;
+    let base = (load >> 5) & 31;
+    if base == 31 || target == 31 { return None; }
+    let offset = u64::from((load >> 10) & 0xfff) * 8;
+    for distance in 1..=8 {
+        let a = load_addr.checked_sub(distance * 4)?;
+        let ins = word(a)?;
+        if ins & 0x9f00_0000 == 0x9000_0000 && ins & 31 == base {
+            let imm = (((ins >> 5) & 0x7ffff) << 2) | ((ins >> 29) & 3);
+            let signed = ((imm as i32) << 11 >> 11) as i64;
+            let page = (a & !0xfff).wrapping_add((signed << 12) as u64);
+            let slot = page.checked_add(offset)?;
+            return slots.contains_key(&slot).then_some(slot);
+        }
+        // Stop at control flow or any instruction mentioning the base register.
+        if mentions(a, base)? { return None; }
     }
     None
 }
@@ -504,6 +590,29 @@ fn resolve_arm64_indirect_tail_target(bin: &Binary, block: &Block) -> Option<u64
         }
     }
     None
+}
+
+/// Resolve the standard unrelaxed AUIPC/JALR call sequence.
+pub(crate) fn riscv_direct_call_target(bin: &Binary, address: u64) -> Option<u64> {
+    if !matches!(bin.arch, Arch::RiscV32 | Arch::RiscV64) || bin.big_endian { return None; }
+    let high_address = address.checked_sub(4)?;
+    if !bin.is_exec(high_address) { return None; }
+    let high = u32::from_le_bytes(bin.read(high_address, 4).try_into().ok()?);
+    let low = u32::from_le_bytes(bin.read(address, 4).try_into().ok()?);
+    let base_register = (high >> 7) & 31;
+    if high & 0x7f != 0x17 || low & 0x707f != 0x67
+        || !matches!((low >> 7) & 31, 1 | 5)
+        || base_register == 0 || (low >> 15) & 31 != base_register
+    { return None; }
+    let upper = (high & 0xffff_f000) as i32 as i64;
+    let lower = (low as i32 >> 20) as i64;
+    let delta = upper.checked_add(lower)?;
+    let target = if bin.arch == Arch::RiscV32 {
+        (high_address as u32).wrapping_add(delta as u32) as u64
+    } else {
+        high_address.checked_add_signed(delta)?
+    } & !1;
+    bin.is_exec(target).then_some(target)
 }
 
 /// Resolve a RISC-V `jr`/`jalr x0` target formed by a bounded AUIPC/ADDI or
@@ -789,6 +898,15 @@ fn msvc_vftable_name(bin: &Binary, table: u64, ptr: u64) -> Option<String> {
 /// Finds the targets of a compiler-generated switch: `cmp idx, N; ja default; lea base,[table]; movsxd; add; jmp reg`
 /// (position independent, 4-byte offsets) or `jmp [table + idx*8]` (absolute pointers).
 /// ARM64 switch: `cmp w, #N; b.hi default; adrp/add table; ldrsw|ldrb|ldrh idx; add/adr base; br x`.
+/// Inclusive maximum table index for an unsigned guard branching to default.
+fn arm64_guard_max_index(branch: &str, immediate: u64) -> Option<u64> {
+    match branch {
+        "b.hi" => Some(immediate),
+        "b.hs" | "b.cs" => immediate.checked_sub(1),
+        _ => None,
+    }
+}
+
 fn arm64_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u64) -> Vec<u64> {
     use std::collections::HashMap as M;
     let num = |t: &str| -> Option<u64> {
@@ -809,7 +927,6 @@ fn arm64_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
     let mut base: Option<u64> = None;
     let mut bound: Option<u64> = None;
     let mut shift = 2u32;
-    let mut after_cmp_branch = false;
     let mut cmp_imm: Option<u64> = None;
     for a in back {
         let Some(i) = crate::multiarch::one(bin, a) else { continue };
@@ -845,10 +962,14 @@ fn arm64_switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fsta
                 }
             }
             "cmp" => { cmp_imm = ops.get(1).and_then(|o| num(o)); }
-            m if m.starts_with("b.") && matches!(&m[2..], "hi" | "hs" | "ls" | "lo" | "cs" | "cc") => { after_cmp_branch = true; }
+            m if m.starts_with("b.") && insns.get(&a).is_some_and(|decoded| decoded.target > at) => {
+                if bound.is_none() {
+                    bound = cmp_imm.and_then(|immediate| arm64_guard_max_index(m, immediate));
+                }
+                cmp_imm = None;
+            }
             _ => {}
         }
-        if after_cmp_branch && bound.is_none() { bound = cmp_imm; }
     }
     let Some((tbl, size)) = table else { return vec![] };
     if !bin.is_mapped(tbl) { return vec![]; }
@@ -1592,7 +1713,7 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
         return arm64_switch_targets(bin, insns, at, fstart);
     }
     if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) {
-        if bin.arch == Arch::Arm32 {
+        if bin.arch_at(at) == Arch::Arm32 {
             let targets = arm32_switch_targets(bin, insns, at, fstart);
             if !targets.is_empty() { return targets; }
         }
@@ -1721,17 +1842,142 @@ fn switch_targets(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, fstart: u6
 
 fn recovered_case_indices(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64, count: usize) -> Vec<i64> {
     let mut base = 0i64;
-    if bin.arch.is_x86() {
-        for (&addr, _) in insns.range(..at).rev().take(16) {
-            let Some((decoded, _)) = decode_at(bin, addr) else { continue };
-            if matches!(decoded.mnemonic(), Mnemonic::Sub | Mnemonic::Add) && matches!(decoded.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32to64) {
-                let immediate = decoded.immediate(1) as i64;
-                base = if decoded.mnemonic() == Mnemonic::Add { immediate.saturating_neg() } else { immediate };
-                break;
-            }
-        }
+    if bin.arch == Arch::Arm64 {
+        base = arm64_switch_case_base(bin, insns, at).unwrap_or(0);
+    } else if bin.arch.is_x86() {
+        base = x86_switch_case_base(bin, insns, at).unwrap_or(0);
     }
     (0..count).map(|index| base + index as i64).collect()
+}
+
+/// Tie an x86 selector adjustment to the actual table index and range guard.
+fn x86_switch_case_base(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64) -> Option<i64> {
+    use iced_x86::{InstructionInfoFactory, OpAccess, Register};
+    let (jump, _) = decode_at(bin, at)?;
+    let mut load_address = at;
+    let mut info = InstructionInfoFactory::new();
+    let writes = |info: &mut InstructionInfoFactory, ins: &iced_x86::Instruction, reg: Register| {
+        info.info(ins).used_registers().iter().any(|used|
+            used.register().full_register() == reg && matches!(used.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite))
+    };
+    let mut index = (jump.op0_kind() == OpKind::Memory).then(|| jump.memory_index())
+        .filter(|reg| *reg != Register::None);
+    if index.is_none() {
+        if jump.op0_kind() != OpKind::Register { return None; }
+        let target = jump.op0_register().full_register();
+        for (&address, _) in insns.range(..at).rev().take(16) {
+            let (ins, _) = decode_at(bin, address)?;
+            if !writes(&mut info, &ins, target) { continue; }
+            if matches!(ins.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
+                && ins.op0_kind() == OpKind::Register && ins.op0_register().full_register() == target
+                && ins.op1_kind() == OpKind::Memory && ins.memory_index() != Register::None {
+                index = Some(ins.memory_index());
+                load_address = address;
+                break;
+            }
+            if ins.mnemonic() == Mnemonic::Add && ins.op0_kind() == OpKind::Register
+                && ins.op0_register().full_register() == target && ins.op1_kind() == OpKind::Register
+            { continue; }
+            return None;
+        }
+    }
+    let index = index?.full_register();
+    let mut branch = false;
+    let mut guarded = false;
+    for (&address, _) in insns.range(..load_address).rev().take(20) {
+        let (ins, _) = decode_at(bin, address)?;
+        if matches!(ins.mnemonic(), Mnemonic::Ja | Mnemonic::Jae) {
+            if ins.near_branch_target() <= at { return None; }
+            branch = true;
+            continue;
+        }
+        if branch && !guarded && ins.rflags_modified() != 0 {
+            if ins.mnemonic() != Mnemonic::Cmp || ins.op0_kind() != OpKind::Register
+                || ins.op0_register().full_register() != index
+                || !matches!(ins.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32 |
+                    OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32to64)
+            { return None; }
+            guarded = true;
+            continue;
+        }
+        if !writes(&mut info, &ins, index) { continue; }
+        if guarded && ins.mnemonic() == Mnemonic::Lea && ins.op0_kind() == OpKind::Register
+            && ins.op0_register().full_register() == index && ins.op0_register().size() >= 4
+            && ins.op1_kind() == OpKind::Memory && ins.memory_base() != Register::None
+            && !ins.is_ip_rel_memory_operand() && ins.memory_index() == Register::None
+        {
+            return (ins.memory_displacement64() as i64).checked_neg();
+        }
+        if !guarded || ins.op0_kind() != OpKind::Register || ins.op0_register().full_register() != index
+            || ins.op0_register().size() < 4
+            || !matches!(ins.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
+            || !matches!(ins.op1_kind(), OpKind::Immediate8 | OpKind::Immediate32 |
+                OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32to64)
+        { return None; }
+        // Full-width immediates are returned as unsigned values for
+        // Immediate32. Interpret their bit pattern at the operand width.
+        let amount = match ins.op1_kind() {
+            OpKind::Immediate32 => i64::from(ins.immediate(1) as u32 as i32),
+            OpKind::Immediate8 => i64::from(ins.immediate(1) as u8 as i8),
+            _ => ins.immediate(1) as i64,
+        };
+        return if ins.mnemonic() == Mnemonic::Add { amount.checked_neg() } else { Some(amount) };
+    }
+    None
+}
+
+/// Recover a selector adjustment only when the indexed table load and its
+/// unsigned range check use the same register.
+fn arm64_switch_case_base(bin: &Binary, insns: &BTreeMap<u64, Insn>, at: u64) -> Option<i64> {
+    fn register(text: &str) -> Option<&str> {
+        let text = text.trim();
+        let number = text.strip_prefix('w').or_else(|| text.strip_prefix('x'))?;
+        (number.parse::<u8>().ok()? < 31).then_some(number)
+    }
+    fn immediate(text: &str) -> Option<i64> {
+        let text = text.trim().strip_prefix('#')?;
+        if let Some(hex) = text.strip_prefix("0x") { i64::from_str_radix(hex, 16).ok() }
+        else { text.parse().ok() }
+    }
+    let mut index = None;
+    let mut guarded = false;
+    let mut branch = false;
+    for (&address, instruction) in insns.range(..at).rev().take(20) {
+        let raw = crate::multiarch::one(bin, address)?;
+        let ops: Vec<_> = raw.ops.split(", ").collect();
+        let Some(index_reg) = index.as_ref() else {
+            if matches!(raw.mnemonic.as_str(), "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" | "ldr") {
+                if let Some(memory) = raw.ops.split('[').nth(1) {
+                    let fields: Vec<_> = memory.trim_end_matches(']').split(", ").collect();
+                    if fields.len() >= 2 {
+                        if let Some(number) = register(fields[1]) { index = Some(number.to_string()); }
+                    }
+                }
+            }
+            continue;
+        };
+        if raw.mnemonic == "b.hi" || raw.mnemonic == "b.hs" {
+            if instruction.target <= at { return None; }
+            branch = true;
+            continue;
+        }
+        if branch && !guarded && matches!(raw.mnemonic.as_str(), "cmp" | "cmn" | "tst" | "adds" | "subs" | "ands") {
+            if raw.mnemonic != "cmp" || ops.first().and_then(|op| register(op)) != Some(index_reg.as_str())
+                || ops.get(1).and_then(|op| immediate(op)).is_none() { return None; }
+            guarded = true;
+            continue;
+        }
+        if ops.first().and_then(|op| register(op)) != Some(index_reg.as_str()) { continue; }
+        if guarded && ops.len() == 3 && matches!(raw.mnemonic.as_str(), "add" | "sub") {
+            let amount = immediate(ops[2])?;
+            if amount > 0 && amount <= i64::from(i32::MAX) {
+                return if raw.mnemonic == "sub" { Some(amount) } else { amount.checked_neg() };
+            }
+        }
+        return None;
+    }
+    None
 }
 
 pub fn decode_info(bin: &Binary, addr: u64) -> Option<Insn> {
@@ -1861,6 +2107,29 @@ fn other_prologue(arch: Arch, b: &[u8]) -> bool {
     }
 }
 
+/// Recognize a short ARM64 leaf immediately after a return or known tail
+/// branch. Require a straight-line path to another return.
+fn arm64_leaf_after_terminator(bin: &Binary, insns: &BTreeMap<u64, Insn>, address: u64) -> bool {
+    if bin.arch != Arch::Arm64 || bin.big_endian || address < 4 || address % 4 != 0
+        || bin.is_marked_data(address) { return false; }
+    let Some(previous) = bin.read(address - 4, 4).try_into().ok().map(u32::from_le_bytes) else { return false };
+    // A known indirect tail branch also terminates a function. Restrict
+    // this case to an already analyzed instruction.
+    let tail = previous & 0xFFFF_FC1F == 0xD61F_0000 && insns.contains_key(&(address - 4));
+    if previous != 0xD65F_03C0 && !tail { return false; }
+    for index in 0..8u64 {
+        let Some(pc) = address.checked_add(index * 4) else { return false };
+        if bin.is_marked_data(pc) { return false; }
+        let Some(ins) = decode_info(bin, pc) else { return false };
+        match ins.flow {
+            Flow::Ret => return index > 0,
+            Flow::Normal if ins.len == 4 => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn looks_like_prologue(b: &[u8]) -> bool {
     b.starts_with(&[0xF3, 0x0F, 0x1E, 0xFA])
         || b.starts_with(&[0xF3, 0x0F, 0x1E, 0xFB])
@@ -1981,7 +2250,7 @@ fn pdb_scalar_data_code(ty: &str, pointer_width: u8) -> Option<u8> {
         }
         break;
     }
-    if ty.ends_with('*') {
+    if ty.ends_with('*') || ty.contains("(*") {
         return Some(pointer_width | 0x80);
     }
     let size = match ty {
@@ -1995,6 +2264,14 @@ fn pdb_scalar_data_code(ty: &str, pointer_width: u8) -> Option<u8> {
 }
 
 pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> Analysis {
+    analyze_cancellable(bin, settings, progress, &AtomicBool::new(false))
+        .expect("uncancelled analysis")
+}
+
+pub fn analyze_cancellable(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>,
+    cancelled: &AtomicBool) -> Option<Analysis> {
+    let stopped = || cancelled.load(Ordering::Relaxed);
+    if stopped() { return None; }
     let mut insns: BTreeMap<u64, Insn> = BTreeMap::new();
     let mut functions: BTreeMap<u64, Function> = BTreeMap::new();
     let supported = bin.arch != Arch::Other;
@@ -2018,7 +2295,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             push(&mut queue, *a);
         }
         for e in &bin.exports {
-            push(&mut queue, e.addr);
+            if e.forwarder.is_none() { push(&mut queue, e.addr); }
         }
         for a in &bin.func_hints {
             push(&mut queue, *a);
@@ -2040,9 +2317,21 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         }
     }
 
+    let coff_import = |t: u64| -> Option<usize> {
+        if bin.arch != Arch::Arm64 || bin.segment_of(t)?.name != ".coff.extern" {
+            return None;
+        }
+        if bin.read(t, 8) != [0x50, 0x00, 0x00, 0x58, 0x00, 0x02, 0x1f, 0xd6] {
+            return None;
+        }
+        import_slot.get(&t.checked_add(8)?).copied()
+    };
     let callee_name = |t: u64, insns_dec: &dyn Fn(u64) -> Option<Insn>| -> Option<String> {
         if let Some(n) = sym_at.get(&t) {
             return Some(n.to_string());
+        }
+        if let Some(ix) = coff_import(t) {
+            return Some(bin.imports[ix].name.clone());
         }
         if let Some(i) = insns_dec(t) {
             if i.flow == Flow::IndirectJump && i.mem != 0 {
@@ -2063,6 +2352,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     let mut round = 0;
     loop {
         while let Some(fstart) = queue.pop_front() {
+            if stopped() { return None; }
             if total > max_total {
                 break;
             }
@@ -2076,6 +2366,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             leaders.insert(fstart);
             while let Some(mut a) = work.pop() {
                 loop {
+                    if local.len() % 1024 == 0 && stopped() { return None; }
                     if local.contains(&a) || local.len() > 200_000 {
                         break;
                     }
@@ -2129,6 +2420,10 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                     }
                     match info.flow {
                         Flow::Normal => a = next,
+                        Flow::CondRet => {
+                            leaders.insert(next);
+                            a = next;
+                        }
                         Flow::Ret | Flow::Stop => break,
                         Flow::IndirectJump => {
                             if let Some(ix) = import_slot.get(&info.mem) {
@@ -2193,9 +2488,25 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                             }
                             a = next;
                         }
+                        Flow::CondCall => {
+                            if info.target != 0 && bin.is_exec(info.target) {
+                                calls.push(info.target);
+                                push(&mut queue, info.target);
+                            }
+                            a = next;
+                        }
                         Flow::IndirectCall => {
-                            if info.mem != 0 {
-                                if let Some(ix) = import_slot.get(&info.mem) {
+                            if let Some(target) = riscv_direct_call_target(bin, a) {
+                                calls.push(target);
+                                push(&mut queue, target);
+                                if callee_name(target, &dec_only).is_some_and(|name| is_noreturn_name(&name)) {
+                                    break;
+                                }
+                            }
+                            let slot = if info.mem != 0 { Some(info.mem) }
+                                else { arm64_call_import(bin, a, &import_slot) };
+                            if let Some(slot) = slot {
+                                if let Some(ix) = import_slot.get(&slot) {
                                     calls.push(bin.imports[*ix].slot);
                                     if is_noreturn_name(&bin.imports[*ix].name) {
                                         break;
@@ -2267,6 +2578,14 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                         blocks.push(done);
                         prev_end = u64::MAX;
                     }
+                    Flow::CondRet => {
+                        if local.contains(&b.end) {
+                            b.succs.push((b.end, EdgeKind::NotTaken));
+                        }
+                        let done = cur.take().unwrap();
+                        blocks.push(done);
+                        prev_end = u64::MAX;
+                    }
                     Flow::Jump => {
                         if local.contains(&i.target) {
                             b.succs.push((i.target, EdgeKind::Always));
@@ -2299,7 +2618,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 blocks.push(b);
             }
             let first = insns[&fstart];
-            let kind = if addrs.len() == 1 && first.flow == Flow::IndirectJump && import_slot.contains_key(&first.mem) {
+            let kind = if coff_import(fstart).is_some() || (addrs.len() == 1 && first.flow == Flow::IndirectJump && import_slot.contains_key(&first.mem)) {
                 FuncKind::Import
             } else {
                 FuncKind::Normal
@@ -2319,7 +2638,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                     noreturn,
                     calls,
                     has_symbol: sym_at.contains_key(&fstart),
-                    thunk_target: None,
+                    thunk_target: coff_import(fstart).map(|ix| bin.imports[ix].slot),
                 },
             );
             progress.store(functions.len() as u32, Ordering::Relaxed);
@@ -2334,14 +2653,17 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             // The very distinctive frame setups (endbr64; push rbp/mov rbp,rsp) are trusted at any
             // byte; the looser patterns only at 16-byte aligned spots.
             let mut a = s.start;
-            let step = bin.arch.fixed_width().unwrap_or(1);
+            let step = if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) { 2 } else { bin.arch.fixed_width().unwrap_or(1) };
             while a < s.end() {
+                if a % 4096 < step && stopped() { return None; }
                 let b = bin.read(a, 8);
                 let hit = if bin.arch.is_x86() {
                     let strong = b.starts_with(&[0xF3, 0x0F, 0x1E, 0xFA]) || b.starts_with(&[0x55, 0x48, 0x89, 0xE5]);
                     strong || (a % 16 == 0 && looks_like_prologue(b))
                 } else {
-                    other_prologue(bin.arch, b)
+                    let arch = bin.arch_at(a);
+                    (arch != Arch::Arm32 || a % 4 == 0) && (other_prologue(arch, b)
+                        || (!covered(&insns, a) && arm64_leaf_after_terminator(bin, &insns, a)))
                 };
                 // Mach-O can mark literal pools embedded in executable
                 // sections. Never turn a recognizable byte sequence inside
@@ -2361,7 +2683,9 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     }
 
     // ---- strings ----
-    let mut strings = find_strings(bin, settings.min_string_len.max(1));
+    if stopped() { return None; }
+    let mut strings = find_strings(bin, settings.min_string_len.max(1), cancelled);
+    if stopped() { return None; }
     // The person's string / undefine choices come first, so everything after sees them.
     for (&a, &d) in &settings.data_defs {
         if d == DEF_UNDEFINE || (d != DEF_STRING) {
@@ -2397,9 +2721,18 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             }
         }
     }
-    for (&a, i) in &insns {
+    for (index, (&a, i)) in insns.iter().enumerate() {
+        if index % 4096 == 0 && stopped() { return None; }
         match i.flow {
-            Flow::Call => xrefs_to.entry(i.target).or_default().push(Xref { from: a, kind: XrefKind::Call }),
+            Flow::Call | Flow::CondCall if i.target != 0 => xrefs_to.entry(i.target).or_default().push(Xref { from: a, kind: XrefKind::Call }),
+            Flow::IndirectCall if i.mem == 0 => {
+                if let Some(target) = riscv_direct_call_target(bin, a) {
+                    xrefs_to.entry(target).or_default().push(Xref { from: a, kind: XrefKind::Call });
+                }
+                if let Some(slot) = arm64_call_import(bin, a, &import_slot) {
+                    xrefs_to.entry(slot).or_default().push(Xref { from: a, kind: XrefKind::Call });
+                }
+            }
             Flow::Jump | Flow::CondJump => {
                 xrefs_to.entry(i.target).or_default().push(Xref { from: a, kind: XrefKind::Jump })
             }
@@ -2407,7 +2740,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         }
         if i.mem != 0 {
             let import_flow = import_slot.contains_key(&i.mem);
-            let k = if import_flow && i.flow == Flow::IndirectCall {
+            let k = if import_flow && matches!(i.flow, Flow::IndirectCall | Flow::CondCall) {
                 XrefKind::Call
             } else if import_flow && i.flow == Flow::IndirectJump {
                 XrefKind::Jump
@@ -2437,6 +2770,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         let data = bin.segment_bytes(s);
         let mut off = 0usize;
         while off <= data.len().saturating_sub(w) {
+            if off % 4096 == 0 && stopped() { return None; }
             let Some(from) = s.start.checked_add(off as u64) else { off += 1; continue };
             let v = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if v != 0 && bin.is_mapped(v) {
@@ -2468,6 +2802,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             entries.clear();
         };
         for off in (0..=data.len().saturating_sub(w)).step_by(w) {
+            if off % 4096 == 0 && stopped() { return None; }
             let v = data.get(off..off + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
             if v != 0 && bin.is_mapped(v) {
                 if run.is_empty() { run_start = off; }
@@ -2506,6 +2841,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
                 entries.clear();
             };
             for pos in (residue..=last).step_by(w) {
+                if pos % 4096 < w && stopped() { return None; }
                 let value = data.get(pos..pos + w).and_then(|bytes| bin.read_ptr_bytes(bytes)).unwrap_or(0);
                 if value != 0 && bin.is_mapped(value) {
                     if run_start.is_none() { run_start = Some(pos); }
@@ -2591,6 +2927,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     let import_starts: HashSet<u64> = functions.values().filter(|f| f.kind == FuncKind::Import).map(|f| f.start).collect();
     let mut tail_calls: Vec<(u64, u64)> = vec![];
     for f in functions.values_mut() {
+        if stopped() { return None; }
         let mut ordered: Vec<u64> = f.blocks.iter().flat_map(|b| b.insns.iter().copied()).collect();
         ordered.sort_unstable();
         let Some(&last_addr) = ordered.last() else { continue };
@@ -2786,7 +3123,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         let name = if let Some(n) = sym_at.get(a) {
             display_symbol(n)
         } else if f.kind == FuncKind::Import {
-            let ix = import_slot[&insns[a].mem];
+            let ix = coff_import(*a).unwrap_or_else(|| import_slot[&insns[a].mem]);
             bin.imports[ix].name.clone()
         } else if f.insn_count == 1 && insns[a].flow == Flow::Ret {
             nullsub += 1;
@@ -2852,6 +3189,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         names.insert(*t, (format!("{pre}_{:X}", t), NameKind::Data));
     }
 
+    let function_ranges = FunctionRangeIndex::new(&functions);
     let mut callers: HashMap<u64, Vec<u64>> = HashMap::new();
     for function in functions.values() {
         for &target in &function.calls {
@@ -2867,11 +3205,8 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
             continue;
         }
         for reference in refs.iter().filter(|reference| reference.kind == XrefKind::Jump) {
-            let Some((&source, function)) = functions.range(..=reference.from).next_back() else { continue };
-            if source != target
-                && reference.from < function.end
-                && function.blocks.iter().any(|block| reference.from >= block.start && reference.from < block.end)
-            {
+            let Some(source) = function_ranges.owner(reference.from) else { continue };
+            if source != target {
                 callers.entry(target).or_default().push(source);
             }
         }
@@ -2882,10 +3217,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     }
     let mut switches_by_function: HashMap<u64, Vec<u64>> = HashMap::new();
     for &address in switches.keys() {
-        let Some((&owner, function)) = functions.range(..=address).next_back() else { continue };
-        if address < function.end
-            && function.blocks.iter().any(|block| address >= block.start && address < block.end)
-        {
+        if let Some(owner) = function_ranges.owner(address) {
             switches_by_function.entry(owner).or_default().push(address);
         }
     }
@@ -2896,6 +3228,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     let mut a = Analysis {
         insns,
         functions,
+        function_ranges,
         xrefs_to,
         strings,
         string_at,
@@ -2913,7 +3246,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
         vtable_names,
         pointer_tables,
     };
-    a.lines = build_lines(bin, &a);
+    a.lines = build_lines(bin, &a, cancelled)?;
     a.line_prefix.reserve(a.lines.len() + 1);
     a.line_prefix.push(0);
     for line in &a.lines {
@@ -2943,7 +3276,7 @@ pub fn analyze(bin: &Binary, settings: &Settings, progress: Arc<AtomicU32>) -> A
     if total > max_total {
         a.stats.push_str(" — very large program: analysis stopped early, so some code shows as unexplored (press P on it to make a function)");
     }
-    a
+    if stopped() { None } else { Some(a) }
 }
 
 fn covered(insns: &BTreeMap<u64, Insn>, a: u64) -> bool {
@@ -2956,7 +3289,7 @@ fn covered(insns: &BTreeMap<u64, Insn>, a: u64) -> bool {
     false
 }
 
-fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
+fn find_strings(bin: &Binary, min_len: usize, cancelled: &AtomicBool) -> Vec<StrLit> {
     const MAX_STRING_BYTES: usize = 1 << 20;
     let mut out = vec![];
     let printable = |ch: char| !ch.is_control() || matches!(ch, '\t' | '\n' | '\r');
@@ -2967,11 +3300,13 @@ fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
         // lossy, apparently printable string.
         let mut i = 0;
         while i < d.len() {
+            if cancelled.load(Ordering::Relaxed) { return out; }
             let st = i;
             let mut chars = 0usize;
             let mut text = String::new();
             let mut too_long = false;
             while i < d.len() && d[i] != 0 {
+                if i % 4096 < 4 && cancelled.load(Ordering::Relaxed) { return out; }
                 let width = match d[i] {
                     0x00..=0x7f => 1,
                     0xc2..=0xdf => 2,
@@ -2997,6 +3332,7 @@ fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
         // NUL-terminated UTF-16 strings in the target's byte order.
         let mut i = 0;
         while i + 1 < d.len() {
+            if cancelled.load(Ordering::Relaxed) { return out; }
             let unit_at = |offset: usize| -> u16 {
                 if bin.big_endian {
                     u16::from_be_bytes([d[offset], d[offset + 1]])
@@ -3010,6 +3346,7 @@ fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
                 let mut units = Vec::new();
                 let mut too_long = false;
                 while i + 1 < d.len() {
+                    if i % 4096 < 2 && cancelled.load(Ordering::Relaxed) { return out; }
                     let unit = unit_at(i);
                     if unit == 0 { break; }
                     too_long |= i.saturating_add(2).saturating_sub(st) > MAX_STRING_BYTES;
@@ -3034,7 +3371,7 @@ fn find_strings(bin: &Binary, min_len: usize) -> Vec<StrLit> {
     out
 }
 
-fn build_lines(bin: &Binary, a: &Analysis) -> Vec<Line> {
+fn build_lines(bin: &Binary, a: &Analysis, cancelled: &AtomicBool) -> Option<Vec<Line>> {
     let mut lines = Vec::new();
     let ptr = (bin.bitness() / 8) as u64;
     // Addresses where something starts; unexplored byte rows stop there.
@@ -3051,10 +3388,15 @@ fn build_lines(bin: &Binary, a: &Analysis) -> Vec<Line> {
         func_end_at.insert(f.end, f.start);
     }
     for s in &bin.segments {
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        let backing = bin.segment_bytes(s);
+        let mut iterations = 0usize;
         lines.push(Line { addr: s.start, kind: LineKind::Segment, len: 0 });
         let mut addr = s.start;
         let end = s.end();
         while addr < end {
+            iterations = iterations.wrapping_add(1);
+            if iterations % 1024 == 0 && cancelled.load(Ordering::Relaxed) { return None; }
             if let Some(i) = a.insns.get(&addr) {
                 if a.functions.contains_key(&addr) {
                     lines.push(Line { addr, kind: LineKind::FuncSep, len: 0 });
@@ -3094,12 +3436,29 @@ fn build_lines(bin: &Binary, a: &Analysis) -> Vec<Line> {
             let next_addr = addr.saturating_add(1);
             let next = stops.range(next_addr..).next().copied().unwrap_or(end).min(end);
             let next_insn = a.insns.range(next_addr..).next().map(|(k, _)| *k).unwrap_or(end).min(next);
-            let run_end = next_insn;
-            let data = bin.read(addr, (run_end - addr) as usize);
-            let all_zero = data.iter().all(|b| *b == 0);
-            if run_end - addr >= 64 && all_zero {
-                lines.push(Line { addr, kind: LineKind::Zeros, len: (run_end - addr).min(u32::MAX as u64) as u32 });
-                addr = run_end;
+            // Keep file-backed bytes separate from the virtual zero-fill tail.
+            // A nonzero byte in the former must not expand the latter into
+            // billions of individual listing rows.
+            let backing_end = s.start.saturating_add(backing.len() as u64);
+            let run_end = if addr < backing_end { next_insn.min(backing_end) } else { next_insn };
+            // Inspect the entire file-backed portion in cancellable chunks.
+            // The remainder of a segment is implicit zero-fill.
+            let start_offset = usize::try_from(addr - s.start).unwrap_or(usize::MAX).min(backing.len());
+            let end_offset = usize::try_from(run_end - s.start).unwrap_or(usize::MAX).min(backing.len());
+            let mut all_zero = run_end - addr >= 64;
+            if all_zero {
+                for chunk in backing[start_offset..end_offset].chunks(64 * 1024) {
+                    if cancelled.load(Ordering::Relaxed) { return None; }
+                    if chunk.iter().any(|byte| *byte != 0) { all_zero = false; break; }
+                }
+            }
+            if all_zero {
+                while addr < run_end {
+                    if cancelled.load(Ordering::Relaxed) { return None; }
+                    let n = (run_end - addr).min(u32::MAX as u64);
+                    lines.push(Line { addr, kind: LineKind::Zeros, len: n as u32 });
+                    addr += n;
+                }
                 continue;
             }
             let mut p = addr;
@@ -3113,7 +3472,7 @@ fn build_lines(bin: &Binary, a: &Analysis) -> Vec<Line> {
         }
         lines.push(Line { addr: end, kind: LineKind::Blank, len: 0 });
     }
-    lines
+    if cancelled.load(Ordering::Relaxed) { None } else { Some(lines) }
 }
 
 impl Analysis {
@@ -3143,12 +3502,7 @@ impl Analysis {
         if let Some(f) = self.functions.get(&a) {
             return Some(f);
         }
-        let (_, f) = self.functions.range(..=a).next_back()?;
-        if a < f.end && f.blocks.iter().any(|b| a >= b.start && a < b.end) {
-            return Some(f);
-        }
-        // Function chunks may be placed before the start (rare): search blocks of near functions.
-        None
+        self.function_ranges.owner(a).and_then(|owner| self.functions.get(&owner))
     }
 
     /// The listing line index best showing `addr`.
@@ -3186,8 +3540,77 @@ impl Analysis {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arm64_unsigned_switch_guards_have_distinct_endpoints() {
+        assert_eq!(arm64_guard_max_index("b.hi", 15), Some(15));
+        assert_eq!(arm64_guard_max_index("b.hs", 16), Some(15));
+        assert_eq!(arm64_guard_max_index("b.cs", 16), Some(15));
+        assert_eq!(arm64_guard_max_index("b.hs", 0), None);
+        assert_eq!(arm64_guard_max_index("b.lo", 16), None);
+    }
+    #[test]
+    fn debug_function_pointer_globals_use_pointer_width() {
+        assert_eq!(super::pdb_scalar_data_code("int (* const)(int)", 8), Some(0x88));
+        assert_eq!(super::pdb_scalar_data_code("int (*)[4]", 4), Some(0x84));
+        assert_eq!(super::pdb_scalar_data_code("int[4]", 8), None);
+    }
+
+    #[test]
+    fn function_range_index_handles_disjoint_and_overlapping_blocks() {
+        let function = |start, ranges: &[(u64, u64)]| Function {
+            start, end: ranges.iter().map(|(_, end)| *end).max().unwrap_or(start),
+            blocks: ranges.iter().map(|&(start, end)| Block {
+                start, end, insns: vec![], succs: vec![],
+            }).collect(),
+            insn_count: 0, kind: FuncKind::Normal, noreturn: false,
+            calls: vec![], has_symbol: false, thunk_target: None,
+        };
+        let functions = BTreeMap::from([
+            (0x1000, function(0x1000, &[(0x1000, 0x1010), (0x3000, 0x3010)])),
+            (0x2000, function(0x2000, &[(0x2000, 0x2010), (0x3008, 0x3018)])),
+            (0x4000, function(0x4000, &[(0x0800, 0x0810), (0x4000, 0x4010)])),
+        ]);
+        let index = FunctionRangeIndex::new(&functions);
+        assert_eq!(index.owner(0x3002), Some(0x1000));
+        assert_eq!(index.owner(0x3009), Some(0x2000));
+        assert_eq!(index.owner(0x3015), Some(0x2000));
+        assert_eq!(index.owner(0x0804), Some(0x4000));
+        assert_eq!(index.owner(0x2500), None);
+        assert_eq!(index.owner(0x3018), None);
+    }
     use super::*;
     use crate::loader::{raw_binary, RawSpec};
+
+    #[test]
+    fn listing_preserves_large_virtual_zero_fill() {
+        let mut bin = raw_binary(&RawSpec {
+            path: "virtual".into(), name: "virtual".into(), arch: Arch::Other, big: false,
+            segs: vec![(0x1000, vec![1; 80])], entry: None, format: "test".into(),
+        });
+        let settings = Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() };
+        let analysis = analyze(&bin, &settings, Arc::new(AtomicU32::new(0)));
+        bin.segments[0].size = u64::from(u32::MAX) + 200;
+        let lines = build_lines(&bin, &analysis, &AtomicBool::new(false)).unwrap();
+        let zeros: Vec<_> = lines.iter().filter(|line| line.kind == LineKind::Zeros).collect();
+        assert_eq!(zeros.len(), 2);
+        assert_eq!(zeros[0].addr, 0x1000 + 80);
+        assert_eq!(zeros[1].addr, zeros[0].addr + u64::from(zeros[0].len));
+        assert_eq!(zeros[1].addr + u64::from(zeros[1].len), bin.segments[0].end());
+        assert!(build_lines(&bin, &analysis, &AtomicBool::new(true)).is_none());
+    }
+
+    #[test]
+    fn cancelled_analysis_never_returns_partial_results() {
+        let bin = raw_binary(&RawSpec {
+            path: "cancel".into(), name: "cancel".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0x31, 0xC0, 0xC3])], entry: Some(0x1000), format: "test".into(),
+        });
+        let settings = Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() };
+        let progress = Arc::new(AtomicU32::new(0));
+        assert!(analyze_cancellable(&bin, &settings, progress.clone(), &AtomicBool::new(true)).is_none());
+        assert_eq!(progress.load(Ordering::Relaxed), 0);
+        assert!(analyze_cancellable(&bin, &settings, progress, &AtomicBool::new(false)).is_some());
+    }
 
     #[test]
     fn recognises_decorated_noreturn_symbols() {
@@ -3301,25 +3724,87 @@ mod tests {
     }
 
     #[test]
+    fn arm64_switch_base_requires_the_guarded_index() {
+        let bytes = vec![
+            0x08, 0x50, 0x00, 0x51, // sub w8, w0, #20
+            0x1f, 0x3d, 0x00, 0x71, // cmp w8, #15
+            0xe8, 0x04, 0x00, 0x54, // b.hi default
+            0x09, 0x00, 0x00, 0x90, 0x29, 0x71, 0x14, 0x91,
+            0x8a, 0x00, 0x00, 0x10,
+            0x2b, 0x69, 0x68, 0x38, // ldrb w11, [x9, x8]
+            0x4a, 0x09, 0x0b, 0x8b, 0x40, 0x01, 0x1f, 0xd6,
+        ];
+        let check = |bytes: Vec<u8>| {
+            let bin = raw_binary(&RawSpec {
+                path: "arm-switch".into(), name: "arm-switch".into(), arch: Arch::Arm64, big: false,
+                segs: vec![(0x1000, bytes)], entry: Some(0x1000), format: "test".into(),
+            });
+            let insns = (0x1000..0x1024).step_by(4).filter_map(|addr|
+                decode_info(&bin, addr).map(|insn| (addr, insn))).collect();
+            arm64_switch_case_base(&bin, &insns, 0x1020)
+        };
+        assert_eq!(check(bytes.clone()), Some(20));
+        let mut added = bytes.clone();
+        added[3] = 0x11; // add w8, w0, #20
+        assert_eq!(check(added), Some(-20));
+        let mut unrelated_guard = bytes;
+        unrelated_guard[4] = 0x1f;
+        unrelated_guard[5] = 0x3c; // cmp w0, #15
+        assert_eq!(check(unrelated_guard), None);
+    }
+
+    #[test]
     fn preserves_x86_subtracted_switch_case_base() {
         let bin = raw_binary(&RawSpec {
             path: "switch-base".into(), name: "switch-base".into(), arch: Arch::X64, big: false,
-            segs: vec![(0x1000, vec![0x83, 0xEF, 0x03, 0xC3])], entry: Some(0x1000), format: "test".into(),
+            segs: vec![(0x1000, vec![0x83, 0xEF, 0x03, 0x83, 0xFF, 0x02, 0x77, 0x7F,
+                0x83, 0xC0, 0x01, 0xFF, 0x24, 0xF8])], entry: Some(0x1000), format: "test".into(),
         });
         let mut insns = BTreeMap::new();
-        insns.insert(0x1000, decode_info(&bin, 0x1000).unwrap());
-        assert_eq!(recovered_case_indices(&bin, &insns, 0x1003, 3), vec![3, 4, 5]);
+        for addr in [0x1000, 0x1003, 0x1006, 0x1008, 0x100B] {
+            insns.insert(addr, decode_info(&bin, addr).unwrap());
+        }
+        assert_eq!(recovered_case_indices(&bin, &insns, 0x100B, 3), vec![3, 4, 5]);
     }
 
     #[test]
     fn preserves_x86_added_switch_case_base() {
         let bin = raw_binary(&RawSpec {
             path: "switch-add-base".into(), name: "switch-add-base".into(), arch: Arch::X64, big: false,
-            segs: vec![(0x1000, vec![0x83, 0xC0, 0x03, 0xC3])], entry: Some(0x1000), format: "test".into(),
+            segs: vec![(0x1000, vec![0x83, 0xC7, 0x03, 0x83, 0xFF, 0x02, 0x77, 0x7F,
+                0xFF, 0x24, 0xF8])], entry: Some(0x1000), format: "test".into(),
         });
         let mut insns = BTreeMap::new();
-        insns.insert(0x1000, decode_info(&bin, 0x1000).unwrap());
-        assert_eq!(recovered_case_indices(&bin, &insns, 0x1003, 3), vec![-3, -2, -1]);
+        for addr in [0x1000, 0x1003, 0x1006, 0x1008] {
+            insns.insert(addr, decode_info(&bin, addr).unwrap());
+        }
+        assert_eq!(recovered_case_indices(&bin, &insns, 0x1008, 3), vec![-3, -2, -1]);
+    }
+
+    #[test]
+    fn x86_switch_base_sign_extends_full_immediates() {
+        let bin = raw_binary(&RawSpec {
+            path: "switch-immediate".into(), name: "switch-immediate".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0x81, 0xC7, 0xEC, 0xFF, 0xFF, 0xFF,
+                0x83, 0xFF, 0x0F, 0x77, 0x7F, 0xFF, 0x24, 0xF8])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let insns = [0x1000, 0x1006, 0x1009, 0x100B].into_iter()
+            .map(|addr| (addr, decode_info(&bin, addr).unwrap())).collect();
+        assert_eq!(x86_switch_case_base(&bin, &insns, 0x100B), Some(20));
+    }
+
+    #[test]
+    fn x86_switch_base_accepts_lea_into_another_register() {
+        let bin = raw_binary(&RawSpec {
+            path: "switch-lea".into(), name: "switch-lea".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0x8D, 0x47, 0xEC, 0x83, 0xF8, 0x0F,
+                0x77, 0x7F, 0xFF, 0x24, 0xC0])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let insns = [0x1000, 0x1003, 0x1006, 0x1008].into_iter()
+            .map(|addr| (addr, decode_info(&bin, addr).unwrap())).collect();
+        assert_eq!(x86_switch_case_base(&bin, &insns, 0x1008), Some(20));
     }
 
     #[test]
@@ -3425,7 +3910,7 @@ mod tests {
             entry: Some(0x1000), format: "test".into(),
         };
         let mut bin = raw_binary(&spec);
-        bin.imports.push(crate::loader::Import { slot: 0x1006, name: "puts".into(), library: "libc".into() });
+        bin.imports.push(crate::loader::Import { slot: 0x1006, name: "puts".into(), library: "libc".into(), version: None });
         let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
         assert_eq!(an.functions[&0x1000].thunk_target, Some(0x1006));
         assert!(an.functions[&0x1000].calls.contains(&0x1006));
@@ -3441,7 +3926,7 @@ mod tests {
             segs: vec![(0x1000, code)], entry: Some(0x1000), format: "test".into(),
         };
         let mut bin = raw_binary(&spec);
-        bin.imports.push(crate::loader::Import { slot: 0x1010, name: "puts".into(), library: "libc".into() });
+        bin.imports.push(crate::loader::Import { slot: 0x1010, name: "puts".into(), library: "libc".into(), version: None });
         let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
         assert!(an.functions[&0x1000].calls.contains(&0x1010));
     }
@@ -3452,7 +3937,7 @@ mod tests {
         code.resize(0x20, 0);
         let spec = RawSpec { path: "noret-import".into(), name: "noret-import".into(), arch: Arch::X64, big: false, segs: vec![(0x1000, code)], entry: Some(0x1000), format: "test".into() };
         let mut bin = raw_binary(&spec);
-        bin.imports.push(crate::loader::Import { slot: 0x1010, name: "exit".into(), library: "libc".into() });
+        bin.imports.push(crate::loader::Import { slot: 0x1010, name: "exit".into(), library: "libc".into(), version: None });
         let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
         assert!(an.functions[&0x1000].noreturn);
     }

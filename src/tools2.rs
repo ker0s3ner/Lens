@@ -247,12 +247,48 @@ impl LensApp {
     }
 
     // ----------------------------------------------------------------- structs window
+    pub(crate) fn apply_type_draft(&mut self) -> Result<String, String> {
+        let State::Ready(loaded) = &mut self.state else {
+            return Err("Open a program first.".into());
+        };
+        let definition = types::parse_c_for_binary(&self.tools2.types.def, &loaded.bin, &loaded.ann.structs)?;
+        let name = definition.name.clone();
+        let mut annotations = loaded.ann.clone();
+        annotations.structs.retain(|existing| existing.name != name);
+        annotations.structs.push(definition);
+        crate::store::save_annotations_checked(&loaded.bin.path, loaded.bin.file_size, &annotations)?;
+        loaded.ann = annotations;
+        loaded.refresh();
+        self.tools2.types.def.clear();
+        Ok(name)
+    }
+
+    pub(crate) fn apply_saved_type(&mut self, address: u64, name: &str) -> Result<(), String> {
+        let State::Ready(loaded) = &mut self.state else {
+            return Err("Open a program first.".into());
+        };
+        if !loaded.bin.is_mapped(address) { return Err("Address is not mapped.".into()); }
+        if !loaded.ann.structs.iter().any(|definition| definition.name == name) {
+            return Err("Type is not in this program's type database.".into());
+        }
+        let mut annotations = loaded.ann.clone();
+        if let Some(existing) = annotations.applied.iter_mut().find(|(old, _)| *old == address) {
+            existing.1 = name.to_string();
+        } else {
+            annotations.applied.push((address, name.to_string()));
+        }
+        crate::store::save_annotations_checked(&loaded.bin.path, loaded.bin.file_size, &annotations)?;
+        loaded.ann = annotations;
+        loaded.refresh();
+        Ok(())
+    }
+
     pub fn types_window(&mut self, ctx: &egui::Context) {
         let p = self.p;
         let mut open = true;
         let cursor = self.nav.cursor;
         let data = self.loaded().map(|l| (l.ann.structs.clone(), l.ann.applied.clone(), l.bin.clone(), l.bin.debug_structs.clone(), l.an.xrefs_to.clone()));
-        let mut add_def: Option<types::StructDef> = None;
+        let mut add_def = false;
         let mut import_debug = false;
         let mut remove: Option<usize> = None;
         let mut apply: Option<(u64, String)> = None;
@@ -273,10 +309,7 @@ impl LensApp {
             ui.add(TextEdit::multiline(&mut self.tools2.types.def).code_editor().desired_rows(5).desired_width(f32::INFINITY).hint_text("struct Header {\n  uint32_t magic;\n  char name[16];\n  void *next;\n};\n\nunion Value { uint32_t integer; float real; };\n\nenum State { IDLE, BUSY = 4, DONE };\n\ntypedef uint32_t HeaderSize;"));
             ui.horizontal(|ui| {
                 if ui.button("Add type").clicked() {
-                    match types::parse_c_for_binary(&self.tools2.types.def, bin, structs) {
-                        Ok(s) => { add_def = Some(s); self.tools2.types.def.clear(); msg.clear(); }
-                        Err(e) => msg = e,
-                    }
+                    add_def = true;
                 }
                 if !msg.is_empty() { ui.label(RichText::new(&msg).color(p.accent)); }
             });
@@ -387,18 +420,9 @@ impl LensApp {
                 msg = format!("Imported {imported} debug layouts; skipped {skipped} existing names.");
                 changed |= imported > 0;
             }
-            if let Some(s) = add_def {
-                l.ann.structs.retain(|x| x.name != s.name);
-                l.ann.structs.push(s);
-                changed = true;
-            }
             if let Some(i) = remove {
                 let name = l.ann.structs.remove(i).name;
                 l.ann.applied.retain(|(_, n)| *n != name);
-                changed = true;
-            }
-            if let Some(a) = apply {
-                if !l.ann.applied.contains(&a) { l.ann.applied.push(a); }
                 changed = true;
             }
             if let Some(i) = unapply {
@@ -409,6 +433,18 @@ impl LensApp {
                 crate::store::save_annotations(&l.bin.path, l.bin.file_size, &l.ann);
                 l.refresh();
             }
+        }
+        if let Some((address, name)) = apply {
+            msg = match self.apply_saved_type(address, &name) {
+                Ok(()) => format!("Applied {name} at {address:X}."),
+                Err(error) => error,
+            };
+        }
+        if add_def {
+            msg = match self.apply_type_draft() {
+                Ok(name) => format!("Added type {name}."),
+                Err(error) => error,
+            };
         }
         self.tools2.types.msg = msg;
         self.tools2.types.open = open;

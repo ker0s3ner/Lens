@@ -11,7 +11,7 @@
 use crate::analysis::{decode_at, display_symbol, is_noreturn_name, Analysis, Flow, Function, NameKind};
 use crate::detect::CallConv;
 use crate::loader::Binary;
-use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{ConditionCode, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 fn is_debug_noreturn(names: &[String], name: &str) -> bool {
     names.iter().any(|candidate| candidate == name)
@@ -32,6 +32,8 @@ pub enum Ex {
     Cast(&'static str, Box<Ex>),
     CastOwned(String, Box<Ex>),
     Call(Box<Ex>, Vec<Ex>),
+    Aggregate(String, Vec<(String, Ex)>),
+    Member(Box<Ex>, String),
     Tern(Box<Ex>, Box<Ex>, Box<Ex>),
     Raw(String),
 }
@@ -40,13 +42,28 @@ fn var(s: &str) -> Ex {
     Ex::Var(s.to_string())
 }
 
+/// Keep source locals distinct from the temporary and argument names emitted
+/// by the lifters. Debug names such as `v0` are common in generated programs.
+fn debug_local_display_name(name: &str) -> String {
+    let generated = ["v", "t", "a"].iter().any(|prefix|
+        name.strip_prefix(*prefix).is_some_and(|suffix|
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())));
+    if generated { format!("local_{name}") } else { name.to_string() }
+}
+
 /// Recover a call prototype from an explicit C-style or normalized function-pointer cast.
 fn function_pointer_proto(ty: &str) -> Option<crate::protos::Proto> {
     let t = ty.trim();
     let (ret, params) = if let Some(rest) = t.strip_prefix("fn(") {
         let close = rest.find(") -> ")?;
         let params = &rest[..close];
-        let ret = rest[close + 5..].trim_end_matches('*').trim();
+        // Normalized declarations append the function pointer's stars as
+        // a separate token. Multiple stars there describe a pointer to a
+        // function pointer, which cannot be called without a dereference.
+        let result = rest[close + 5..].trim();
+        let (ret, stars) = result.rsplit_once(char::is_whitespace)?;
+        if stars != "*" { return None; }
+        let ret = ret.trim();
         (ret, params)
     } else {
         let (ret, tail) = t.split_once("(*")?;
@@ -99,12 +116,31 @@ fn function_pointer_proto_with_aliases(ty: &str, structs: &[crate::types::Struct
     None
 }
 
+fn pointer_cast_to(ty: &str) -> String {
+    if let Some((head, tail)) = ty.split_once("(*") {
+        return format!("{head}(**{tail}");
+    }
+    if let Some(open) = ty.find('[') {
+        return format!("{} (*){}", ty[..open].trim_end(), &ty[open..]);
+    }
+    format!("{ty}*")
+}
+
 fn pointer_target_type(ty: &str, structs: &[crate::types::StructDef]) -> Option<String> {
-    let mut current = unqualified_type(ty).to_string();
+    let mut current = crate::dwarf::abi_type(unqualified_type(ty));
     let mut seen = HashSet::new();
     let mut pointer = false;
-    for _ in 0..=structs.len() {
+    for _ in 0..=structs.len() + 1 {
         current = unqualified_type(&current).to_string();
+        if let Some(inner) = crate::types::atomic_inner(&current) {
+            current = inner.to_string();
+            continue;
+        }
+        // Once one pointer level has been consumed, a pointer spelling
+        // reached through a typedef is the pointee itself.
+        if pointer && (current.ends_with('*') || current.contains("(*")) {
+            return Some(current);
+        }
         if let Some((prefix, tail)) = current.split_once("(*") {
             if let Some((stars, suffix)) = tail.split_once(')') {
                 if suffix.trim_start().starts_with('[') {
@@ -154,6 +190,148 @@ enum ScalarClass {
     Float { bits: u8 },
 }
 
+/// A fixed, one-dimensional scalar array whose element size is known.
+pub(crate) fn simple_scalar_array<'a>(ty: &'a str, structs: &[crate::types::StructDef], pointer_bytes: u32) -> Option<(&'a str, u32, u32)> {
+    let (element, extent) = ty.trim().split_once('[')?;
+    let count = extent.strip_suffix(']')?.parse::<u32>().ok()?;
+    if !(2..=256).contains(&count) { return None; }
+    let element = element.trim();
+    let size = if element.ends_with('*') {
+        pointer_bytes
+    } else {
+        match scalar_class(element, structs, 0)? {
+            ScalarClass::Integer { bits, .. } | ScalarClass::Float { bits } => u32::from(bits).div_ceil(8),
+        }
+    };
+    (matches!(size, 1 | 2 | 4 | 8)).then_some((element, count, size))
+}
+
+fn expanded_array_shape(ty: &str, structs: &[crate::types::StructDef]) -> Option<(String, Vec<i64>)> {
+    let expanded = expand_plain_typedef(ty, structs);
+    let (element, mut dimensions) = fixed_array_shape(&expanded)?;
+    let mut element = element;
+    for _ in 0..=structs.len() {
+        element = expand_plain_typedef(&element, structs);
+        let Some((scalar, nested)) = fixed_array_shape(&element) else { break };
+        dimensions.extend(nested);
+        if scalar == element { return None; }
+        element = scalar;
+    }
+    Some((element, dimensions))
+}
+
+/// Fixed rectangular scalar arrays, bounded to keep frame-slot recovery cheap.
+fn fixed_scalar_array(ty: &str, structs: &[crate::types::StructDef], pointer_bytes: u32) -> Option<(Vec<i64>, u32, u32)> {
+    let (element, dimensions) = expanded_array_shape(ty, structs)?;
+    if dimensions.len() > 4 { return None; }
+    let count = dimensions.iter().try_fold(1_i64, |n, d| n.checked_mul(*d))?;
+    if !(2..=256).contains(&count) { return None; }
+    let (_, _, size) = simple_scalar_array(&format!("{element}[2]"), structs, pointer_bytes)?;
+    Some((dimensions, count as u32, size))
+}
+
+pub(crate) fn validate_fixed_array_override(current: &str, proposed: &str, structs: &[crate::types::StructDef], pointer_bytes: u32) -> Result<(), String> {
+    let shape = |ty: &str| fixed_scalar_array(ty, structs, pointer_bytes).map(|(dimensions, _, size)| (dimensions, size));
+    if let Some(expected) = shape(current) {
+        if shape(proposed) != Some(expected) {
+            return Err("recovered array type must retain its dimensions and element width".into());
+        }
+    }
+    Ok(())
+}
+
+/// Find bounded indexed frame accesses without assuming a source declaration.
+/// An address used outside a recognized access prevents merging its slots.
+fn bounded_frame_arrays(outs: &[BlockOut], materialized: &[Vec<(u8, Ex)>]) -> (BTreeSet<(String, u8, u32)>, HashSet<String>) {
+    fn uncast(mut e: &Ex) -> &Ex {
+        while let Ex::Cast(_, inner) | Ex::CastOwned(_, inner) = e { e = inner; }
+        e
+    }
+    fn visit(e: &Ex, candidates: &mut BTreeSet<(String, u8, u32)>, escaped: &mut HashSet<String>) {
+        if let Ex::Deref(address, size) = e {
+            if matches!(size, 1 | 2 | 4 | 8) {
+                if let Ex::Bin("+", base, offset) = &**address {
+                    if let Ex::Un("&", slot) = &**base {
+                        if let Ex::Var(slot) = &**slot {
+                            let index = match &**offset {
+                                Ex::Bin("<<", index, shift) if matches!(**shift, Ex::Num(n)
+                                    if (0..=3).contains(&n) && (1u8 << n) == *size) => Some(&**index),
+                                Ex::Bin("*", index, scale) if matches!(**scale, Ex::Num(n)
+                                    if n == i64::from(*size)) => Some(&**index),
+                                _ if *size == 1 => Some(&**offset),
+                                _ => None,
+                            };
+                            if let Some(Ex::Bin("&", _, mask)) = index.map(uncast) {
+                                if let Ex::Num(mask) = &**mask {
+                                    // Any nonnegative bit mask bounds the index by
+                                    // its value, including sparse masks such as 0x5.
+                                    // Slot and overlap checks below still require a
+                                    // complete, contiguous storage region.
+                                    if (1..=255).contains(mask) {
+                                        candidates.insert((slot.clone(), *size, (*mask + 1) as u32));
+                                        visit(offset, candidates, escaped);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match e {
+            Ex::Un("&", inner) if matches!(&**inner, Ex::Var(_)) => {
+                if let Ex::Var(slot) = &**inner { escaped.insert(slot.clone()); }
+            }
+            Ex::Bin(_, a, b) => { visit(a, candidates, escaped); visit(b, candidates, escaped); }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) | Ex::Member(a, _) => visit(a, candidates, escaped),
+            Ex::Call(f, args) => { visit(f, candidates, escaped); for a in args { visit(a, candidates, escaped); } }
+            Ex::Aggregate(_, fields) => { for (_, a) in fields { visit(a, candidates, escaped); } }
+            Ex::Tern(a, b, c) => { visit(a, candidates, escaped); visit(b, candidates, escaped); visit(c, candidates, escaped); }
+            _ => {}
+        }
+    }
+    let mut candidates = BTreeSet::new();
+    let mut escaped = HashSet::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit(a, &mut candidates, &mut escaped); visit(b, &mut candidates, &mut escaped); }
+                Stmt::Expr(a) => visit(a, &mut candidates, &mut escaped),
+                _ => {}
+            }
+        }
+        match &out.term {
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } => visit(e, &mut candidates, &mut escaped),
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &mut candidates, &mut escaped);
+                if let Some(e) = value { visit(e, &mut candidates, &mut escaped); }
+            }
+            _ => {}
+        }
+    }
+    // Definitions that do not survive liveness are not emitted and may
+    // contain the temporary address used to form an indexed access.
+    for block in materialized {
+        for (_, e) in block { visit(e, &mut candidates, &mut escaped); }
+    }
+    (candidates, escaped)
+}
+
+/// Type of the integer literal emitted by Fmt::num on supported 32/64-bit
+/// targets. Large negative bit patterns are printed as unsigned hex.
+fn rendered_integer_literal_type(value: i64) -> &'static str {
+    if (-0xffff..=i32::MAX as i64).contains(&value) {
+        "int32_t"
+    } else if (0..=u32::MAX as i64).contains(&value) {
+        "uint32_t"
+    } else if value >= 0 {
+        "int64_t"
+    } else {
+        "uint64_t"
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ScalarAbi {
     pointer_bits: Option<u8>,
@@ -165,7 +343,7 @@ impl ScalarAbi {
     fn for_binary(binary: &Binary) -> Self {
         let pointer_bits = (binary.arch != crate::loader::Arch::Other)
             .then(|| binary.arch.bits().min(u8::MAX as u32) as u8);
-        let is_windows = binary.format.starts_with("PE");
+        let is_windows = crate::consts::os_of(&binary.format) == crate::consts::Os::Windows;
         let known_model = is_windows || binary.format.starts_with("ELF") || binary.format.starts_with("Mach-O");
         Self {
             pointer_bits,
@@ -243,7 +421,8 @@ fn normalize_abi_scalar_type(
 }
 
 fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> Option<ScalarClass> {
-    if depth > structs.len() { return None; }
+    if depth > structs.len().saturating_add(8) { return None; }
+    if let Some(inner) = crate::types::atomic_inner(ty) { return scalar_class(inner, structs, depth + 1); }
     let name = unqualified_type(ty)
         .trim_start_matches("enum ")
         .trim();
@@ -251,12 +430,12 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
         if def.is_enum {
             let min = def.enum_values.iter().map(|item| item.value).min().unwrap_or(0);
             let max = def.enum_values.iter().map(|item| item.value).max().unwrap_or(0);
-            let (bits, signed) = if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
+            let (bits, signed) = if min >= i32::MIN as i128 && max <= i32::MAX as i128 {
                 (32, true)
-            } else if min >= 0 && max <= u32::MAX as i64 {
+            } else if min >= 0 && max <= u32::MAX as i128 {
                 (32, false)
             } else {
-                (64, true)
+                (64, min < 0 || max <= i64::MAX as i128)
             };
             return Some(ScalarClass::Integer { bits, signed });
         }
@@ -285,6 +464,109 @@ fn scalar_class(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> 
 /// Return a safe common scalar spelling for C-like arithmetic and value merges.
 /// The result follows integer promotions/usual conversions for widths we know;
 /// platform-dependent `long` aliases and pointer/integer mixtures stay unknown.
+/// Classify flat SysV return records with scalar integer and SSE fields.
+/// Each floating field must occupy its own eightbyte.
+fn sysv_scalar_return_fields(record: &crate::types::StructDef, structs: &[crate::types::StructDef])
+    -> Option<Vec<(String, Register, u8, String, bool)>>
+{
+    if record.is_union || record.is_enum || record.alias_of.is_some()
+        || !(1..=16).contains(&record.size) || record.fields.is_empty() { return None; }
+    let mut leaves = Vec::new();
+    sysv_stack_fields(record, structs, 0, "", 0, &mut leaves)?;
+    leaves.sort_by_key(|field| field.0);
+    let mut classes = [None; 2];
+    let mut fields = Vec::new();
+    let mut end = 0;
+    for (offset, width, path, ty) in leaves {
+        let floating = generic::float_abi_type_width(&ty).is_some();
+        let bits = if floating { generic::float_abi_type_width(&ty)? }
+            else { generic::integer_abi_type_width(&ty, 8)? };
+        let size = u32::from(bits / 8);
+        if floating && !matches!(bits, 32 | 64) { return None; }
+        if !matches!(size, 1 | 2 | 4 | 8) || u32::from(width) != size || offset < end
+            || offset % size != 0 || offset % 8 + size > 8 { return None; }
+        end = offset.checked_add(size)?;
+        if end > record.size { return None; }
+        let slot = (offset / 8) as usize;
+        if slot >= 2 { return None; }
+        if floating {
+            if classes[slot].is_none() { classes[slot] = Some(true); }
+        } else {
+            classes[slot] = Some(false);
+        }
+        fields.push((path.trim_start_matches('.').to_string(), slot,
+            ((offset % 8) * 8) as u8, ty, floating));
+    }
+    if !fields.iter().any(|(_, _, _, _, floating)| *floating) { return None; }
+    let mut registers = [Register::None; 2];
+    let (mut integer, mut vector) = (0, 0);
+    for (slot, class) in classes.into_iter().enumerate() {
+        registers[slot] = match class {
+            Some(true) => { let r = [Register::XMM0, Register::XMM1][vector]; vector += 1; r }
+            Some(false) => { let r = [Register::RAX, Register::RDX][integer]; integer += 1; r }
+            None => Register::None,
+        };
+    }
+    Some(fields.into_iter().map(|(path, slot, shift, ty, floating)|
+        (path, registers[slot], shift, ty, floating)).collect())
+}
+
+/// Recover a float lane from the scalar insert operations represented by
+/// the x86 lifter. Unknown vector lanes remain explicit extraction helpers.
+fn x86_return_float_lane(value: Ex, lane: u8) -> Ex {
+    if let Ex::Call(callee, args) = &value {
+        if let Ex::Var(name) = callee.as_ref() {
+            if name == "__x86_pack_f32x2" && args.len() == 2 && lane < 2 {
+                return args[lane as usize].clone();
+            }
+            if name == "__x86_unpacklo_ps" && args.len() == 2 && lane < 4 {
+                return x86_return_float_lane(args[(lane % 2) as usize].clone(), lane / 2);
+            }
+            if name == "__x86_shufps" && args.len() == 3 && lane < 4 {
+                if let Ex::Num(control) = args[2] {
+                    let control = control as u8;
+                    let source = if lane < 2 { &args[0] } else { &args[1] };
+                    return x86_return_float_lane(source.clone(), (control >> (lane * 2)) & 3);
+                }
+            }
+            if name == "__x86_insertps" && args.len() == 3 {
+                if let Ex::Num(control) = args[2] {
+                    let control = control as u8;
+                    if control & (1 << lane) != 0 { return Ex::Raw("0.0f".into()); }
+                    if (control >> 4) & 3 == lane {
+                        return x86_return_float_lane(args[1].clone(), control >> 6);
+                    }
+                    return x86_return_float_lane(args[0].clone(), lane);
+                }
+            }
+            if name == "__x86_insert_u32" && args.len() == 3 {
+                if let Ex::Num(control) = args[2] {
+                    if (control as u8 & 3) == lane {
+                        return Ex::Call(Box::new(var("__x86_bits_f32")), vec![args[1].clone()]);
+                    }
+                    return x86_return_float_lane(args[0].clone(), lane);
+                }
+            }
+            if matches!(name.as_str(), "__x86_zero_extend_u32" | "__x86_zero_extend_u64") && args.len() == 1 {
+                if lane > 1 || (lane == 1 && name.ends_with("u32")) { return Ex::Raw("0.0f".into()); }
+                let bits = if lane == 0 { args[0].clone() } else {
+                    bin(">>", Ex::Cast("uint64_t", Box::new(args[0].clone())), Ex::Num(32))
+                };
+                return Ex::Call(Box::new(var("__x86_bits_f32")), vec![bits]);
+            }
+        }
+    }
+    if matches!(value, Ex::Bin("|", ..)) {
+        let bits = if lane == 0 { value } else {
+            bin(">>", Ex::Cast("uint64_t", Box::new(value)), Ex::Num(i64::from(lane) * 32))
+        };
+        return Ex::Call(Box::new(var("__x86_bits_f32")), vec![bits]);
+    }
+    if lane == 0 { value } else {
+        Ex::Call(Box::new(var(&format!("__x86_extract_f32_lane{lane}"))), vec![value])
+    }
+}
+
 fn common_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDef]) -> Option<String> {
     let (left_class, right_class) = (scalar_class(left, structs, 0)?, scalar_class(right, structs, 0)?);
     let (bits, signed) = match (left_class, right_class) {
@@ -300,12 +582,17 @@ fn common_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDe
             return Some(if bits > 64 { "long double" } else if bits >= 64 { "double" } else { "float" }.into());
         }
         (ScalarClass::Integer { bits: left_bits, signed: left_signed }, ScalarClass::Integer { bits: right_bits, signed: right_signed }) => {
+            // On supported ABIs, int can represent every 8- and 16-bit
+            // integer value. Both signed and unsigned narrow operands
+            // therefore promote to signed int before the usual conversions.
+            let (left_bits, left_signed) = if left_bits < 32 { (32, true) } else { (left_bits, left_signed) };
+            let (right_bits, right_signed) = if right_bits < 32 { (32, true) } else { (right_bits, right_signed) };
             let bits = left_bits.max(right_bits);
             let signed = if left_signed == right_signed { left_signed }
                 else if left_signed && left_bits > right_bits { true }
                 else if right_signed && right_bits > left_bits { true }
                 else { false };
-            if bits < 32 { (32, true) } else { (bits, signed) }
+            (bits, signed)
         }
     };
     Some(match (bits, signed) {
@@ -313,7 +600,7 @@ fn common_scalar_type(left: &str, right: &str, structs: &[crate::types::StructDe
         (16, true) => "int16_t", (16, false) => "uint16_t",
         (32, true) => "int32_t", (32, false) => "uint32_t",
         (64, true) => "int64_t", (64, false) => "uint64_t",
-        (128, true) => "__int128", (128, false) => "__uint128",
+        (128, true) => "__int128", (128, false) => "unsigned __int128",
         _ => return None,
     }.into())
 }
@@ -328,6 +615,131 @@ fn compatible_scalar_type(left: &str, right: &str, structs: &[crate::types::Stru
     let (left_class, right_class) = (scalar_class(left, structs, 0)?, scalar_class(right, structs, 0)?);
     (left_class == right_class).then(|| left.to_string())
         .or_else(|| common_scalar_type(left, right, structs))
+}
+
+/// Join types from separate assignments to one storage location. Arithmetic
+/// promotions apply to expressions, while equal storage types retain width.
+fn merge_assignment_type(left: &str, right: &str, rhs: &Ex, structs: &[crate::types::StructDef]) -> Option<String> {
+    if left == right { return Some(left.to_string()); }
+    if let (Some(a), Some(b)) = (scalar_class(left, structs, 0), scalar_class(right, structs, 0)) {
+        if a == b {
+            if let Some(compatible) = compatible_scalar_type(left, right, structs) { return Some(compatible); }
+        }
+    }
+    merge_conditional_type(Some(left.to_string()), Some(right.to_string()), &var("previous_value"), rhs, structs)
+}
+
+fn x86_byte_swap(value: Ex, width: usize) -> Ex {
+    let (ty, builtin) = match width {
+        2 => ("uint16_t", "__builtin_bswap16"),
+        4 => ("uint32_t", "__builtin_bswap32"),
+        8 => ("uint64_t", "__builtin_bswap64"),
+        _ => return Ex::Call(Box::new(var("__x86_bswap")), vec![value]),
+    };
+    Ex::Call(Box::new(var(builtin)), vec![Ex::Cast(ty, Box::new(value))])
+}
+
+fn x86_right_shift(value: Ex, amount: Ex, width: usize, signed: bool) -> Ex {
+    let ty = match (width, signed) {
+        (1, true) => "int8_t",
+        (1, false) => "uint8_t",
+        (2, true) => "int16_t",
+        (2, false) => "uint16_t",
+        (8, true) => "int64_t",
+        (8, false) => "uint64_t",
+        (_, true) => "int32_t",
+        (_, false) => "uint32_t",
+    };
+    // x86 masks the count to five bits, or six for a 64-bit operand.
+    let amount = bin("&", amount, Ex::Num(if width == 8 { 63 } else { 31 }));
+    bin(">>", Ex::Cast(ty, Box::new(value)), amount)
+}
+
+fn x86_left_shift(value: Ex, amount: Ex, width: usize) -> Ex {
+    let (working, result) = match width {
+        1 => ("uint32_t", "uint8_t"),
+        2 => ("uint32_t", "uint16_t"),
+        8 => ("uint64_t", "uint64_t"),
+        _ => ("uint32_t", "uint32_t"),
+    };
+    let count = bin("&", amount, Ex::Num(if width == 8 { 63 } else { 31 }));
+    let shifted = bin("<<", Ex::Cast(working, Box::new(value)), count);
+    Ex::Cast(result, Box::new(shifted))
+}
+
+/// Rotate within the machine operand width using unsigned C operations.
+fn rotate_bits(value: Ex, amount: Ex, bits: u32, left: bool) -> Ex {
+    let (work_ty, result_ty) = match bits {
+        8 => ("uint32_t", "uint8_t"),
+        16 => ("uint32_t", "uint16_t"),
+        32 => ("uint32_t", "uint32_t"),
+        _ => ("uint64_t", "uint64_t"),
+    };
+    let mask = Ex::Num((bits - 1) as i64);
+    let count = bin("&", amount, mask.clone());
+    let opposite = bin("&", bin("-", Ex::Num(0), count.clone()), mask);
+    let value = Ex::Cast(work_ty, Box::new(value));
+    let (left_count, right_count) = if left { (count, opposite) } else { (opposite, count) };
+    let result = bin("|", bin("<<", value.clone(), left_count), bin(">>", value, right_count));
+    Ex::Cast(result_ty, Box::new(result))
+}
+
+/// Rotate the operand and carry as a single bit string. The 64-bit form
+/// avoids a 65-bit C integer and guards shifts by the operand width.
+fn rotate_carry(value: Ex, amount: Ex, carry: Ex, bits: u32, left: bool) -> (Ex, Ex) {
+    let (work, result_ty) = match bits {
+        8 => ("uint32_t", "uint8_t"),
+        16 => ("uint32_t", "uint16_t"),
+        32 => ("uint32_t", "uint32_t"),
+        _ => ("uint64_t", "uint64_t"),
+    };
+    let masked = bin("&", amount, Ex::Num(if bits == 64 { 63 } else { 31 }));
+    let count = if bits < 32 { bin("%", masked, Ex::Num(bits as i64 + 1)) } else { masked };
+    if matches!(count, Ex::Num(0)) { return (value, carry); }
+    let value = Ex::Cast(work, Box::new(value));
+    let carry = Ex::Cast(work, Box::new(carry));
+    let previous_count = bin("-", count.clone(), Ex::Num(1));
+    let opposite = bin("-", Ex::Num(bits as i64 + 1), count.clone());
+    let across = if left {
+        bin(">>", value.clone(), opposite)
+    } else {
+        bin("<<", value.clone(), opposite)
+    };
+    let across = tern(bin("==", count.clone(), Ex::Num(1)), Ex::Num(0), across);
+    let shifted = if left {
+        bin("|", bin("|", bin("<<", value.clone(), count.clone()),
+            bin("<<", carry.clone(), previous_count)),
+            // The carry is inserted at count-1 for RCL.
+            across)
+    } else {
+        bin("|", bin("|", bin(">>", value.clone(), count.clone()),
+            bin("<<", carry.clone(), bin("-", Ex::Num(bits as i64), count.clone()))), across)
+    };
+    let next_carry = if left {
+        bin("&", bin(">>", value.clone(), bin("-", Ex::Num(bits as i64), count.clone())), Ex::Num(1))
+    } else {
+        bin("&", bin(">>", value.clone(), bin("-", count.clone(), Ex::Num(1))), Ex::Num(1))
+    };
+    let zero = bin("==", count, Ex::Num(0));
+    (Ex::Cast(result_ty, Box::new(tern(zero.clone(), value, shifted))),
+        tern(zero, carry, next_carry))
+}
+
+fn funnel_shift(dst: Ex, src: Ex, amount: Ex, bits: u32, left: bool) -> Ex {
+    let ty = match bits { 16 => "uint16_t", 32 => "uint32_t", _ => "uint64_t" };
+    let work = if bits <= 32 { "uint32_t" } else { "uint64_t" };
+    let count = bin("&", amount, Ex::Num(if bits == 64 { 63 } else { 31 }));
+    let opposite = bin("&", bin("-", Ex::Num(bits as i64), count.clone()),
+        Ex::Num(if bits == 64 { 63 } else { 31 }));
+    let d = Ex::Cast(work, Box::new(dst.clone()));
+    let s = Ex::Cast(work, Box::new(src));
+    let shifted = if left {
+        bin("|", bin("<<", d, count.clone()), bin(">>", s, opposite))
+    } else {
+        bin("|", bin(">>", d, count.clone()), bin("<<", s, opposite))
+    };
+    let result = tern(bin("==", count, Ex::Num(0)), dst, shifted);
+    Ex::Cast(ty, Box::new(result))
 }
 
 fn promote_integer_type(ty: &str, structs: &[crate::types::StructDef]) -> Option<String> {
@@ -362,6 +774,20 @@ fn simple_object_pointer_pointee(ty: &str) -> Option<&str> {
     suffix.trim().is_empty().then_some(target.trim())
 }
 
+/// Expand whole-type typedefs before examining a conditional's pointer arms.
+/// Qualifiers on a typedef qualify the typedef itself, so leave those intact.
+fn expand_plain_typedef(ty: &str, structs: &[crate::types::StructDef]) -> String {
+    let mut current = ty.trim().to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(current.clone()) {
+        let Some(alias) = structs.iter()
+            .find(|def| def.name == current && !def.is_enum && def.fields.is_empty())
+            .and_then(|def| def.alias_of.as_deref()) else { break };
+        current = alias.trim().to_string();
+    }
+    current
+}
+
 fn merge_conditional_type(
     yes: Option<String>,
     no: Option<String>,
@@ -369,7 +795,29 @@ fn merge_conditional_type(
     no_expr: &Ex,
     structs: &[crate::types::StructDef],
 ) -> Option<String> {
-    if yes == no { return yes; }
+    if let (None, None, Ex::Num(a), Ex::Num(b)) = (&yes, &no, yes_expr, no_expr) {
+        return common_scalar_type(rendered_integer_literal_type(*a), rendered_integer_literal_type(*b), structs);
+    }
+    if yes == no {
+        // The arithmetic operands of ?: undergo the usual conversions,
+        // even when both have the same narrow integer type.
+        if let Some(ty) = yes.as_deref() {
+            if matches!(scalar_class(ty, structs, 0), Some(ScalarClass::Integer { bits: 1..=16, .. })) {
+                return promote_integer_type(ty, structs);
+            }
+        }
+        return yes;
+    }
+    // Apply the usual conversions to the literal as it will be printed.
+    for (literal, other) in [(yes_expr, no.as_deref()), (no_expr, yes.as_deref())] {
+        if let Ex::Num(n) = literal {
+            if let Some(ty) = other {
+                if matches!(scalar_class(ty, structs, 0), Some(ScalarClass::Integer { .. } | ScalarClass::Float { .. })) {
+                    return common_scalar_type(rendered_integer_literal_type(*n), ty, structs);
+                }
+            }
+        }
+    }
     if let (Some(yes_type), Some(no_type)) = (&yes, &no) {
         if let Some(common) = common_scalar_type(yes_type, no_type, structs) {
             return Some(common);
@@ -378,11 +826,11 @@ fn merge_conditional_type(
             function_pointer_proto_with_aliases(yes_type, structs),
             function_pointer_proto_with_aliases(no_type, structs),
         ) {
-            let same_signature = yes_proto.ret.trim() == no_proto.ret.trim()
+            let same_signature = compatible_callback_type(&yes_proto.ret, &no_proto.ret, structs)
                 && yes_proto.variadic == no_proto.variadic
                 && yes_proto.params.len() == no_proto.params.len()
                 && yes_proto.params.iter().zip(&no_proto.params).all(|(yes, no)| {
-                    yes.0.trim() == no.0.trim()
+                    compatible_callback_type(&yes.0, &no.0, structs)
                 });
             if same_signature {
                 return yes;
@@ -406,21 +854,27 @@ fn merge_conditional_type(
             // both conditional arms. Keep this limited to one literal pointer
             // level; aliases, callbacks and pointer-to-pointer conversions
             // have additional compatibility rules and remain unresolved.
+            let expanded_yes = expand_plain_typedef(yes_type, structs);
+            let expanded_no = expand_plain_typedef(no_type, structs);
             if let (Some(yes_pointee), Some(no_pointee)) = (
-                simple_object_pointer_pointee(yes_type),
-                simple_object_pointer_pointee(no_type),
+                simple_object_pointer_pointee(&expanded_yes),
+                simple_object_pointer_pointee(&expanded_no),
             )
             {
                 let plain_object_targets = !crate::types::is_pointer_type(yes_pointee, structs)
                     && !crate::types::is_pointer_type(no_pointee, structs)
                     && function_pointer_proto_with_aliases(yes_pointee, structs).is_none()
                     && function_pointer_proto_with_aliases(no_pointee, structs).is_none();
-                if plain_object_targets
-                    && unqualified_type(yes_pointee) == unqualified_type(no_pointee)
-                {
+                let yes_base = unqualified_type(yes_pointee);
+                let no_base = unqualified_type(no_pointee);
+                let base = if yes_base == no_base {
+                    Some(yes_base)
+                } else {
+                    compatible_integer_pointee(yes_base, no_base)
+                };
+                if let Some(base) = base.filter(|_| plain_object_targets) {
                     let mut qualifiers = type_qualifiers(yes_pointee);
                     qualifiers.extend(type_qualifiers(no_pointee));
-                    let base = unqualified_type(yes_pointee);
                     let pointee = if qualifiers.is_empty() {
                         base.to_string()
                     } else {
@@ -466,6 +920,40 @@ fn merge_conditional_type(
     None
 }
 
+/// Recognize common C integer spellings used interchangeably by the lifter
+/// and declared prototypes. Keep enums and user-defined aliases distinct.
+fn compatible_integer_pointee(left: &str, right: &str) -> Option<&'static str> {
+    fn canonical(ty: &str) -> Option<&'static str> {
+        Some(match ty {
+            "int8_t" | "signed char" => "int8_t",
+            "uint8_t" | "unsigned char" => "uint8_t",
+            "int16_t" | "short" | "short int" | "signed short" | "signed short int" => "int16_t",
+            "uint16_t" | "unsigned short" | "unsigned short int" => "uint16_t",
+            "int32_t" | "int" | "signed" | "signed int" => "int32_t",
+            "uint32_t" | "unsigned" | "unsigned int" => "uint32_t",
+            _ => return None,
+        })
+    }
+    let left = canonical(left)?;
+    (canonical(right)? == left).then_some(left)
+}
+
+/// Compare callback types without equating unrelated same-width types.
+/// Plain typedefs and equivalent C integer spellings can differ in debug
+/// information while describing the same function signature.
+fn compatible_callback_type(left: &str, right: &str, structs: &[crate::types::StructDef]) -> bool {
+    let left = expand_plain_typedef(left, structs);
+    let right = expand_plain_typedef(right, structs);
+    if left == right { return true; }
+    if compatible_integer_pointee(&left, &right).is_some() { return true; }
+    let (Some(a), Some(b)) = (simple_object_pointer_pointee(&left), simple_object_pointer_pointee(&right))
+        else { return false };
+    if type_qualifiers(a) != type_qualifiers(b) { return false; }
+    let a = expand_plain_typedef(unqualified_type(a), structs);
+    let b = expand_plain_typedef(unqualified_type(b), structs);
+    a == b || compatible_integer_pointee(&a, &b).is_some()
+}
+
 fn type_qualifiers(ty: &str) -> BTreeSet<&str> {
     ty.split_whitespace()
         .filter(|word| matches!(*word, "const" | "volatile" | "restrict"))
@@ -473,7 +961,11 @@ fn type_qualifiers(ty: &str) -> BTreeSet<&str> {
 }
 
 fn arithmetic_scalar_type(ty: &str, structs: &[crate::types::StructDef], depth: usize) -> bool {
-    if depth > structs.len() || crate::types::is_pointer_type(ty, structs) {
+    if depth > structs.len().saturating_add(8) { return false; }
+    if let Some(inner) = crate::types::atomic_inner(ty) {
+        return arithmetic_scalar_type(inner, structs, depth + 1);
+    }
+    if crate::types::is_pointer_type(ty, structs) {
         return false;
     }
     let ty = unqualified_type(ty);
@@ -554,7 +1046,13 @@ fn binary_result_type(
         }
     }
 
-    let left_type = left.as_deref()?;
+    // Literals in the signed 32-bit range participate as C int operands.
+    // A literal on the left is common in lifted masks such as 1 | value.
+    let literal_left = match left_expr {
+        Ex::Num(n) => Some(rendered_integer_literal_type(*n).to_string()),
+        _ => None,
+    };
+    let left_type = left.as_deref().or(literal_left.as_deref())?;
     if !arithmetic_scalar_type(left_type, structs, 0) {
         return None;
     }
@@ -570,15 +1068,17 @@ fn binary_result_type(
         if !matches!(scalar_class(left_type, structs, 0), Some(ScalarClass::Integer { .. })) {
             return None;
         }
-        if right_is_null { return promote_integer_type(left_type, structs); }
+        if let Ex::Num(n) = right_expr {
+            return common_scalar_type(left_type, rendered_integer_literal_type(*n), structs);
+        }
         let right_type = right.as_deref()?;
         if matches!(scalar_class(right_type, structs, 0), Some(ScalarClass::Integer { .. })) {
             return common_scalar_type(left_type, right_type, structs);
         }
         return None;
     }
-    if right_is_null {
-        return promote_integer_type(left_type, structs).or_else(|| Some(left_type.to_string()));
+    if let Ex::Num(n) = right_expr {
+        return common_scalar_type(left_type, rendered_integer_literal_type(*n), structs);
     }
     let right_type = right.as_deref()?;
     if !arithmetic_scalar_type(right_type, structs, 0) { return None; }
@@ -594,9 +1094,16 @@ fn complete_pointer_difference_target(ty: &str, structs: &[crate::types::StructD
         return None;
     }
     let target = pointer_target_type(ty, structs)?;
-    let target = unqualified_type(&target);
+    let expanded = expand_plain_typedef(unqualified_type(&target), structs);
+    let target = unqualified_type(&expanded);
+    // Enum types retain their identity even when their representation is int.
+    let enum_name = target.strip_prefix("enum ").unwrap_or(target).trim();
+    if structs.iter().any(|def| def.name == enum_name && def.is_enum) {
+        return Some(format!("enum:{enum_name}"));
+    }
     if scalar_class(target, structs, 0).is_some() {
-        return Some(format!("scalar:{target}"));
+        let canonical = compatible_integer_pointee(target, target).unwrap_or(target);
+        return Some(format!("scalar:{canonical}"));
     }
     let name = target
         .strip_prefix("struct ")
@@ -611,9 +1118,111 @@ fn complete_pointer_difference_target(ty: &str, structs: &[crate::types::StructD
     (def.size > 0).then(|| format!("{}:{name}", if def.is_union { "union" } else { "struct" }))
 }
 
+fn a64_vector_helper_type(name: &str) -> Option<&'static str> {
+    let element_type = |element: &str, signed: bool, widen: bool| match (element, signed, widen) {
+        ("b", false, false) | ("b", true, true) => Some(if signed { "int16_t" } else { "uint8_t" }),
+        ("b", true, false) => Some("int8_t"),
+        ("b", false, true) => Some("uint16_t"),
+        ("h", false, false) => Some("uint16_t"),
+        ("h", true, false) => Some("int16_t"),
+        ("h", false, true) => Some("uint32_t"),
+        ("h", true, true) => Some("int32_t"),
+        ("s", false, false) => Some("uint32_t"),
+        ("s", true, false) => Some("int32_t"),
+        ("s", false, true) => Some("uint64_t"),
+        ("s", true, true) => Some("int64_t"),
+        ("d", false, false) => Some("uint64_t"),
+        ("d", true, false) => Some("int64_t"),
+        _ => None,
+    };
+    if let Some(element) = name.strip_prefix("__a64_extract_") {
+        return element_type(element, false, false);
+    }
+    if name.strip_prefix("__a64_insert_").is_some_and(|e| matches!(e, "b" | "h" | "s" | "d")) {
+        return Some("uint8x16_t");
+    }
+    let rest = name.strip_prefix("__a64_vector_")?;
+    let (op, shape) = rest.split_once('_')?;
+    let shape = shape.split('_').next()?;
+    let (lanes, element) = shape.split_at(shape.len().checked_sub(1)?);
+    let lanes = lanes.parse::<u8>().ok()?;
+    let bits = match element { "b" => 8, "h" => 16, "s" => 32, "d" => 64, _ => return None };
+    if matches!(op, "addv" | "saddlv" | "uaddlv" | "smaxv" | "sminv" | "umaxv" | "uminv") {
+        return element_type(element, op.starts_with('s'), matches!(op, "saddlv" | "uaddlv"));
+    }
+    match u16::from(lanes) * bits {
+        64 => Some("uint8x8_t"),
+        128 => Some("uint8x16_t"),
+        _ => None,
+    }
+}
+
+/// Integer SIMD instructions establish the register's integer vector view.
+/// Moves alone carry bits and cannot establish a lane interpretation.
+fn x86_integer_vector_op(m: Mnemonic) -> bool {
+    matches!(m,
+        Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
+        | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq
+        | Mnemonic::Vpaddb | Mnemonic::Vpaddw | Mnemonic::Vpaddd | Mnemonic::Vpaddq
+        | Mnemonic::Vpsubb | Mnemonic::Vpsubw | Mnemonic::Vpsubd | Mnemonic::Vpsubq
+        | Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd | Mnemonic::Pcmpeqq
+        | Mnemonic::Pcmpgtb | Mnemonic::Pcmpgtw | Mnemonic::Pcmpgtd | Mnemonic::Pcmpgtq
+        | Mnemonic::Vpcmpeqb | Mnemonic::Vpcmpeqw | Mnemonic::Vpcmpeqd | Mnemonic::Vpcmpeqq
+        | Mnemonic::Vpcmpgtb | Mnemonic::Vpcmpgtw | Mnemonic::Vpcmpgtd | Mnemonic::Vpcmpgtq
+        | Mnemonic::Vpand | Mnemonic::Vpandd | Mnemonic::Vpandq | Mnemonic::Vpandn
+        | Mnemonic::Vpor | Mnemonic::Vpord | Mnemonic::Vporq | Mnemonic::Vpxor | Mnemonic::Vpxord | Mnemonic::Vpxorq
+        | Mnemonic::Vpmulld | Mnemonic::Vpmullq | Mnemonic::Vpshufb | Mnemonic::Vpshufd
+        | Mnemonic::Vpshufhw | Mnemonic::Vpshuflw
+        | Mnemonic::Vpsllw | Mnemonic::Vpslld | Mnemonic::Vpsllq | Mnemonic::Vpsllvd | Mnemonic::Vpsllvq
+        | Mnemonic::Vpsrlw | Mnemonic::Vpsrld | Mnemonic::Vpsrlq | Mnemonic::Vpsrlvd | Mnemonic::Vpsrlvq
+        | Mnemonic::Vpsraw | Mnemonic::Vpsrad | Mnemonic::Vpsravd)
+}
+
+/// Lane widths for packed arithmetic whose EVEX mask selects destination lanes.
+fn x86_masked_packed_lane(m: Mnemonic) -> Option<u8> {
+    Some(match m {
+        Mnemonic::Vpaddb | Mnemonic::Vpsubb | Mnemonic::Vmovdqu8 => 8,
+        Mnemonic::Vpaddw | Mnemonic::Vpsubw | Mnemonic::Vmovdqu16 => 16,
+        Mnemonic::Vmovaps | Mnemonic::Vmovups | Mnemonic::Vmovdqa32 | Mnemonic::Vmovdqu32 => 32,
+        Mnemonic::Vmovapd | Mnemonic::Vmovupd | Mnemonic::Vmovdqa64 | Mnemonic::Vmovdqu64 => 64,
+        Mnemonic::Vpaddd | Mnemonic::Vpsubd | Mnemonic::Vpmulld
+        | Mnemonic::Vaddps | Mnemonic::Vsubps | Mnemonic::Vmulps | Mnemonic::Vdivps
+        | Mnemonic::Vminps | Mnemonic::Vmaxps => 32,
+        Mnemonic::Vpaddq | Mnemonic::Vpsubq | Mnemonic::Vpmullq
+        | Mnemonic::Vaddpd | Mnemonic::Vsubpd | Mnemonic::Vmulpd | Mnemonic::Vdivpd
+        | Mnemonic::Vminpd | Mnemonic::Vmaxpd => 64,
+        _ => return None,
+    })
+}
+
+/// Scalar EVEX masks select only the low element.
+fn x86_masked_scalar_lane(m: Mnemonic) -> Option<u8> {
+    Some(match m {
+        Mnemonic::Vmovss | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss
+        | Mnemonic::Vdivss | Mnemonic::Vminss | Mnemonic::Vmaxss | Mnemonic::Vsqrtss => 32,
+        Mnemonic::Vmovsd | Mnemonic::Vaddsd | Mnemonic::Vsubsd | Mnemonic::Vmulsd
+        | Mnemonic::Vdivsd | Mnemonic::Vminsd | Mnemonic::Vmaxsd | Mnemonic::Vsqrtsd => 64,
+        _ => match x86_scalar_fma(m) { Some((_, _, _, "float")) => 32,
+            Some((_, _, _, "double")) => 64, _ => return None },
+    })
+}
+
+fn x86_integer_vector_type(register: Register) -> Option<&'static str> {
+    if register.is_xmm() { Some("__m128i") }
+    else if register.is_ymm() { Some("__m256i") }
+    else if register.is_zmm() { Some("__m512i") }
+    else { None }
+}
+
 fn call_return_type(callee: &Ex) -> Option<String> {
     match callee {
-        Ex::Var(name) => crate::protos::find(name).map(|p| p.ret).filter(|ret| ret != "void"),
+        Ex::Var(name) => match name.as_str() {
+            "__x86_extract_u32" => Some("uint32_t".into()),
+            "__x86_extract_u64" => Some("uint64_t".into()),
+            "__Paddd" | "__Psubd" | "__Pcmpgtd" | "__pshufd" => Some("__m128i".into()),
+            _ => a64_vector_helper_type(name).map(str::to_string)
+                .or_else(|| crate::protos::find(name).map(|p| p.ret).filter(|ret| ret != "void")),
+        },
         Ex::Cast(ty, inner) => function_pointer_proto(ty)
             .map(|p| p.ret)
             .or_else(|| if matches!(inner.as_ref(), Ex::Call(_, _)) { Some(ty.trim().to_string()) } else { None })
@@ -622,6 +1231,16 @@ fn call_return_type(callee: &Ex) -> Option<String> {
             .map(|p| p.ret)
             .or_else(|| if matches!(inner.as_ref(), Ex::Call(_, _)) { Some(ty.trim().to_string()) } else { None })
             .filter(|ret| ret != "void"),
+        Ex::Call(callee, args) if matches!(callee.as_ref(), Ex::Var(name) if matches!(name.as_str(),
+            "__atomic_load_n" | "__atomic_exchange_n" | "__atomic_fetch_add" |
+            "__atomic_fetch_or" | "__atomic_fetch_and" | "__atomic_fetch_xor" |
+            "__atomic_fetch_min" | "__atomic_fetch_max")) => {
+            match args.first()? {
+                Ex::Cast(ty, _) => ty.trim_end().strip_suffix('*').map(|value| value.trim().to_string()),
+                Ex::CastOwned(ty, _) => ty.trim_end().strip_suffix('*').map(|value| value.trim().to_string()),
+                _ => None,
+            }
+        }
         Ex::Call(callee, _) => call_return_type(callee),
         Ex::Bin(op, base, _) if *op == "+" || *op == "-" => call_return_type(base),
         Ex::Tern(_, yes, no) => {
@@ -656,9 +1275,104 @@ fn call_return_type_with_types(callee: &Ex, types: &HashMap<String, String>, str
     }).filter(|ret| ret != "void")
 }
 
+/// Recover the normalized table index from an indirect dispatch expression.
+/// The index is usable as a switch selector with zero-based table labels.
+fn switch_table_selector(expression: &Ex) -> Option<Ex> {
+    fn scaled(value: &Ex, size: u8) -> Option<Ex> {
+        match value {
+            Ex::Bin("*", a, b) => match (&**a, &**b) {
+                (index, Ex::Num(n)) | (Ex::Num(n), index)
+                    if *n == i64::from(size) && side_effect_free(index) => Some(index.clone()),
+                _ => None,
+            },
+            Ex::Bin("<<", index, shift) => match &**shift {
+                Ex::Num(n) if (0..=3).contains(n) && (1u8 << *n as u32) == size
+                    && side_effect_free(index) => Some((**index).clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn static_base(value: &Ex) -> bool {
+        match value {
+            Ex::Num(_) => true,
+            Ex::Un("&", inner) => matches!(inner.as_ref(), Ex::Var(_)),
+            Ex::Bin("+" | "-", a, b) => static_base(a) && static_base(b),
+            Ex::Cast(_, a) | Ex::CastOwned(_, a) => static_base(a),
+            _ => false,
+        }
+    }
+    fn address_index(address: &Ex, size: u8) -> Option<Ex> {
+        match address {
+            Ex::Bin("+", a, b) if size == 1 => {
+                if static_base(a) && !static_base(b) && side_effect_free(b) { Some((**b).clone()) }
+                else if static_base(b) && !static_base(a) && side_effect_free(a) { Some((**a).clone()) }
+                else { None }
+            }
+            Ex::Bin("+", a, b) => scaled(a, size).or_else(|| scaled(b, size))
+                .or_else(|| address_index(a, size)).or_else(|| address_index(b, size)),
+            _ => None,
+        }
+    }
+    fn visit(value: &Ex, found: &mut Vec<Ex>) {
+        match value {
+            Ex::Deref(address, size) if matches!(size, 1 | 2 | 4 | 8) => {
+                if let Some(index) = address_index(address, *size) { found.push(index); }
+            }
+            Ex::Bin(_, a, b) => { visit(a, found); visit(b, found); }
+            Ex::Cast(_, value) | Ex::CastOwned(_, value) | Ex::Un(_, value) => visit(value, found),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    visit(expression, &mut found);
+    if found.len() == 1 { found.pop() } else { None }
+}
+
+/// Whether any bit selected by `mask` can be set by this expression.
+fn bits_may_contribute(value: &Ex, mask: u64) -> bool {
+    if mask == 0 { return false; }
+    match value {
+        Ex::Num(n) => (*n as u64 & mask) != 0,
+        Ex::Bin("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||", _, _)
+        | Ex::Un("!", _) => mask & 1 != 0,
+        Ex::Bin("|", left, right) | Ex::Bin("^", left, right) =>
+            bits_may_contribute(left, mask) || bits_may_contribute(right, mask),
+        Ex::Cast(ty, _) => {
+            let width = match *ty {
+                "uint8_t" => 8, "uint16_t" => 16, "uint32_t" => 32, _ => 64,
+            };
+            mask & (u64::MAX >> (64 - width)) != 0
+        }
+        Ex::Bin("&", left, right) if matches!(**right, Ex::Num(_)) => {
+            let Ex::Num(bits) = **right else { unreachable!() };
+            bits_may_contribute(left, mask & bits as u64)
+        }
+        Ex::Bin("<<", _, shift) if matches!(**shift, Ex::Num(0..=63)) => {
+            let Ex::Num(n) = **shift else { unreachable!() };
+            mask >> n as u32 != 0
+        }
+        _ => true,
+    }
+}
+
+/// Expressions whose C value is guaranteed to be either zero or one.
+fn is_boolean_expression(value: &Ex) -> bool {
+    matches!(value, Ex::Bin("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||", _, _)
+        | Ex::Un("!", _))
+}
+
 fn bin(op: &'static str, a: Ex, b: Ex) -> Ex {
     use Ex::*;
     match (op, &a, &b) {
+        ("!=" | "==", value, Num(n)) | ("!=" | "==", Num(n), value)
+            if matches!(n, 0 | 1) && is_boolean_expression(value) =>
+        {
+            if (op == "!=") == (*n == 0) { value.clone() }
+            else { un("!", value.clone()) }
+        }
+        ("&", Bin("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||", _, _), Num(mask))
+        | ("&", Un("!", _), Num(mask)) if mask & 1 != 0 => a,
         ("+", Num(x), Num(y)) => Num(x.wrapping_add(*y)),
         ("-", Num(x), Num(y)) => Num(x.wrapping_sub(*y)),
         ("*", Num(x), Num(y)) => Num(x.wrapping_mul(*y)),
@@ -673,6 +1387,37 @@ fn bin(op: &'static str, a: Ex, b: Ex) -> Ex {
         ("&&", Num(x), Num(y)) => Num(((*x != 0) && (*y != 0)) as i64),
         ("||", Num(x), Num(y)) => Num(((*x != 0) || (*y != 0)) as i64),
         ("&", Num(x), Num(y)) => Num(x & y),
+        ("&", Bin("&", value, inner), Num(mask)) if matches!(**inner, Num(_)) => {
+            let Num(bits) = **inner else { unreachable!() };
+            bin("&", (**value).clone(), Num(bits & mask))
+        }
+        (">>" | ">>>", Bin("&", value, mask), Num(shift))
+            if (1..63).contains(shift) && matches!(**mask, Num(n) if n >= 0 && (n as u64).trailing_zeros() >= *shift as u32) =>
+        {
+            let Num(mask) = **mask else { unreachable!() };
+            bin("&", bin(op, (**value).clone(), Num(*shift)), Num(mask >> shift))
+        }
+        ("&", Bin("|", left, right), Num(mask))
+            if !bits_may_contribute(left, *mask as u64) && side_effect_free(left) =>
+        {
+            bin("&", (**right).clone(), Num(*mask))
+        }
+        ("&", Bin("|", left, right), Num(mask))
+            if !bits_may_contribute(right, *mask as u64) && side_effect_free(right) =>
+        {
+            bin("&", (**left).clone(), Num(*mask))
+        }
+        ("&", Cast("uint8_t" | "uint16_t" | "uint32_t", value), Num(mask))
+            if *mask >= 0 && (*mask as u64) <= match &a {
+                Cast("uint8_t", _) => 0xff, Cast("uint16_t", _) => 0xffff, _ => 0xffff_ffff,
+            } => bin("&", (**value).clone(), Num(*mask)),
+        ("&", Bin("|", left, right), Num(mask))
+            if *mask > 0 && (*mask as u64 & (*mask as u64 + 1)) == 0
+                && ex_size(&a) <= 48 && side_effect_free(&a) =>
+        {
+            bin("|", bin("&", (**left).clone(), Num(*mask)), bin("&", (**right).clone(), Num(*mask)))
+        }
+        ("&", value, Num(mask)) if !bits_may_contribute(value, *mask as u64) && side_effect_free(value) => Num(0),
         ("|", Num(x), Num(y)) => Num(x | y),
         ("^", Num(x), Num(y)) => Num(x ^ y),
         ("<<", Num(x), Num(y)) if *y < 64 => Num(x.wrapping_shl(*y as u32)),
@@ -681,26 +1426,27 @@ fn bin(op: &'static str, a: Ex, b: Ex) -> Ex {
         ("+", _, Num(0)) | ("-", _, Num(0)) | ("|", _, Num(0)) | ("^", _, Num(0)) | ("<<", _, Num(0)) | (">>", _, Num(0)) | (">>>", _, Num(0)) => a,
         ("+", Num(0), _) | ("|", Num(0), _) | ("^", Num(0), _) => b,
         ("*", _, Num(1)) | ("/", _, Num(1)) => a,
-        ("%", _, Num(1)) => Num(0),
+        ("%", value, Num(1)) if !observable_eval(value) => Num(0),
         ("*", Num(1), _) => b,
-        ("*", _, Num(0)) | ("*", Num(0), _) | ("&", _, Num(0)) | ("&", Num(0), _) => Num(0),
+        ("*" | "&", value, Num(0)) | ("*" | "&", Num(0), value) if !observable_eval(value) => Num(0),
         ("&", x, Num(-1)) | ("&", Num(-1), x) => x.clone(),
-        ("|", _, Num(-1)) | ("|", Num(-1), _) => Num(-1),
-        ("&&", _, Num(0)) | ("&&", Num(0), _) => Num(0),
-        ("||", _, Num(1)) | ("||", Num(1), _) => Num(1),
+        ("|", value, Num(-1)) | ("|", Num(-1), value) if !observable_eval(value) => Num(-1),
+        ("&&", Num(0), _) => Num(0),
+        ("&&", value, Num(0)) if !observable_eval(value) => Num(0),
+        ("||", Num(1), _) => Num(1),
+        ("||", value, Num(1)) if !observable_eval(value) => Num(1),
         ("&&", x, Num(1)) | ("&&", Num(1), x) => bin("!=", x.clone(), Num(0)),
         ("||", x, Num(0)) | ("||", Num(0), x) => bin("!=", x.clone(), Num(0)),
         ("&&", x, y) if x == y && side_effect_free(x) => bin("!=", x.clone(), Num(0)),
         ("||", x, y) if x == y && side_effect_free(x) => bin("!=", x.clone(), Num(0)),
         ("||", x, Un("!", y)) | ("||", Un("!", y), x) if *x == **y && side_effect_free(x) => Num(1),
         ("&&", x, Un("!", y)) | ("&&", Un("!", y), x) if *x == **y && side_effect_free(x) => Num(0),
-        ("^", x, y) if x == y => Num(0),
-        ("-", x, y) if x == y => Num(0),
-        ("==", x, y) if x == y && matches!(x, Var(_) | Num(_)) => Num(1),
-        ("!=", x, y) if x == y && matches!(x, Var(_) | Num(_)) => Num(0),
-        ("<=", x, y) | (">=", x, y) if x == y && matches!(x, Var(_) | Num(_)) => Num(1),
+        ("^", x, y) if x == y && !observable_eval(x) => Num(0),
+        // Untyped variables may hold floating-point values. NaNs and
+        // infinities invalidate self-equality and subtraction identities.
+        ("-", x, y) if x == y && matches!(x, Num(_)) => Num(0),
         ("<", x, y) | (">", x, y) if x == y && matches!(x, Var(_) | Num(_)) => Num(0),
-        ("&", x, y) | ("|", x, y) if x == y => a.clone(),
+        ("&", x, y) | ("|", x, y) if x == y && !observable_eval(x) => a.clone(),
         ("-", _, Num(c)) => bin("+", a, Num(c.wrapping_neg())),
         ("+", Bin("+", x, y), Num(c)) if matches!(**y, Num(_)) => {
             if let Num(d) = **y {
@@ -727,16 +1473,31 @@ fn un(op: &'static str, a: Ex) -> Ex {
 
 fn side_effect_free(e: &Ex) -> bool {
     match e {
-        Ex::Call(..) | Ex::Deref(..) => false,
+        Ex::Call(..) | Ex::Deref(..) | Ex::Raw(..) | Ex::Bin("/" | "%" | "=", _, _) => false,
         Ex::Bin(_, a, b) => side_effect_free(a) && side_effect_free(b),
-        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => side_effect_free(a),
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Member(a, _) => side_effect_free(a),
         Ex::Tern(a, b, c) => side_effect_free(a) && side_effect_free(b) && side_effect_free(c),
-        _ => true,
+        Ex::Aggregate(_, fields) => fields.iter().all(|(_, value)| side_effect_free(value)),
+        Ex::Num(_) | Ex::Var(_) => true,
     }
 }
 
 fn tern(c: Ex, a: Ex, b: Ex) -> Ex {
-    if a == b && side_effect_free(&a) {
+    // These forms evaluate the selected boolean arm under exactly the same
+    // condition as the conditional operator, including calls and loads.
+    if b == Ex::Num(0) && is_boolean_expression(&a) {
+        return bin("&&", c, a);
+    }
+    if a == Ex::Num(1) && is_boolean_expression(&b) {
+        return bin("||", c, b);
+    }
+    if a == Ex::Num(0) && is_boolean_expression(&b) {
+        return bin("&&", un("!", c), b);
+    }
+    if b == Ex::Num(1) && is_boolean_expression(&a) {
+        return bin("||", un("!", c), a);
+    }
+    if a == b && side_effect_free(&c) && side_effect_free(&a) {
         return a;
     }
     if side_effect_free(&c) && a == Ex::Num(1) && b == Ex::Num(0) {
@@ -767,7 +1528,7 @@ fn prec(e: &Ex) -> u8 {
             _ => 15,
         },
         Ex::Tern(..) => 16,
-        Ex::Un(..) | Ex::Cast(..) => 3,
+        Ex::Un(..) | Ex::Cast(..) | Ex::CastOwned(..) => 3,
         Ex::Deref(..) => 3,
         Ex::Num(n) if *n < 0 => 3,
         _ => 0,
@@ -786,9 +1547,132 @@ fn int_type(size: u8) -> &'static str {
 }
 
 struct Fmt<'a> {
+    lookup_table: Option<(&'a str, &'a str)>,
+    abi: ScalarAbi,
+    big_endian: bool,
     rename: &'a HashMap<String, String>,
     types: &'a HashMap<String, String>,
     structs: &'a [crate::types::StructDef],
+}
+
+// Stable identity for a named table base, including a Mach-O header offset.
+fn lookup_base_key(base: &Ex) -> Option<String> {
+    match base {
+        Ex::Un("&", inner) => match inner.as_ref() {
+            Ex::Var(name) => Some(name.clone()), _ => None,
+        },
+        Ex::Bin("+", inner, offset) => match offset.as_ref() {
+            Ex::Num(offset) => Some(format!("{}+{offset}", lookup_base_key(inner)?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn lookup_index(offset: &Ex) -> Option<&Ex> {
+    match offset {
+        Ex::Bin("*", index, stride) if matches!(stride.as_ref(), Ex::Num(4)) => Some(index),
+        Ex::Bin("<<", index, shift) if matches!(shift.as_ref(), Ex::Num(2)) => Some(index),
+        _ => None,
+    }
+}
+
+fn wide_cast(ty: &str, bits: u8) -> bool {
+    matches!(ty, "uintptr_t" | "intptr_t" | "__int128" | "unsigned __int128")
+        || (bits <= 64 && matches!(ty, "uint64_t" | "int64_t"))
+        || (bits <= 32 && matches!(ty, "uint32_t" | "int32_t"))
+}
+fn wide_value(e: &Ex, bits: u8) -> bool {
+    match e {
+        Ex::Cast(ty, _) => wide_cast(ty, bits),
+        Ex::CastOwned(ty, _) => wide_cast(ty, bits),
+        Ex::Bin("+" | "-" | "*", a, b) => wide_value(a, bits) || wide_value(b, bits),
+        Ex::Bin("<<", a, _) => wide_value(a, bits),
+        _ => false,
+    }
+}
+fn unwide(mut e: &Ex, bits: u8) -> &Ex {
+    loop {
+        match e {
+            Ex::Cast(ty, inner) if wide_cast(ty, bits)
+                && (!matches!(inner.as_ref(), Ex::Bin(..)) || wide_value(inner, bits)) => e = inner,
+            Ex::CastOwned(ty, inner) if wide_cast(ty, bits)
+                && (!matches!(inner.as_ref(), Ex::Bin(..)) || wide_value(inner, bits)) => e = inner,
+            _ => return e,
+        }
+    }
+}
+fn number(e: &Ex, bits: u8) -> Option<i64> {
+    if let Ex::Num(n) = unwide(e, bits) { Some(*n) } else { None }
+}
+fn product(e: &Ex, bits: u8) -> Option<(&Ex, i64)> {
+    match unwide(e, bits) {
+        Ex::Bin("*", left, right) => {
+            if let Some(n) = number(right, bits) { Some((left, n)) }
+            else { number(left, bits).map(|n| (&**right, n)) }
+        }
+        Ex::Bin("<<", index, shift) => {
+            let n = number(shift, bits)?;
+            (0..=31).contains(&n).then(|| (&**index, 1_i64 << n))
+        }
+        _ => None,
+    }
+}
+fn scaled_address_index(e: &Ex, bits: u8) -> Option<(Ex, i64)> {
+    if let Ex::Bin("-", zero, scaled) = unwide(e, bits) {
+        if number(zero, bits) == Some(0) {
+            let (index, stride) = scaled_address_index(scaled, bits)?;
+            return Some((negative_address_index(index, bits), stride));
+        }
+    }
+    let product_result = product(e, bits);
+    let (index, mut scale) = product_result.or_else(||
+        matches!(unwide(e, bits), Ex::Bin("+", _, _)).then_some((unwide(e, bits), 1)))?;
+    if let Ex::Un("-", value) = index {
+        if bits == 64 && (matches!(&**value, Ex::Cast("uint32_t", _))
+            || matches!(&**value, Ex::CastOwned(ty, _) if ty == "uint32_t")) {
+            return Some((negative_address_index((**value).clone(), bits), scale));
+        }
+    }
+    // LEA often implements i * 3 as i + i * 2. Factor only
+    // when the common operand already has address-width arithmetic.
+    if let Ex::Bin("+", left, right) = unwide(index, bits) {
+        for (plain, multiplied) in [(&**left, &**right), (&**right, &**left)] {
+            let wide = matches!(plain, Ex::Cast(ty, _) if wide_cast(ty, bits))
+                || matches!(plain, Ex::CastOwned(ty, _) if wide_cast(ty, bits))
+                || matches!(plain, Ex::Un("-", value) if wide_value(value, bits));
+            // MOVSXD followed by LEA can retain the signed 32-bit
+            // source cast while omitting its redundant 64-bit cast. The
+            // address calculation widens that value before scaling.
+            let narrow_signed = bits == 64 && (matches!(plain, Ex::Cast("int32_t", _))
+                || matches!(plain, Ex::CastOwned(ty, _) if ty == "int32_t"));
+            if wide || narrow_signed {
+                if let Some((other, factor)) = product(multiplied, bits) {
+                    if unwide(plain, bits) == unwide(other, bits) {
+                        scale = scale.checked_mul(factor.checked_add(1)?)?;
+                        let index = if narrow_signed { Ex::Cast("int64_t", Box::new(plain.clone())) } else { plain.clone() };
+                        return Some((index, scale));
+                    }
+                }
+            }
+        }
+    }
+    product_result?;
+    Some((index.clone(), scale))
+}
+
+fn negative_address_index(index: Ex, bits: u8) -> Ex {
+    // Negating a zero-extended machine index must happen at address width.
+    // C otherwise wraps a uint32_t before converting it to a subscript.
+    let unsigned = match &index {
+        Ex::Cast(ty, _) => Some(*ty),
+        Ex::CastOwned(ty, _) => Some(ty.as_str()),
+        _ => None,
+    };
+    let index = if bits == 64 && unsigned.is_some_and(|ty| matches!(ty, "uint8_t" | "uint16_t" | "uint32_t")) {
+        Ex::Cast("int64_t", Box::new(index))
+    } else { index };
+    Ex::Un("-", Box::new(index))
 }
 
 fn fixed_array_shape(ty: &str) -> Option<(String, Vec<i64>)> {
@@ -831,6 +1715,526 @@ fn fixed_array_indices(relative: i64, element_size: i64, dimensions: &[i64]) -> 
 }
 
 impl Fmt<'_> {
+    fn debug_array_access(&self, address: &Ex, size: u8) -> Option<String> {
+        // A rectangular array address can be a sum of independently scaled
+        // indices, with the frame base on either side of an addition.
+        fn split_sum<'a>(e: &'a Ex, terms: &mut Vec<&'a Ex>) {
+            if let Ex::Bin("+", a, b) = e { split_sum(a, terms); split_sum(b, terms); }
+            else { terms.push(e); }
+        }
+        if self.abi.pointer_bits.is_some() {
+            let mut terms = Vec::new();
+            split_sum(address, &mut terms);
+            for base in &terms {
+                let Ex::Un("&", slot) = base else { continue };
+                let Ex::Var(slot) = &**slot else { continue };
+                let Some(shown) = self.rename.get(slot) else { continue };
+                let Some((name, suffix)) = shown.split_once('[') else { continue };
+                let coordinates = suffix.split('[').map(|part| part.strip_suffix(']')?.parse::<usize>().ok())
+                    .collect::<Option<Vec<_>>>();
+                let Some(coordinates) = coordinates else { continue };
+                if coordinates.len() < 2 { continue; }
+                let origin = format!("{name}{}", "[0]".repeat(coordinates.len()));
+                let root = if shown == &origin { slot } else {
+                    let Some((root, _)) = self.rename.iter().find(|(_, value)| *value == &origin) else { continue };
+                    root
+                };
+                let Some((dimensions, _, element_size)) = self.types.get(root).and_then(|ty|
+                    fixed_scalar_array(ty, self.structs, u32::from(self.abi.pointer_bits.unwrap()) / 8)) else { continue };
+                if dimensions.len() != coordinates.len() || element_size != u32::from(size)
+                    || coordinates.iter().zip(&dimensions).any(|(index, count)| *index as u64 >= *count as u64) { continue; }
+                let mut indices = coordinates.iter().map(|index| Some(index.to_string())).collect::<Vec<_>>();
+                let mut dynamic = vec![false; dimensions.len()];
+                let mut valid = true;
+                for term in &terms {
+                    if std::ptr::eq(*term, *base) { continue; }
+                    let mut term = *term;
+                    while self.abi.pointer_bits == Some(64) {
+                        match term {
+                            Ex::Cast("uint64_t" | "uintptr_t", inner) => term = inner,
+                            Ex::CastOwned(ty, inner) if ty == "uint64_t" || ty == "uintptr_t" => term = inner,
+                            _ => break,
+                        }
+                    }
+                    let scaled = match term {
+                        Ex::Bin("*", left, right) => match (&**left, &**right) {
+                            (index, Ex::Num(n)) | (Ex::Num(n), index) if *n > 0 => Some((index, *n)),
+                            _ => None,
+                        },
+                        Ex::Bin("<<", index, shift) => match &**shift { Ex::Num(n) if (0..=30).contains(n) => Some((&**index, 1_i64 << n)), _ => None },
+                        _ if element_size == 1 => Some((term, 1)),
+                        _ => None,
+                    };
+                    let Some((index, scale)) = scaled else { valid = false; break };
+                    let mut stride = i64::from(element_size);
+                    let mut axis = None;
+                    for i in (0..dimensions.len()).rev() {
+                        if stride == scale { axis = Some(i); break; }
+                        let Some(next) = stride.checked_mul(dimensions[i]) else { break };
+                        stride = next;
+                    }
+                    let Some(axis) = axis else { valid = false; break };
+                    // Avoid combining a dynamic index with a nonzero base
+                    // coordinate on the same axis, where carries are ambiguous.
+                    if dynamic[axis] || coordinates[axis] != 0 { valid = false; break; }
+                    dynamic[axis] = true;
+                    indices[axis] = Some(self.at(index, 99));
+                }
+                if valid {
+                    let mut result = name.to_string();
+                    for index in indices { result.push_str(&format!("[{}]", index.as_deref().unwrap_or("0"))); }
+                    return Some(result);
+                }
+            }
+        }
+        let Ex::Bin("+", base, offset) = address else { return None };
+        let Ex::Un("&", slot) = &**base else { return None };
+        let Ex::Var(slot) = &**slot else { return None };
+        let shown = self.rename.get(slot)?;
+        let (dimensions, _, element_size) = fixed_scalar_array(
+            self.types.get(slot)?, self.structs, u32::from(self.abi.pointer_bits?) / 8,
+        )?;
+        let name = shown.strip_suffix(&"[0]".repeat(dimensions.len()))?;
+        if element_size != u32::from(size) { return None; }
+        let index = match &**offset {
+            Ex::Bin("<<", index, shift) if matches!(**shift, Ex::Num(n)
+                if n >= 0 && n < 4 && (1u32 << n) == element_size) => &**index,
+            Ex::Bin("*", index, scale) if matches!(**scale, Ex::Num(n) if n == i64::from(element_size)) => &**index,
+            Ex::Bin("*", scale, index) if matches!(**scale, Ex::Num(n) if n == i64::from(element_size)) => &**index,
+            _ if element_size == 1 => &**offset,
+            _ => return None,
+        };
+        if dimensions.len() == 1 { return Some(format!("{name}[{}]", self.at(index, 99))); }
+        // Splitting a linear index repeats it. Only do so for expressions
+        // without calls or memory reads.
+        fn pure(e: &Ex) -> bool {
+            match e {
+                Ex::Var(_) | Ex::Num(_) => true,
+                Ex::Cast(_, a) | Ex::CastOwned(_, a) => pure(a),
+                Ex::Un("-" | "~", a) => pure(a),
+                Ex::Bin("+" | "-" | "*" | "&" | "|" | "<<" | ">>", a, b) => pure(a) && pure(b),
+                _ => false,
+            }
+        }
+        if !pure(index) { return None; }
+        let index = self.at(index, 99);
+        let mut result = name.to_string();
+        for (axis, dimension) in dimensions.iter().enumerate() {
+            let stride = dimensions[axis + 1..].iter().try_fold(1_i64, |n, d| n.checked_mul(*d))?;
+            let part = if axis == 0 { format!("({index}) / {stride}") }
+                else if stride == 1 { format!("({index}) % {dimension}") }
+                else { format!("(({index}) / {stride}) % {dimension}") };
+            result.push_str(&format!("[{part}]"));
+        }
+        Some(result)
+    }
+
+    /// Render a storage update as an unsigned bitfield assignment when the
+    /// preserved bits and inserted bits exactly match the declared field.
+    fn bitfield_assignment(&self, target: &Ex, value: &Ex) -> Option<String> {
+        let Ex::Deref(_, size) = target else { return None };
+        if !matches!(size, 1 | 2 | 4 | 8) { return None; }
+        let Ex::Bin("|", a, b) = value else { return None };
+        let storage_mask = u64::MAX >> (64 - u32::from(*size) * 8);
+        for (preserved, inserted) in [(&**a, &**b), (&**b, &**a)] {
+            let Ex::Bin("&", old, clear) = preserved else { continue };
+            let Ex::Num(clear) = &**clear else { continue };
+            if &**old != target { continue; }
+            let mask = !(*clear as u64) & storage_mask;
+            if mask == 0 { continue; }
+            let shift = mask.trailing_zeros();
+            let low = mask >> shift;
+            if low == u64::MAX || low & low.wrapping_add(1) != 0 { continue; }
+            let field = self.bitfield_field(
+                &if shift == 0 { target.clone() } else {
+                    Ex::Bin(">>", Box::new(target.clone()), Box::new(Ex::Num(shift as i64)))
+                }, &Ex::Num(low as i64), true)?;
+            let unmask = |expr: &Ex, expected: u64| -> Option<Ex> {
+                match expr {
+                    Ex::Bin("&", v, m) if matches!(**m, Ex::Num(n) if n as u64 == expected) => Some((**v).clone()),
+                    _ => None,
+                }
+            };
+            let rhs = if shift == 0 {
+                unmask(inserted, mask)
+            } else if let Some(inner) = unmask(inserted, mask) {
+                match inner {
+                    Ex::Bin("<<", v, n) if *n == Ex::Num(shift as i64) => Some(*v),
+                    _ => None,
+                }
+            } else if let Ex::Bin("<<", v, n) = inserted {
+                if **n == Ex::Num(shift as i64) { unmask(v, low) } else { None }
+            } else { None };
+            if let Some(rhs) = rhs { return Some(format!("{field} = {};", self.show(&rhs))); }
+        }
+        None
+    }
+
+    /// Recover a signed bitfield only when the cast establishes the sign bit
+    /// and the arithmetic shift removes exactly the preceding bits.
+    fn signed_bitfield_extract(&self, value: &Ex, amount: &Ex) -> Option<String> {
+        fn signed_width(ty: &str) -> Option<u32> {
+            Some(match ty.trim() {
+                "int8_t" | "signed char" => 8,
+                "int16_t" | "short" | "short int" => 16,
+                "int32_t" | "int" => 32,
+                "int64_t" | "long long" => 64,
+                _ => return None,
+            })
+        }
+        fn load(value: &Ex) -> Option<(&Ex, u8, u32)> {
+            let (ty, inner) = match value {
+                Ex::Cast(ty, inner) => (*ty, &**inner),
+                Ex::CastOwned(ty, inner) => (ty.as_str(), &**inner),
+                _ => return None,
+            };
+            let width = signed_width(ty)?;
+            // Loads often acquire a same-width unsigned cast before the
+            // signed cast used by an arithmetic shift. Such a cast preserves
+            // the sign bit that the outer cast interprets.
+            let mut inner = inner;
+            loop {
+                let (cast_ty, value) = match inner {
+                    Ex::Cast(ty, value) => (*ty, &**value),
+                    Ex::CastOwned(ty, value) => (ty.as_str(), &**value),
+                    _ => break,
+                };
+                if generic::integer_abi_type_width(cast_ty, 8).map(u32::from) != Some(width)
+                    || signed_width(cast_ty).is_some() { break; }
+                inner = value;
+            }
+            if let Ex::Deref(address, size) = inner {
+                if width == u32::from(*size) * 8 { return Some((address, *size, width)); }
+                return None;
+            }
+            let (address, size, inner_width) = load(inner)?;
+            (width >= inner_width).then_some((address, size, inner_width))
+        }
+        let Ex::Num(shift) = amount else { return None };
+        let shift = u32::try_from(*shift).ok()?;
+        let (address, size, field_width, shift) = if let Some((address, size, width)) = load(value) {
+            if shift >= width { return None; }
+            (address, size, width - shift, shift)
+        } else {
+            // Track individual source bits through casts around a left
+            // shift. Optimizers often truncate to a narrow signed type,
+            // then extend it through several wider casts before SAR.
+            fn cast_info(value: &Ex) -> Option<(&str, &Ex)> {
+                match value {
+                    Ex::Cast(ty, inner) => Some((ty, inner)),
+                    Ex::CastOwned(ty, inner) => Some((ty, inner)),
+                    _ => None,
+                }
+            }
+            fn apply_cast(bits: &mut [Option<u32>; 64], ty: &str) -> Option<()> {
+                let width = u32::from(generic::integer_abi_type_width(ty, 8)?);
+                if width == 0 || width > 64 { return None; }
+                let extension = if signed_width(ty).is_some() { bits[(width - 1) as usize] } else { None };
+                for bit in &mut bits[width as usize..] { *bit = extension; }
+                Some(())
+            }
+            let (outer_ty, _) = cast_info(value)?;
+            let width = signed_width(outer_ty)?;
+            if shift >= width { return None; }
+            let mut casts = Vec::new();
+            let mut inner = value;
+            while let Some((ty, source)) = cast_info(inner) {
+                if casts.len() >= 16 { return None; }
+                casts.push(ty);
+                inner = source;
+            }
+            let Ex::Bin("<<", source, left) = inner else { return None };
+            let Ex::Num(left) = &**left else { return None };
+            let left = u32::try_from(*left).ok()?;
+            if left >= 64 { return None; }
+            let mut source = &**source;
+            let mut source_casts = Vec::new();
+            while let Some((ty, inner)) = cast_info(source) {
+                if source_casts.len() >= 16 { return None; }
+                source_casts.push(ty);
+                source = inner;
+            }
+            let Ex::Deref(address, size) = source else { return None };
+            if !matches!(size, 1 | 2 | 4 | 8) { return None; }
+            let mut bits = [None; 64];
+            for index in 0..u32::from(*size) * 8 { bits[index as usize] = Some(index); }
+            for ty in source_casts.into_iter().rev() { apply_cast(&mut bits, ty)?; }
+            for index in (0..64).rev() {
+                bits[index] = if index >= left as usize { bits[index - left as usize] } else { None };
+            }
+            for ty in casts.into_iter().rev() { apply_cast(&mut bits, ty)?; }
+            let first = bits[shift as usize]?;
+            let sign = bits[(width - 1) as usize]?;
+            if sign < first { return None; }
+            let field_width = sign.checked_sub(first)?.checked_add(1)?;
+            if first.checked_add(field_width)? > u32::from(*size) * 8
+                || field_width > width - shift { return None; }
+            for index in 0..width - shift {
+                let expected = first + index.min(field_width - 1);
+                if bits[(shift + index) as usize] != Some(expected) { return None; }
+            }
+            (address.as_ref(), *size, field_width, first)
+        };
+        let (prefix, def, byte_offset) = self.bitfield_base(address)?;
+        if def.is_union { return None; }
+        let mut candidates = Vec::new();
+        self.nested_bitfields(def, 0, byte_offset.checked_add(u32::from(size))?, "", 0, &mut candidates);
+        let mut matches = candidates.iter().filter(|(offset, _, field)| {
+            let (Some(bit), Some(bits)) = (field.bit_offset, field.bit_width) else { return false };
+            let ty = field.ty.trim();
+            if u32::from(bits) != field_width || field.name.is_empty()
+                || !matches!(ty, "int" | "signed" | "signed int" | "short" | "short int"
+                    | "signed short" | "signed char" | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "long" | "long long")
+            { return false; }
+            let Some(relative) = offset.checked_sub(byte_offset) else { return false };
+            let start = u64::from(relative) * 8 + u64::from(bit);
+            let end = start + u64::from(bits);
+            let load_bits = u64::from(size) * 8;
+            end <= load_bits && if self.big_endian { load_bits - end == u64::from(shift) }
+                else { start == u64::from(shift) }
+        });
+        let (_, path, _) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        Some(format!("{prefix}{path}"))
+    }
+
+    /// Match a 32-bit sign extension assembled from masks and shifts.
+    /// Each bit is represented by its source bit or a constant. Expressions
+    /// combining different source bits in one output bit are rejected.
+    fn signed_bitfield_mask_expression(&self, expression: &Ex) -> Option<String> {
+        const ZERO: i8 = 32;
+        const ONE: i8 = 33;
+        struct Bits { bits: [i8; 32], unsigned: bool }
+        fn evaluate<'a>(e: &'a Ex, load: &mut Option<(&'a Ex, u8)>, depth: u8, budget: &mut usize) -> Option<Bits> {
+            if depth > 24 || *budget == 0 { return None; }
+            *budget -= 1;
+            let constant = |n: u32| Bits {
+                bits: std::array::from_fn(|i| if n & (1u32 << i) == 0 { ZERO } else { ONE }),
+                unsigned: n > i32::MAX as u32,
+            };
+            match e {
+                Ex::Num(n) if *n >= i32::MIN as i64 && *n <= u32::MAX as i64 => {
+                    let mut value = constant(*n as u32);
+                    value.unsigned = *n > i32::MAX as i64;
+                    Some(value)
+                }
+                Ex::Deref(address, size) if matches!(size, 1 | 2 | 4) => {
+                    if load.as_ref().is_some_and(|(previous, width)| *previous != address.as_ref() || width != size) {
+                        return None;
+                    }
+                    *load = Some((address, *size));
+                    Some(Bits { bits: std::array::from_fn(|i| if i < usize::from(*size) * 8 { i as i8 } else { ZERO }),
+                        unsigned: *size == 4 })
+                }
+                Ex::Cast(ty, inner) => cast(ty, evaluate(inner, load, depth + 1, budget)?),
+                Ex::CastOwned(ty, inner) => cast(ty, evaluate(inner, load, depth + 1, budget)?),
+                Ex::Bin(op, a, b) => {
+                    let left = evaluate(a, load, depth + 1, budget)?;
+                    if matches!(*op, "<<" | ">>") {
+                        let Ex::Num(shift) = **b else { return None };
+                        let shift = usize::try_from(shift).ok()?;
+                        if shift >= 32 { return None; }
+                        let fill = if *op == ">>" && !left.unsigned { left.bits[31] } else { ZERO };
+                        let bits = std::array::from_fn(|i| if *op == "<<" {
+                            i.checked_sub(shift).map_or(ZERO, |j| left.bits[j])
+                        } else { left.bits.get(i + shift).copied().unwrap_or(fill) });
+                        return Some(Bits { bits, unsigned: left.unsigned });
+                    }
+                    let right = evaluate(b, load, depth + 1, budget)?;
+                    let unsigned = left.unsigned || right.unsigned;
+                    if *op == "-" && left.bits.iter().all(|bit| *bit == ZERO)
+                        && right.bits[1..].iter().all(|bit| *bit == ZERO) {
+                        return Some(Bits { bits: [right.bits[0]; 32], unsigned });
+                    }
+                    let mut bits = [ZERO; 32];
+                    for i in 0..32 {
+                        bits[i] = match (*op, left.bits[i], right.bits[i]) {
+                            ("&", ZERO, _) | ("&", _, ZERO) => ZERO,
+                            ("&", ONE, b) | ("&", b, ONE) => b,
+                            ("&", a, b) if a == b => a,
+                            ("|", ONE, _) | ("|", _, ONE) => ONE,
+                            ("|", ZERO, b) | ("|", b, ZERO) => b,
+                            ("|", a, b) if a == b => a,
+                            _ => return None,
+                        };
+                    }
+                    Some(Bits { bits, unsigned })
+                }
+                _ => None,
+            }
+        }
+        fn cast(ty: &str, mut value: Bits) -> Option<Bits> {
+            let width = usize::from(generic::integer_abi_type_width(ty, 8)?);
+            if !matches!(width, 8 | 16 | 32) { return None; }
+            let signed = matches!(ty.trim(), "int8_t" | "int16_t" | "int32_t" | "signed char"
+                | "short" | "short int" | "signed short" | "int" | "signed" | "signed int");
+            let fill = if signed { value.bits[width - 1] } else { ZERO };
+            value.bits[width..].fill(fill);
+            // Narrow integer operands promote to int in these operations.
+            value.unsigned = !signed && width == 32;
+            Some(value)
+        }
+        if !matches!(expression, Ex::Bin("|", ..)) { return None; }
+        let mut load = None;
+        let result = evaluate(expression, &mut load, 0, &mut 128)?;
+        let (address, size) = load?;
+        let (prefix, def, byte_offset) = self.bitfield_base(address)?;
+        let mut candidates = Vec::new();
+        self.nested_bitfields(def, 0, byte_offset.checked_add(u32::from(size))?, "", 0, &mut candidates);
+        let mut matching = candidates.iter().filter(|(offset, _, field)| {
+            let (Some(bit), Some(width)) = (field.bit_offset, field.bit_width) else { return false };
+            if width == 0 || !matches!(field.ty.trim(), "int" | "signed" | "signed int" | "short"
+                | "short int" | "signed short" | "signed char" | "int8_t" | "int16_t" | "int32_t") { return false; }
+            let Some(relative) = offset.checked_sub(byte_offset) else { return false };
+            let start = u32::from(relative) * 8 + u32::from(bit);
+            let load_width = u32::from(size) * 8;
+            let Some(end) = start.checked_add(u32::from(width)) else { return false };
+            if end > load_width || width > 32 { return false; }
+            let first = if self.big_endian { load_width - end } else { start };
+            (0..32).all(|i| result.bits[i] == (first + (i as u32).min(u32::from(width) - 1)) as i8)
+        });
+        let (_, path, _) = matching.next()?;
+        if matching.next().is_some() { return None; }
+        let field = format!("{prefix}{path}");
+        Some(if result.unsigned { format!("(uint32_t){field}") } else { field })
+    }
+
+    /// Recognize an exact unsigned bitfield extraction from a scalar load.
+    /// Signed fields need sign extension, which this mask alone cannot prove.
+    fn bitfield_extract(&self, left: &Ex, right: &Ex) -> Option<String> {
+        self.bitfield_field(left, right, false)
+    }
+
+    /// Machine address expressions use byte offsets from the original pointer.
+    fn bitfield_base(&self, address: &Ex) -> Option<(String, &crate::types::StructDef, u32)> {
+        fn has_base(fmt: &Fmt<'_>, e: &Ex) -> bool {
+            match e {
+                Ex::Var(_) => fmt.expression_type(e).is_some_and(|ty| fmt.pointer_target(&ty).is_some()),
+                Ex::Bin("+" | "-", a, b) => has_base(fmt, a) || has_base(fmt, b),
+                Ex::Cast(ty, a) if wide_cast(ty, fmt.abi.pointer_bits.unwrap_or(64)) || *ty == "uintptr_t" => has_base(fmt, a),
+                Ex::CastOwned(ty, a) if wide_cast(ty, fmt.abi.pointer_bits.unwrap_or(64)) || ty == "uintptr_t" => has_base(fmt, a),
+                _ => false,
+            }
+        }
+        fn terms<'a>(fmt: &Fmt<'_>, e: &'a Ex, sign: i64, parts: &mut Vec<(&'a Ex, i64)>, offset: &mut i64) -> Option<()> {
+            match e {
+                Ex::Num(n) => *offset = offset.checked_add(n.checked_mul(sign)?)?,
+                Ex::Cast(ty, a) if has_base(fmt, e) && (wide_cast(ty, fmt.abi.pointer_bits.unwrap_or(64)) || *ty == "uintptr_t") =>
+                    terms(fmt, a, sign, parts, offset)?,
+                Ex::CastOwned(ty, a) if has_base(fmt, e) && (wide_cast(ty, fmt.abi.pointer_bits.unwrap_or(64)) || ty == "uintptr_t") =>
+                    terms(fmt, a, sign, parts, offset)?,
+                Ex::Bin("+", a, b) if has_base(fmt, e) => { terms(fmt, a, sign, parts, offset)?; terms(fmt, b, sign, parts, offset)?; }
+                Ex::Bin("-", a, b) if has_base(fmt, e) => { terms(fmt, a, sign, parts, offset)?; terms(fmt, b, sign.checked_neg()?, parts, offset)?; }
+                _ => parts.push((e, sign)),
+            }
+            Some(())
+        }
+        let (mut parts, mut offset) = (Vec::new(), 0);
+        terms(self, address, 1, &mut parts, &mut offset)?;
+        let mut bases = parts.iter().enumerate().filter_map(|(i, (e, sign))| {
+            if !matches!(e, Ex::Var(_)) || *sign != 1 { return None; }
+            let ty = self.expression_type(e)?;
+            if ty.contains("volatile") || ty.contains("atomic") { return None; }
+            let target = self.pointer_target(&ty)?;
+            Some((i, *e, self.struct_def(&target)?))
+        });
+        let (slot, base, def) = bases.next()?;
+        if bases.next().is_some() || def.size == 0 || offset < 0 || offset >= i64::from(def.size) { return None; }
+        let prefix = if parts.len() == 1 {
+            format!("{}->", self.at(base, 3))
+        } else if parts.len() == 2 {
+            let (term, sign) = parts[1 - slot];
+            let (index, stride) = scaled_address_index(term, self.abi.pointer_bits.unwrap_or(64))
+                .or_else(|| (def.size == 1).then(|| (term.clone(), 1)))?;
+            if stride != i64::from(def.size) || !side_effect_free(&index)
+                || self.expression_type(&index).is_some_and(|ty| self.pointer_target(&ty).is_some()) { return None; }
+            let index = if sign < 0 { negative_address_index(index, self.abi.pointer_bits.unwrap_or(64)) } else { index };
+            format!("{}[{}].", self.at(base, 3), self.at(&index, 99))
+        } else { return None; };
+        Some((prefix, def, u32::try_from(offset).ok()?))
+    }
+
+    fn nested_bitfields<'b>(&'b self, def: &'b crate::types::StructDef, base: u32, limit: u32,
+        prefix: &str, depth: usize, out: &mut Vec<(u32, String, &'b crate::types::Field)>)
+    {
+        if depth > 16 || def.is_union || out.len() >= 4096 { return; }
+        for field in &def.fields {
+            if field.name.is_empty() || out.len() >= 4096 { continue; }
+            let Some(offset) = base.checked_add(field.off) else { continue };
+            if offset >= limit { continue; }
+            let path = if prefix.is_empty() { field.name.clone() } else { format!("{prefix}.{}", field.name) };
+            if field.bit_width.is_some() {
+                out.push((offset, path, field));
+            } else if let Some((element, dimensions)) = crate::types::resolve_array_typedef(&field.ty, self.structs) {
+                let Some(count) = dimensions.iter().try_fold(1u32, |n, d| n.checked_mul(*d)) else { continue };
+                if count == 0 || count > 4096 || field.size % count != 0 { continue; }
+                let Some(nested) = self.struct_def(&element) else { continue };
+                let stride = field.size / count;
+                if stride == 0 || stride != nested.size { continue; }
+                for index in 0..count {
+                    if out.len() >= 4096 { break; }
+                    let mut remainder = index;
+                    let mut element_path = path.clone();
+                    let mut valid = true;
+                    for (axis, extent) in dimensions.iter().enumerate() {
+                        let Some(step) = dimensions[axis + 1..].iter().try_fold(1u32, |n, d| n.checked_mul(*d)) else { valid = false; break };
+                        if *extent == 0 || step == 0 { valid = false; break; }
+                        element_path.push_str(&format!("[{}]", remainder / step));
+                        remainder %= step;
+                    }
+                    if valid {
+                        if let Some(at) = index.checked_mul(stride).and_then(|n| offset.checked_add(n)) {
+                            if at < limit { self.nested_bitfields(nested, at, limit, &element_path, depth + 1, out); }
+                        }
+                    }
+                }
+            } else if let Some(nested) = self.struct_def(&field.ty) {
+                self.nested_bitfields(nested, offset, limit, &path, depth + 1, out);
+            }
+        }
+    }
+
+    fn bitfield_field(&self, left: &Ex, right: &Ex, assignment: bool) -> Option<String> {
+        let Ex::Num(mask) = right else { return None };
+        let mask = u64::try_from(*mask).ok()?;
+        if mask == 0 { return None; }
+        let width = mask.count_ones();
+        if width == 0 || width > 63 || mask != (1u64 << width) - 1 { return None; }
+        let (load, shift) = match left {
+            Ex::Bin(">>", value, amount) => {
+                let Ex::Num(shift) = &**amount else { return None };
+                (&**value, u32::try_from(*shift).ok()?)
+            }
+            other => (other, 0),
+        };
+        let Ex::Deref(address, size) = load else { return None };
+        if !matches!(size, 1 | 2 | 4 | 8) { return None; }
+        let (prefix, def, byte_offset) = self.bitfield_base(address)?;
+        if def.is_union { return None; }
+        let load_bits = u32::from(*size) * 8;
+        let mut candidates = Vec::new();
+        self.nested_bitfields(def, 0, byte_offset.checked_add(u32::from(*size))?, "", 0, &mut candidates);
+        let mut matches = candidates.iter().filter(|(offset, _, field)| {
+            let (Some(bit), Some(field_width)) = (field.bit_offset, field.bit_width) else { return false };
+            let ty = field.ty.trim();
+            let signed_assignment = assignment && matches!(ty,
+                "int" | "signed" | "signed int" | "short" | "short int" | "signed short"
+                | "signed char" | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "long" | "long long");
+            if u32::from(field_width) != width || field.name.is_empty()
+                || !(signed_assignment || ty.starts_with("unsigned") || ty.starts_with("uint") || ty == "bool" || ty == "_Bool")
+            { return false; }
+            let Some(relative) = offset.checked_sub(byte_offset) else { return false };
+            let start = u64::from(relative) * 8 + u64::from(bit);
+            let end = start + u64::from(width);
+            if end > u64::from(load_bits) { return false; }
+            let expected = if self.big_endian { u64::from(load_bits) - end } else { start };
+            expected == u64::from(shift)
+        });
+        let (_, path, _) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        Some(format!("{prefix}{path}"))
+    }
+
     fn function_proto(&self, ty: &str) -> Option<crate::protos::Proto> {
         function_pointer_proto_with_aliases(ty, self.structs)
     }
@@ -851,12 +2255,24 @@ impl Fmt<'_> {
     fn expression_type(&self, expression: &Ex) -> Option<String> {
         match expression {
             Ex::Num(_) => Some("int".into()),
-            Ex::Var(name) => self.types.get(name).cloned(),
+            Ex::Var(name) => self.types.get(name).cloned().or_else(|| {
+                self.rename.iter().find_map(|(original, shown)| {
+                    (shown == name).then(|| self.types.get(original).cloned()).flatten()
+                })
+            }),
             Ex::Cast(ty, _) => Some((*ty).to_string()),
             Ex::CastOwned(ty, _) => Some(ty.clone()),
+            Ex::Aggregate(ty, _) => Some(ty.clone()),
+            Ex::Member(base, member) => self.expression_type(base).and_then(|ty| self.struct_def(&ty))
+                .and_then(|record| record.fields.iter().find(|field| field.name == *member))
+                .map(|field| field.ty.clone()),
             Ex::Call(callee, _) => self.call_proto(callee).map(|proto| proto.ret)
                 .filter(|ret| ret != "void").or_else(|| call_return_type(callee)),
-            Ex::Deref(address, _) => self.expression_type(address).and_then(|ty| self.pointer_target(&ty)),
+            Ex::Deref(address, size) => self.member_load_type(address, *size)
+                .or_else(|| self.expression_type(address).and_then(|ty| self.pointer_target(&ty))
+                .filter(|ty| unqualified_type(ty) != "void" && self.struct_def(ty).is_none() && !ty.contains('[')
+                        && self.type_size(ty) == Some(i64::from(*size)))
+                ).or_else(|| matches!(size, 1 | 2 | 4 | 8 | 16).then(|| int_type(*size).to_string())),
             Ex::Bin(op, _, _) if boolean_result_operator(op) => Some("int".into()),
             Ex::Bin(op, left, right) => binary_result_type(
                 op,
@@ -900,6 +2316,67 @@ impl Fmt<'_> {
         else { format!("({expected}){shown}") }
     }
 
+    fn assignment_value(&self, target: &Ex, value: &Ex) -> String {
+        let ty = self.expression_type(target);
+        // A plain register-to-stack move preserves bits. Numeric conversions
+        // are lifted explicitly, so a float-typed stack slot receiving an
+        // integer register needs a bit reinterpretation.
+        if matches!(target, Ex::Var(name) if name.starts_with("var_")) && matches!(value, Ex::Var(_)) {
+            let source = self.expression_type(value);
+            let float_bits = ty.as_deref().and_then(generic::float_abi_type_width);
+            let integer_bits = source.as_deref().and_then(|ty| match scalar_class(ty, self.structs, 0) {
+                Some(ScalarClass::Integer { bits, .. }) => Some(bits), _ => None,
+            });
+            if let (Some(bits @ (32 | 64)), Some(source_bits)) = (float_bits, integer_bits) {
+                if bits == u16::from(source_bits) {
+                    let ty = if bits == 32 { "float" } else { "double" };
+                    let unsigned = if bits == 32 { "uint32_t" } else { "uint64_t" };
+                    return format!("__builtin_bit_cast({ty}, ({unsigned})({}))", self.show(value));
+                }
+            }
+        }
+        if ty.is_none() && matches!(target, Ex::Var(_))
+            && self.expression_type(value).as_deref().is_some_and(|source| self.pointer_target(source).is_some())
+        {
+            return format!("(intptr_t)({})", self.show(value));
+        }
+        if let Some(ty) = ty.as_deref().filter(|ty| self.pointer_target(ty).is_none()
+            && matches!(scalar_class(ty, self.structs, 0), Some(ScalarClass::Integer { .. })))
+        {
+            if self.expression_type(value).as_deref().is_some_and(|source| self.pointer_target(source).is_some()) {
+                return format!("({ty})({})", self.show(value));
+            }
+        }
+        if let Some(ty) = ty.as_deref().filter(|ty| self.pointer_target(ty).is_some()) {
+            if matches!(value, Ex::Bin(..) | Ex::Cast("uintptr_t" | "intptr_t", _)) {
+                return format!("({ty})({})", self.show(value));
+            }
+        }
+        self.call_argument(value, ty.as_deref())
+    }
+
+    fn pointer_step(&self, target: &Ex, value: &Ex) -> Option<String> {
+        let Ex::Var(_) = target else { return None };
+        let Ex::Bin(op, base, offset) = value else { return None };
+        if **base != *target { return None; }
+        let Ex::Num(offset) = **offset else { return None };
+        let bytes = match *op {
+            "+" => offset,
+            "-" => offset.checked_neg()?,
+            _ => return None,
+        };
+        let size = self.pointed_element_size(target)?;
+        if size <= 0 || bytes == 0 || bytes % size != 0 { return None; }
+        let step = bytes / size;
+        let name = self.show(target);
+        Some(match step {
+            1 => format!("{name}++;"),
+            -1 => format!("{name}--;"),
+            n if n > 0 => format!("{name} += {};", Self::num(n)),
+            n => format!("{name} -= {};", Self::num(n.checked_neg()?)),
+        })
+    }
+
     fn struct_def(&self, ty: &str) -> Option<&crate::types::StructDef> {
         let qualified = unqualified_type(ty).to_string();
         let mut name = qualified.as_str();
@@ -916,6 +2393,82 @@ impl Fmt<'_> {
         None
     }
 
+    fn member_load_type(&self, address: &Ex, size: u8) -> Option<String> {
+        if let Some(inner) = self.typed_member_address(address, size) {
+            return self.member_load_type(inner, size);
+        }
+        let (base, offset) = match address {
+            Ex::Bin("+", base, offset) => match offset.as_ref() {
+                Ex::Num(offset) => (base.as_ref(), *offset),
+                _ => return None,
+            },
+            Ex::Bin("-", base, offset) => match offset.as_ref() {
+                Ex::Num(offset) => (base.as_ref(), offset.checked_neg()?),
+                _ => return None,
+            },
+            _ => (address, 0),
+        };
+        let base = self.record_address_base(base);
+        let target = self.pointer_target(&self.expression_type(base)?)?;
+        let def = self.struct_def(&target)?;
+        self.record_load_type(def, offset, i64::from(size), 0)
+    }
+
+    fn typed_member_address<'a>(&self, address: &'a Ex, size: u8) -> Option<&'a Ex> {
+        let (cast, inner) = match address {
+            Ex::Cast(ty, inner) => (*ty, inner.as_ref()),
+            Ex::CastOwned(ty, inner) => (ty.as_str(), inner.as_ref()),
+            _ => return None,
+        };
+        let target = self.pointer_target(cast)?;
+        let field = self.member_load_type(inner, size)?;
+        let equal = unqualified_type(&target) == unqualified_type(&field)
+            || compatible_integer_pointee(unqualified_type(&target), unqualified_type(&field)).is_some();
+        equal.then_some(inner)
+    }
+
+    /// Lifting may cast a pointer to an integer before adding a byte offset.
+    /// Only remove casts known to preserve the target's pointer width.
+    fn record_address_base<'a>(&self, base: &'a Ex) -> &'a Ex {
+        let (ty, inner) = match base {
+            Ex::Cast(ty, inner) => (*ty, inner.as_ref()),
+            Ex::CastOwned(ty, inner) => (ty.as_str(), inner.as_ref()),
+            _ => return base,
+        };
+        let width_preserving = matches!(ty, "uintptr_t" | "intptr_t")
+            || matches!((ty, self.abi.pointer_bits),
+                ("uint64_t" | "int64_t", Some(64)) | ("uint32_t" | "int32_t", Some(32)));
+        if width_preserving && self.expression_type(inner)
+            .is_some_and(|ty| self.pointer_target(&ty).is_some()) { inner } else { base }
+    }
+
+    fn record_load_type(&self, def: &crate::types::StructDef, offset: i64, size: i64, depth: usize) -> Option<String> {
+        if depth > self.structs.len() || offset < 0 || size <= 0 { return None; }
+        if def.is_union {
+            return self.union_scalar_member(def, offset, size).map(|field| field.ty.clone());
+        }
+        let mut fields = def.fields.iter().filter(|field| {
+            offset >= field.off as i64 && offset < field.off as i64 + field.size as i64
+        });
+        let field = fields.next()?;
+        if fields.next().is_some() || field.bit_width.is_some() { return None; }
+        let mut relative = offset - field.off as i64;
+        let (ty, extent) = if let Some((element, dimensions)) = expanded_array_shape(&field.ty, self.structs) {
+            let count = dimensions.iter().try_fold(1_i64, |n, d| n.checked_mul(*d))?;
+            if field.size as i64 % count != 0 { return None; }
+            let extent = field.size as i64 / count;
+            if extent <= 0 { return None; }
+            relative %= extent;
+            (element, extent)
+        } else {
+            (field.ty.clone(), field.size as i64)
+        };
+        if let Some(nested) = self.struct_def(&ty) {
+            return self.record_load_type(nested, relative, size, depth + 1);
+        }
+        (relative == 0 && extent == size).then_some(ty)
+    }
+
     fn pointer_target(&self, ty: &str) -> Option<String> {
         pointer_target_type(ty, self.structs)
     }
@@ -924,7 +2477,7 @@ impl Fmt<'_> {
         let pointer_type = self.expression_type(pointer)?;
         let element = self.pointer_target(&pointer_type)?;
         let qualified = unqualified_type(&element);
-        if let Some((scalar, dimensions)) = fixed_array_shape(qualified) {
+        if let Some((scalar, dimensions)) = expanded_array_shape(qualified, self.structs) {
             let count = dimensions.iter().try_fold(1_i64, |count, dimension| count.checked_mul(*dimension))?;
             let element_size = self.type_size(&scalar)?;
             return element_size.checked_mul(count);
@@ -933,7 +2486,20 @@ impl Fmt<'_> {
     }
 
     fn type_size(&self, ty: &str) -> Option<i64> {
-        let qualified = unqualified_type(ty);
+        if let Some(inner) = crate::types::atomic_inner(ty) {
+            return self.type_size(inner).filter(|size| *size <= 8);
+        }
+        if crate::types::is_pointer_type(ty, self.structs) {
+            return self.abi.pointer_bits.map(|bits| i64::from(bits / 8)).or_else(|| {
+                // A debug-described pointer typedef can carry its own size
+                // even when the binary ABI is unavailable.
+                let name = unqualified_type(ty);
+                self.structs.iter().find(|def| def.name == name && def.alias_of.is_some() && def.size > 0)
+                    .map(|def| i64::from(def.size))
+            });
+        }
+        let normalized = normalize_abi_scalar_type(ty, self.structs, self.abi, 0);
+        let qualified = unqualified_type(&normalized);
         let name = qualified.strip_prefix("struct ").or_else(|| qualified.strip_prefix("union ")).or_else(|| qualified.strip_prefix("enum ")).unwrap_or(qualified).trim();
         if let Some(definition) = self.structs.iter().find(|definition| definition.name == name) {
             return (definition.size > 0).then_some(definition.size as i64);
@@ -959,9 +2525,105 @@ impl Fmt<'_> {
         }
     }
 
+    fn flexible_load_type(&self, def: &crate::types::StructDef, offset: i64, size: i64, depth: usize) -> Option<String> {
+        if depth > self.structs.len() || def.is_union { return None; }
+        let mut fields = def.fields.iter().filter(|field| {
+            let start = i64::from(field.off);
+            offset >= start && (offset < start + i64::from(field.size) || flexible_array_element(&field.ty).is_some())
+        });
+        let field = fields.next()?;
+        if fields.next().is_some() || field.bit_width.is_some() { return None; }
+        let relative = offset - i64::from(field.off);
+        if let Some(element) = flexible_array_element(&field.ty) {
+            let stride = self.flexible_element_size(def, element)?;
+            if stride <= 0 { return None; }
+            let within = relative % stride;
+            if let Some(nested) = self.struct_def(element) {
+                return self.record_load_type(nested, within, size, depth + 1);
+            }
+            return (within == 0 && size == stride).then(|| element.to_string());
+        }
+        self.flexible_load_type(self.struct_def(&field.ty)?, relative, size, depth + 1)
+    }
+
     fn resolve_struct_path(&self, def: &crate::types::StructDef, offset: i64, depth: usize) -> Option<String> {
+        self.resolve_struct_path_sized(def, offset, None, depth)
+    }
+
+    fn union_scalar_member<'b>(&self, def: &'b crate::types::StructDef, offset: i64, size: i64) -> Option<&'b crate::types::Field> {
+        if !def.is_union || offset != 0 || !matches!(size, 1 | 2 | 4 | 8) { return None; }
+        let same_width = def.fields.iter().filter(|field|
+            field.off == 0 && i64::from(field.size) == size && field.bit_width.is_none() && !field.name.is_empty());
+        // A pointer member is useful for subsequent typed dereferences only
+        // when no other member has the same representation width.
+        if self.abi.pointer_bits.is_some_and(|bits| i64::from(bits) == size * 8) {
+            let mut candidates = same_width.clone();
+            if let Some(field) = candidates.next() {
+                if candidates.next().is_none() && self.pointer_target(&field.ty).is_some() {
+                    return Some(field);
+                }
+            }
+        }
+        let mut fields = same_width.filter(|field| {
+            let ty = field.ty.trim();
+            field.off == 0 && i64::from(field.size) == size && field.bit_width.is_none()
+                && !field.name.is_empty() && (ty.starts_with("unsigned") || ty.starts_with("uint"))
+                && generic::integer_abi_type_width(ty, 8).is_some_and(|bits| i64::from(bits) == size * 8)
+        });
+        let field = fields.next()?;
+        if fields.next().is_some() { return None; }
+        Some(field)
+    }
+
+    /// An explicit signed cast can disambiguate overlapping union members.
+    fn signed_union_load(&self, cast: &str, value: &Ex) -> Option<String> {
+        let Ex::Deref(address, size) = value else { return None };
+        if !matches!(size, 1 | 2 | 4 | 8) { return None; }
+        let bits = size.checked_mul(8)?;
+        if scalar_class(cast, self.structs, 0) != Some(ScalarClass::Integer { bits, signed: true })
+        { return None; }
+        let (prefix, def, offset) = self.bitfield_base(address)?;
+        if !def.is_union || offset != 0 { return None; }
+        let mut fields = def.fields.iter().filter(|field|
+            field.off == 0 && field.size == u32::from(*size) && field.bit_width.is_none()
+                && !field.name.is_empty()
+                && scalar_class(&field.ty, self.structs, 0) == Some(ScalarClass::Integer { bits, signed: true }));
+        let field = fields.next()?;
+        if fields.next().is_some() { return None; }
+        Some(format!("({cast}){prefix}{}", field.name))
+    }
+
+    /// Recover a floating union member only for an explicit bit reinterpretation.
+    fn float_union_load(&self, ty: &str, value: &Ex) -> Option<String> {
+        let bits = match scalar_class(ty, self.structs, 0)? {
+            ScalarClass::Float { bits: bits @ (32 | 64) } => bits,
+            _ => return None,
+        };
+        let mut value = value;
+        if let Ex::Cast(cast, inner) = value {
+            if scalar_class(cast, self.structs, 0) != Some(ScalarClass::Integer { bits, signed: false }) { return None; }
+            value = inner;
+        } else if let Ex::CastOwned(cast, inner) = value {
+            if scalar_class(cast, self.structs, 0) != Some(ScalarClass::Integer { bits, signed: false }) { return None; }
+            value = inner;
+        }
+        let Ex::Deref(address, size) = value else { return None };
+        if size.checked_mul(8)? != bits { return None; }
+        let (prefix, def, offset) = self.bitfield_base(address)?;
+        if !def.is_union || offset != 0 { return None; }
+        let mut fields = def.fields.iter().filter(|field|
+            field.off == 0 && field.size == u32::from(*size) && field.bit_width.is_none()
+                && !field.name.is_empty() && scalar_class(&field.ty, self.structs, 0) == Some(ScalarClass::Float { bits }));
+        let field = fields.next()?;
+        if fields.next().is_some() { return None; }
+        Some(format!("{prefix}{}", field.name))
+    }
+
+    fn resolve_struct_path_sized(&self, def: &crate::types::StructDef, offset: i64, size: Option<i64>, depth: usize) -> Option<String> {
         if depth > self.structs.len() { return None; }
-        if def.is_union && def.fields.len() > 1 { return None; }
+        if def.is_union && def.fields.len() > 1 {
+            return self.union_scalar_member(def, offset, size?).map(|field| field.name.clone());
+        }
         let mut fields = def.fields.iter().filter(|field| {
             if field.name.is_empty() { return false; }
             let end = field.off as i64 + field.size as i64;
@@ -969,6 +2631,9 @@ impl Fmt<'_> {
         });
         let field = fields.next()?;
         if fields.next().is_some() { return None; }
+        // A byte or word load does not establish that the instruction reads
+        // this bitfield alone. Keep the underlying storage access explicit.
+        if field.bit_width.is_some() { return None; }
         let relative = offset - field.off as i64;
         if let Some(element_type) = flexible_array_element(&field.ty) {
             let element_size = self.flexible_element_size(def, element_type)?;
@@ -976,23 +2641,30 @@ impl Fmt<'_> {
             let index = relative / element_size;
             let within = relative % element_size;
             if let Some(element_def) = self.struct_def(element_type) {
-                if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
+                if let Some(path) = self.resolve_struct_path_sized(element_def, within, size, depth + 1) {
                     return Some(format!("{}[{index}].{path}", field.name));
                 }
+                if element_def.is_union { return None; }
             }
             return (within == 0).then(|| format!("{}[{index}]", field.name));
         }
-        if relative == 0 && !field.ty.contains('[') { return Some(field.name.clone()); }
         let ty = unqualified_type(&field.ty);
         let named = ty.strip_prefix("struct ").or_else(|| ty.strip_prefix("union ")).unwrap_or(ty);
         if !named.contains('[') {
             if let Some(nested) = self.struct_def(named) {
-                if let Some(path) = self.resolve_struct_path(nested, relative, depth + 1) {
+                if !nested.fields.is_empty() {
+                    let path = self.resolve_struct_path_sized(nested, relative, size, depth + 1)?;
+                    return Some(format!("{}.{path}", field.name));
+                }
+                if let Some(path) = self.resolve_struct_path_sized(nested, relative, size, depth + 1) {
                     return Some(format!("{}.{}", field.name, path));
                 }
             }
         }
-        let (element_ty, dimensions) = fixed_array_shape(&field.ty)?;
+        if relative == 0 && expanded_array_shape(&field.ty, self.structs).is_none() {
+            return Some(field.name.clone());
+        }
+        let (element_ty, dimensions) = expanded_array_shape(&field.ty, self.structs)?;
         let count = dimensions.iter().try_fold(1_i64, |count, dimension| count.checked_mul(*dimension))?;
         if field.size as i64 % count != 0 { return None; }
         let element_size = field.size as i64 / count;
@@ -1000,9 +2672,10 @@ impl Fmt<'_> {
         let element_type = unqualified_type(&element_ty);
         let element_name = element_type.strip_prefix("struct ").or_else(|| element_type.strip_prefix("union ")).unwrap_or(element_type);
         if let Some(element_def) = self.struct_def(element_name) {
-            if let Some(path) = self.resolve_struct_path(element_def, within, depth + 1) {
+            if let Some(path) = self.resolve_struct_path_sized(element_def, within, size, depth + 1) {
                 return Some(format!("{}{indices}.{path}", field.name));
             }
+            if element_def.is_union { return None; }
         }
         (within == 0).then(|| format!("{}{indices}", field.name))
     }
@@ -1021,6 +2694,7 @@ impl Fmt<'_> {
         });
         let field = fields.next()?;
         if fields.next().is_some() { return None; }
+        if field.bit_width.is_some() { return None; }
         let relative = offset - field.off as i64;
         if let Some(element_type) = flexible_array_element(&field.ty) {
             let element_size = self.flexible_element_size(def, element_type)?;
@@ -1036,15 +2710,20 @@ impl Fmt<'_> {
             };
             return Some((field.name.clone(), element_size, index_bias, element_field));
         }
-        if let (Some(open), Some(close)) = (field.ty.rfind('['), field.ty.rfind(']')) {
-            if close > open {
-                let count = field.ty[open + 1..close].trim().parse::<i64>().ok()?;
+        // Multidimensional members need axis-specific strides. The caller
+        // handles them through multidimensional_member.
+        if expanded_array_shape(&field.ty, self.structs).is_some_and(|(_, dimensions)| dimensions.len() > 1) {
+            return None;
+        }
+        if let Some((element_type, dimensions)) = expanded_array_shape(&field.ty, self.structs) {
+            if dimensions.len() == 1 {
+                let count = dimensions[0];
                 if count <= 0 || field.size as i64 % count != 0 { return None; }
                 let element_size = field.size as i64 / count;
                 if element_size <= 0 { return None; }
                 let index_bias = relative / element_size;
                 let within = relative % element_size;
-                let element_type = unqualified_type(&field.ty[..open]);
+                let element_type = unqualified_type(&element_type);
                 let element_name = element_type.strip_prefix("struct ").or_else(|| element_type.strip_prefix("union ")).unwrap_or(element_type);
                 let element_field = if let Some(element_def) = self.struct_def(element_name) {
                     Some(self.resolve_struct_path(element_def, within, depth + 1)?)
@@ -1061,25 +2740,82 @@ impl Fmt<'_> {
         Some((format!("{}.{}", field.name, path), element_size, index_bias, element_field))
     }
 
-    fn struct_field(&self, address: &Ex) -> Option<String> {
+    /// Resolve a variable index into a multidimensional array member. The
+    /// machine stride identifies the indexed axis, while the displacement
+    /// supplies the remaining constant indices.
+    fn multidimensional_member(
+        &self, def: &crate::types::StructDef, offset: i64, indices: &[(Ex, i64)], depth: usize,
+    ) -> Option<String> {
+        if depth > self.structs.len() || def.is_union || offset < 0 || indices.is_empty() { return None; }
+        let mut fields = def.fields.iter().filter(|field| {
+            !field.name.is_empty() && field.bit_width.is_none()
+                && offset >= field.off as i64 && offset < field.off as i64 + field.size as i64
+        });
+        let field = fields.next()?;
+        if fields.next().is_some() { return None; }
+        let relative = offset - field.off as i64;
+        if let Some((element, dimensions)) = expanded_array_shape(&field.ty, self.structs) {
+            if dimensions.len() < 2 { return None; }
+            let count = dimensions.iter().try_fold(1_i64, |n, d| n.checked_mul(*d))?;
+            if field.size as i64 % count != 0 { return None; }
+            let element_size = field.size as i64 / count;
+            if element_size <= 0 { return None; }
+            let strides: Vec<i64> = (0..dimensions.len()).map(|axis| {
+                dimensions[axis + 1..].iter().try_fold(element_size, |n, d| n.checked_mul(*d))
+            }).collect::<Option<_>>()?;
+            let mut axes = vec![None; dimensions.len()];
+            for (index, stride) in indices {
+                let axis = strides.iter().enumerate()
+                    .position(|(axis, s)| s == stride && axes[axis].is_none())?;
+                axes[axis] = Some(index);
+            }
+            let mut remaining = relative;
+            let mut path = field.name.clone();
+            for (position, step) in strides.iter().enumerate() {
+                let bias = remaining / step;
+                if bias >= dimensions[position] { return None; }
+                remaining %= step;
+                if let Some(index) = axes[position] {
+                    let value = if bias == 0 { index.clone() } else {
+                        Ex::Bin("+", Box::new(index.clone()), Box::new(Ex::Num(bias)))
+                    };
+                    path.push_str(&format!("[{}]", self.at(&value, 99)));
+                } else {
+                    path.push_str(&format!("[{bias}]"));
+                }
+            }
+            if let Some(element_def) = self.struct_def(&element) {
+                path.push_str(&format!(".{}", self.resolve_struct_path(element_def, remaining, depth + 1)?));
+            } else if remaining != 0 { return None; }
+            return Some(path);
+        }
+        let nested = self.struct_def(&field.ty)?;
+        Some(format!("{}.{}", field.name, self.multidimensional_member(nested, relative, indices, depth + 1)?))
+    }
+
+    fn struct_field(&self, address: &Ex, size: u8) -> Option<String> {
         let Ex::Bin(op, base, offset) = address else { return None };
         if *op != "+" && *op != "-" { return None; }
         let Ex::Num(raw) = &**offset else { return None };
         let byte_offset = if *op == "+" { *raw } else { raw.wrapping_neg() };
         if byte_offset < 0 { return None; }
+        let base = self.record_address_base(base);
+        // A byte-adjusted pointer no longer identifies the start of the
+        // record. Resolve its complete address through variable_struct_field.
+        if matches!(base, Ex::Bin(..)) { return None; }
         let ty_owned = self.expression_type(base)?;
         let ty = self.pointer_target(&ty_owned)?;
         let ty = ty.trim().trim_start_matches("const ").trim();
-        if !ty.starts_with("struct ") && !ty.starts_with("union ") {
+        if !ty.starts_with("struct ") && !ty.starts_with("union ") && !matches!(base, Ex::Bin(..)) {
             if let Some(element_size) = self.pointed_element_size(base).filter(|size| byte_offset % *size == 0) {
                 return Some(format!("{}[{}]", self.at(base, 99), byte_offset / element_size));
             }
         }
         let def = self.struct_def(ty)?;
-        let rendered_base = self.at(base, 99);
-        let base_text = if matches!(&**base, Ex::Tern(_, _, _)) { format!("({rendered_base})") } else { rendered_base };
-        let path = self.resolve_struct_path(def, byte_offset, 0)?;
-        Some(format!("{base_text}->{path}"))
+        self.member_load_type(address, size)?;
+        let rendered_base = self.at(base, 0);
+        let path = self.resolve_struct_path_sized(def, byte_offset, Some(i64::from(size)), 0)?;
+        Some(format!("{rendered_base}->{path}"))
     }
 
     fn num(n: i64) -> String {
@@ -1097,12 +2833,19 @@ impl Fmt<'_> {
     }
 
     fn pointee_type(&self, e: &Ex, size: u8) -> String {
+        if size >= 16 { return int_type(size).to_string(); }
         self.expression_type(e)
             .and_then(|ty| self.pointer_target(&ty))
+            // A machine load reads a scalar. An array pointee describes the
+            // address stride, and cannot be loaded as a C array value.
+            .filter(|target| unqualified_type(target) != "void" && !target.contains('[')
+                && self.struct_def(target).is_none()
+                && self.type_size(target) == Some(i64::from(size)))
             .unwrap_or_else(|| int_type(size).to_string())
     }
 
-    fn pointer_index(&self, address: &Ex) -> Option<(String, String)> {
+    fn pointer_index(&self, address: &Ex, load_size: u8) -> Option<(String, String)> {
+        let bits = self.abi.pointer_bits.unwrap_or(64);
         fn collect(expression: &Ex, sign: i64, terms: &mut Vec<(Ex, i64)>, displacement: &mut i64) -> Option<()> {
             match expression {
                 Ex::Num(value) => {
@@ -1136,8 +2879,9 @@ impl Fmt<'_> {
 
         let pointer_type = self.expression_type(base)?;
         let target_type = self.pointer_target(&pointer_type)?;
-        if let Some((scalar_type, dimensions)) = fixed_array_shape(&target_type) {
+        if let Some((scalar_type, dimensions)) = expanded_array_shape(&target_type, self.structs) {
             let element_size = self.type_size(&scalar_type)?;
+            if element_size != i64::from(load_size) { return None; }
             let array_size = dimensions.iter().try_fold(element_size, |size, dimension| size.checked_mul(*dimension))?;
             if element_size > 0 && array_size > 0 && displacement % element_size == 0 {
                 let mut indices = Vec::with_capacity(dimensions.len() + 1);
@@ -1150,29 +2894,18 @@ impl Fmt<'_> {
                 let mut collected = vec![None::<Ex>; expected_strides.len()];
                 for (slot, (term, sign)) in terms.iter().enumerate() {
                     if slot == base_slot { continue; }
-                    let (index, stride) = match term {
-                        Ex::Bin("*", left, right) => match (&**left, &**right) {
-                            (index, Ex::Num(stride)) => (index, *stride),
-                            (Ex::Num(stride), index) => (index, *stride),
-                            _ => return None,
-                        },
-                        Ex::Bin("<<", index, shift) => {
-                            let Ex::Num(shift) = **shift else { return None };
-                            if !(0..=31).contains(&shift) { return None; }
-                            (&**index, 1_i64 << shift as u32)
-                        }
-                        _ => return None,
-                    };
+                    let (index, stride) = scaled_address_index(term, bits).or_else(||
+                        (element_size == 1).then(|| (term.clone(), 1)))?;
                     let axis = expected_strides.iter().enumerate()
                         .find_map(|(axis, expected)| (*expected == stride && !used[axis]).then_some(axis))?;
                     if (*sign != 1 && *sign != -1)
-                        || self.expression_type(index).is_some_and(|ty| crate::types::is_pointer_type(&ty, self.structs))
+                        || self.expression_type(&index).is_some_and(|ty| crate::types::is_pointer_type(&ty, self.structs))
                     { return None; }
                     used[axis] = true;
                     let index = if *sign < 0 {
-                        Ex::Un("-", Box::new((*index).clone()))
+                        negative_address_index(index, bits)
                     } else {
-                        (*index).clone()
+                        index
                     };
                     collected[axis] = Some(index);
                 }
@@ -1182,7 +2915,11 @@ impl Fmt<'_> {
                     remaining %= *stride;
                     let mut index = collected[axis].take().unwrap_or(Ex::Num(0));
                     if bias != 0 {
-                        index = Ex::Bin("+", Box::new(index), Box::new(Ex::Num(bias)));
+                        index = if matches!(index, Ex::Num(0)) {
+                            Ex::Num(bias)
+                        } else {
+                            Ex::Bin("+", Box::new(index), Box::new(Ex::Num(bias)))
+                        };
                     }
                     indices.push(index);
                 }
@@ -1195,35 +2932,25 @@ impl Fmt<'_> {
             }
         }
 
+        if self.type_size(&target_type)? != i64::from(load_size) { return None; }
+
         let mut index = None;
         for (slot, (term, sign)) in terms.iter().enumerate() {
             if slot == base_slot { continue; }
-            let (candidate, stride) = match term {
-                Ex::Bin("*", left, right) => match (&**left, &**right) {
-                    (candidate, Ex::Num(stride)) => (candidate, *stride),
-                    (Ex::Num(stride), candidate) => (candidate, *stride),
-                    _ => return None,
-                },
-                Ex::Bin("<<", candidate, shift) => {
-                    let Ex::Num(shift) = **shift else { return None };
-                    if !(0..=31).contains(&shift) { return None; }
-                    (&**candidate, 1_i64 << shift as u32)
-                }
-                candidate if self.pointed_element_size(base) == Some(1) => (candidate, 1),
-                _ => return None,
-            };
+            let (candidate, stride) = scaled_address_index(term, bits).or_else(||
+                (self.pointed_element_size(base) == Some(1)).then(|| (term.clone(), 1)))?;
             if index.is_some()
                 || (*sign != 1 && *sign != -1)
-                || self.expression_type(candidate)
+                || self.expression_type(&candidate)
                     .is_some_and(|ty| crate::types::is_pointer_type(&ty, self.structs))
             { return None; }
-            index = Some((candidate.clone(), *sign, stride));
+            index = Some((candidate, *sign, stride));
         }
         let (mut index, sign, stride) = index?;
         if stride <= 0 || self.pointed_element_size(base)? != stride
             || displacement % stride != 0
         { return None; }
-        if sign < 0 { index = Ex::Un("-", Box::new(index)); }
+        if sign < 0 { index = negative_address_index(index, bits); }
         let bias = displacement / stride;
         if bias != 0 {
             index = Ex::Bin("+", Box::new(index), Box::new(Ex::Num(bias)));
@@ -1231,7 +2958,7 @@ impl Fmt<'_> {
         Some((self.at(base, 3), self.at(&index, 99)))
     }
 
-    fn variable_struct_field(&self, address: &Ex) -> Option<String> {
+    fn variable_struct_field(&self, address: &Ex, load_size: u8) -> Option<String> {
         fn collect_address_terms(expression: &Ex, sign: i64, terms: &mut Vec<(Ex, i64)>, displacement: &mut i64) -> Option<()> {
             match expression {
                 Ex::Num(value) => {
@@ -1265,36 +2992,52 @@ impl Fmt<'_> {
         }
         let (base_index, def) = base?;
 
-        let mut scaled_index = None;
+        let mut scaled_indices = Vec::new();
         for (term_index, (term, sign)) in terms.iter().enumerate() {
             if term_index == base_index { continue; }
-            let (index, element_size) = match term {
-                Ex::Bin("*", left, right) => match (&**left, &**right) {
-                    (index, Ex::Num(size)) => (index, *size),
-                    (Ex::Num(size), index) => (index, *size),
-                    _ => return None,
-                },
-                Ex::Bin("<<", index, shift) => {
-                    let Ex::Num(shift) = **shift else { return None };
-                    if !(0..=31).contains(&shift) { return None; }
-                    (&**index, 1_i64 << shift as u32)
-                }
-                _ => return None,
-            };
-            if scaled_index.is_some() || *sign != 1 && *sign != -1 {
+            let (index, element_size) = scaled_address_index(term, self.abi.pointer_bits.unwrap_or(64))
+                .or_else(|| (!self.expression_type(term).is_some_and(|ty| self.pointer_target(&ty).is_some()))
+                    .then(|| (term.clone(), 1)))?;
+            if *sign != 1 && *sign != -1 {
                 return None;
             }
-            scaled_index = Some(((*index).clone(), *sign, element_size));
+            let index = if *sign < 0 { negative_address_index(index, self.abi.pointer_bits.unwrap_or(64)) } else { index };
+            scaled_indices.push((index, element_size));
         };
         let flexible_offset = displacement >= 0 && def.fields.iter().any(|field| {
             flexible_array_element(&field.ty).is_some() && displacement >= field.off as i64
         });
         if def.size == 0 || displacement < 0 || (displacement >= def.size as i64 && !flexible_offset) { return None; }
-        let (index, sign, element_size) = scaled_index?;
+        if !flexible_offset {
+            self.record_load_type(def, displacement, i64::from(load_size), 0)?;
+        } else {
+            self.flexible_load_type(def, displacement, i64::from(load_size), 0)?;
+        }
         let base = &terms[base_index].0;
-        let rendered_base = self.at(base, 3);
-        let rendered_base = if matches!(base, Ex::Tern(_, _, _)) { format!("({rendered_base})") } else { rendered_base };
-        let index = if sign < 0 { Ex::Un("-", Box::new(index)) } else { index };
+        let rendered_base = self.at(base, 0);
+        if !flexible_offset {
+            if let Some(path) = self.multidimensional_member(def, displacement, &scaled_indices, 0) {
+                return Some(format!("{rendered_base}->{path}"));
+            }
+            // A record array and an array inside each record have independent
+            // strides. Recover the outer subscript before resolving the member.
+            if scaled_indices.len() > 1 {
+                let mut outer = scaled_indices.iter().enumerate()
+                    .filter(|(_, (_, stride))| *stride == def.size as i64);
+                if let Some((slot, (index, _))) = outer.next() {
+                    if outer.next().is_none() {
+                        let inner: Vec<_> = scaled_indices.iter().enumerate()
+                            .filter(|(i, _)| *i != slot)
+                            .map(|(_, term)| term.clone()).collect();
+                        if let Some(path) = self.multidimensional_member(def, displacement, &inner, 0) {
+                            return Some(format!("{rendered_base}[{}].{path}", self.at(index, 99)));
+                        }
+                    }
+                }
+            }
+        }
+        if scaled_indices.len() != 1 { return None; }
+        let (index, element_size) = scaled_indices.pop()?;
         if flexible_offset {
             let (path, array_element_size, index_bias, element_field) = self.resolve_struct_array_path(def, displacement, 0)?;
             if element_size != array_element_size { return None; }
@@ -1305,7 +3048,7 @@ impl Fmt<'_> {
             return Some(format!("{rendered_base}->{path}[{}]{nested}", self.at(&index, 99)));
         }
         if element_size == def.size as i64 {
-            let field = self.resolve_struct_path(def, displacement, 0)?;
+            let field = self.resolve_struct_path_sized(def, displacement, Some(i64::from(load_size)), 0)?;
             return Some(format!("{rendered_base}[{}].{field}", self.at(&index, 99)));
         }
         let (path, array_element_size, index_bias, element_field) = self.resolve_struct_array_path(def, displacement, 0)?;
@@ -1323,25 +3066,145 @@ impl Fmt<'_> {
             Ex::Var(v) => self.rename.get(v).cloned().unwrap_or_else(|| v.clone()),
             Ex::Raw(s) => s.clone(),
         Ex::Un(op, a) => format!("{op}{}", self.at(a, 3)),
-            Ex::Cast(t, a) => format!("({t}){}", self.at(a, 3)),
-            Ex::CastOwned(t, a) => format!("({t}){}", self.at(a, 3)),
+            Ex::Cast(t, a) => {
+                if let Some(field) = self.signed_union_load(t, a) { return field; }
+                let width = match *t { "uint32_t" => Some(4), "uint64_t" => Some(8), _ => None };
+                let same_width = |expr: &Ex| match expr {
+                    Ex::Num(_) => true,
+                    Ex::Var(name) => self.types.get(name).is_some_and(|ty|
+                        matches!(scalar_class(ty, self.structs, 0), Some(ScalarClass::Integer { bits, .. })
+                            if Some(i64::from(bits / 8)) == width)),
+                    _ => false,
+                };
+                if let (Some(_), Ex::Bin(op @ ("+" | "-" | "*"), left, right)) = (width, a.as_ref()) {
+                    if same_width(left) && same_width(right) {
+                        return format!("(({t}){} {op} ({t}){})", self.at(left, 3), self.at(right, 3));
+                    }
+                }
+                format!("({t}){}", self.at(a, 3))
+            },
+            Ex::CastOwned(t, a) => {
+                if let Some(field) = self.signed_union_load(t, a) { return field; }
+                format!("({t}){}", self.at(a, 3))
+            }
             Ex::Deref(a, sz) => {
-                if let Some(field) = self.variable_struct_field(a) {
+                if let Ex::Cast(ty, base) = a.as_ref() {
+                    if let Some(target) = self.pointer_target(ty) {
+                        let load = Ex::Deref(base.clone(), *sz);
+                        if let Some(field) = self.float_union_load(&target, &load) { return field; }
+                    }
+                } else if let Ex::CastOwned(ty, base) = a.as_ref() {
+                    if let Some(target) = self.pointer_target(ty) {
+                        let load = Ex::Deref(base.clone(), *sz);
+                        if let Some(field) = self.float_union_load(&target, &load) { return field; }
+                    }
+                }
+                if let Ex::Cast(ty, address) = a.as_ref() {
+                    if ty.starts_with("volatile ") {
+                        return format!("*({ty}){}", self.at(address, 3));
+                    }
+                }
+                if let Some(element) = self.debug_array_access(a, *sz) {
+                    return element;
+                }
+                if *sz == 4 {
+                    if let Some((symbol, name)) = self.lookup_table {
+                        if let Ex::Bin("+", base, offset) = a.as_ref() {
+                            if lookup_base_key(base).as_deref() == Some(symbol) {
+                                if let Some(index) = lookup_index(offset) {
+                                    return format!("{name}[{}]", self.at(index, 99));
+                                }
+                            }
+                        }
+                    }
+                }
+                if *sz >= 16 {
+                    // Preserve an explicit vector view and avoid wrapping it
+                    // in a second, possibly different, vector pointer cast.
+                    let explicit = match a.as_ref() {
+                        Ex::Cast(ty, inner) if matches!((*ty, *sz),
+                            ("__m128i *", 16) | ("__m256i *", 32) | ("__m512i *", 64)) =>
+                            Some((*ty, inner.as_ref())),
+                        _ => None,
+                    };
+                    if let Some((ty, address)) = explicit {
+                        return format!("*({ty}){}", self.at(address, 3));
+                    }
+                    let address = self.at(a, 3);
+                    return format!("*({}){address}", pointer_cast_to(&self.pointee_type(a, *sz)));
+                }
+                if let Some(inner) = self.typed_member_address(a, *sz) {
+                    if let Some(field) = self.variable_struct_field(inner, *sz).or_else(|| self.struct_field(inner, *sz)) {
+                        return field;
+                    }
+                }
+                // A pointer-valued load can itself be the base of another
+                // record access. Render it as a postfix expression before
+                // adding the next member, preserving C operator precedence.
+                if matches!(&**a, Ex::Var(_) | Ex::Deref(..)) {
+                    if let Some(def) = self.expression_type(a).and_then(|ty| self.pointer_target(&ty))
+                        .and_then(|ty| self.struct_def(&ty))
+                    {
+                    if self.member_load_type(a, *sz).is_some() {
+                        if let Some(path) = self.resolve_struct_path_sized(def, 0, Some(i64::from(*sz)), 0) {
+                            return format!("{}->{path}", self.at(a, 0));
+                        }
+                    }
+                }
+                }
+                if let Some(field) = self.variable_struct_field(a, *sz) {
                     return field;
                 }
-                if let Some(field) = self.struct_field(a) {
+                if let Some(field) = self.struct_field(a, *sz) {
                     return field;
                 }
-                if let Some((base, index)) = self.pointer_index(a) {
+                if let Some((base, index)) = self.pointer_index(a, *sz) {
                     return format!("{base}[{index}]");
                 }
                 let address = match &**a {
                     Ex::Cast(_, inner) | Ex::CastOwned(_, inner) => self.at(inner, 3),
                     _ => self.at(a, 3),
                 };
-                format!("*({}*){}", self.pointee_type(a, *sz), address)
+                format!("*({}){}", pointer_cast_to(&self.pointee_type(a, *sz)), address)
             }
+            Ex::Aggregate(ty, fields) => {
+                let values = fields.iter().map(|(path, value)| format!(".{path} = {}", self.at(value, 99)))
+                    .collect::<Vec<_>>().join(", ");
+                format!("({ty}){{ {values} }}")
+            }
+            Ex::Member(base, member) => format!("{}.{}", self.at(base, 0), member),
             Ex::Call(f, args) => {
+                if let Ex::Var(name) = f.as_ref() {
+                    if name == "__x86_bits_f32" && args.len() == 1 {
+                        if let Some(field) = self.float_union_load("float", &args[0]) { return field; }
+                    }
+                    if name == "__builtin_bit_cast" && args.len() == 2 {
+                        if let Ex::Raw(ty) = &args[0] {
+                            if let Some(field) = self.float_union_load(ty, &args[1]) { return field; }
+                        }
+                    }
+                    if name == "__x86_pack_f32x2" && args.len() == 2 {
+                        return format!("((uint64_t)__builtin_bit_cast(uint32_t, {}) | ((uint64_t)__builtin_bit_cast(uint32_t, {}) << 32))",
+                            self.at(&args[0], 99), self.at(&args[1], 99));
+                    }
+                    if args.len() == 1 && matches!(name.as_str(), "__x86_zero_extend_u32" | "__x86_zero_extend_u64") {
+                        let ty = if name.ends_with("32") { "uint32_t" } else { "uint64_t" };
+                        return format!("(uint64_t)({ty})({})", self.at(&args[0], 99));
+                    }
+                    if args.len() == 1 && matches!(name.as_str(), "__x86_extract_u32" | "__x86_extract_u64") {
+                        let bits = if name.ends_with("32") { 32 } else { 64 };
+                        if self.expression_type(&args[0]).as_deref().and_then(generic::float_abi_type_width) == Some(bits) {
+                            let ty = if bits == 32 { "uint32_t" } else { "uint64_t" };
+                            return format!("__builtin_bit_cast({ty}, {})", self.at(&args[0], 99));
+                        }
+                    }
+                }
+                if matches!(f.as_ref(), Ex::Var(name) if name == "__x86_f32_bits") && args.len() == 1 {
+                    return format!("__builtin_bit_cast(uint32_t, {})", self.at(&args[0], 99));
+                }
+                if matches!(f.as_ref(), Ex::Var(name) if name == "__x86_bits_f32") && args.len() == 1 {
+                    return format!("__builtin_bit_cast(float, (uint32_t){})", self.at(&args[0], 3));
+                }
                 let callee = match &**f {
                     Ex::Var(_) => self.at(f, 0),
                     other => format!("(*{})", self.at(other, 3)),
@@ -1353,8 +3216,65 @@ impl Fmt<'_> {
                 format!("{callee}({})", a.join(", "))
             }
             Ex::Tern(_, a, b) if a == b => self.at(a, ctx),
-            Ex::Tern(c, a, b) => format!("{} ? {} : {}", self.at(c, 15), self.at(a, 15), self.at(b, 15)),
+            Ex::Tern(c, a, b) => {
+                // Address arithmetic is printed in bytes through uintptr_t.
+                // Restore its pointer type in a conditional arm so C does not
+                // mix an integer and a pointer in the conditional operator.
+                let arm = |value: &Ex| {
+                    let shown = self.at(value, 15);
+                    if matches!(value, Ex::Bin("+" | "-", _, _)) {
+                        if let Some(ty) = self.expression_type(value)
+                            .filter(|ty| self.pointer_target(ty).is_some())
+                        {
+                            return format!("({ty})({shown})");
+                        }
+                    }
+                    shown
+                };
+                format!("{} ? {} : {}", self.at(c, 15), arm(a), arm(b))
+            }
             Ex::Bin(op, a, b) => {
+                if *op == "|" {
+                    if let Some(field) = self.signed_bitfield_mask_expression(e) { return field; }
+                }
+                if *op == ">>" {
+                    if let Some(field) = self.signed_bitfield_extract(a, b) { return field; }
+                }
+                if *op == "&" {
+                    if let Some(field) = self.bitfield_extract(a, b) {
+                        return field;
+                    }
+                }
+                if matches!(*op, "&" | "|" | "^" | "<<" | ">>" | "*" | "/" | "%") {
+                    // Lifted register arithmetic may operate on the bits of a
+                    // pointer. C requires an integer cast for these operators.
+                    let operand = |value: &Ex| {
+                        let text = self.at(value, prec(e));
+                        if self.expression_type(value).is_some_and(|ty| self.pointer_target(&ty).is_some()) {
+                            format!("(uintptr_t){text}")
+                        } else { text }
+                    };
+                    let s = format!("{} {op} {}", operand(a), operand(b));
+                    return if prec(e) >= ctx { format!("({s})") } else { s };
+                }
+                // Lifted address arithmetic uses byte offsets. When a pointer
+                // value escapes an indexed/member access, preserve those units
+                // in the emitted expression instead of scaling them again by
+                // the recovered C pointee size.
+                if matches!(*op, "+" | "-") {
+                    let is_ptr = |expr: &Ex| matches!(expr, Ex::Un("&", _)) || self.expression_type(expr)
+                        .is_some_and(|ty| self.pointer_target(&ty).is_some());
+                    let left_pointer = is_ptr(a);
+                    let right_pointer = is_ptr(b);
+                    if left_pointer || (right_pointer && *op == "+") {
+                        let operand = |expr: &Ex, pointer: bool| {
+                            let text = self.at(expr, prec(e));
+                            if pointer { format!("(uintptr_t){text}") } else { text }
+                        };
+                        let s = format!("{} {op} {}", operand(a, left_pointer), operand(b, right_pointer));
+                        return if prec(e) >= ctx { format!("({s})") } else { s };
+                    }
+                }
                 // x + -4  →  x - 4
                 if *op == "+" {
                     if let Ex::Num(n) = **b {
@@ -1413,9 +3333,10 @@ fn mentions(e: &Ex, target: &Ex) -> bool {
     }
     match e {
         Ex::Bin(_, a, b) => mentions(a, target) || mentions(b, target),
-        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => mentions(a, target),
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Member(a, _) => mentions(a, target),
         Ex::Deref(a, _) => matches!(target, Ex::Deref(..)) || mentions(a, target),
         Ex::Call(f, args) => mentions(f, target) || args.iter().any(|a| mentions(a, target)),
+        Ex::Aggregate(_, fields) => fields.iter().any(|(_, value)| mentions(value, target)),
         Ex::Tern(a, b, c) => mentions(a, target) || mentions(b, target) || mentions(c, target),
         _ => false,
     }
@@ -1424,8 +3345,9 @@ fn mentions(e: &Ex, target: &Ex) -> bool {
 fn ex_size(e: &Ex) -> usize {
     match e {
         Ex::Bin(_, a, b) => 1 + ex_size(a) + ex_size(b),
-        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) => 1 + ex_size(a),
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) | Ex::Member(a, _) => 1 + ex_size(a),
         Ex::Call(f, args) => 1 + ex_size(f) + args.iter().map(ex_size).sum::<usize>(),
+        Ex::Aggregate(_, fields) => 1 + fields.iter().map(|(_, value)| ex_size(value)).sum::<usize>(),
         Ex::Tern(a, b, c) => 1 + ex_size(a) + ex_size(b) + ex_size(c),
         _ => 1,
     }
@@ -1435,8 +3357,9 @@ fn has_deref(e: &Ex) -> bool {
     match e {
         Ex::Deref(..) => true,
         Ex::Bin(_, a, b) => has_deref(a) || has_deref(b),
-        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => has_deref(a),
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Member(a, _) => has_deref(a),
         Ex::Call(f, args) => has_deref(f) || args.iter().any(has_deref),
+        Ex::Aggregate(_, fields) => fields.iter().any(|(_, value)| has_deref(value)),
         Ex::Tern(a, b, c) => has_deref(a) || has_deref(b) || has_deref(c),
         _ => false,
     }
@@ -1451,8 +3374,11 @@ fn subst(e: &Ex, from: &Ex, to: &Ex) -> Ex {
         Ex::Un(o, a) => Ex::Un(o, Box::new(subst(a, from, to))),
         Ex::Cast(t, a) => Ex::Cast(t, Box::new(subst(a, from, to))),
         Ex::CastOwned(t, a) => Ex::CastOwned(t.clone(), Box::new(subst(a, from, to))),
+        Ex::Member(a, name) => Ex::Member(Box::new(subst(a, from, to)), name.clone()),
         Ex::Deref(a, s) => Ex::Deref(Box::new(subst(a, from, to)), *s),
         Ex::Call(f, args) => Ex::Call(Box::new(subst(f, from, to)), args.iter().map(|a| subst(a, from, to)).collect()),
+        Ex::Aggregate(ty, fields) => Ex::Aggregate(ty.clone(), fields.iter()
+            .map(|(path, value)| (path.clone(), subst(value, from, to))).collect()),
         Ex::Tern(a, b, c) => Ex::Tern(Box::new(subst(a, from, to)), Box::new(subst(b, from, to)), Box::new(subst(c, from, to))),
         other => other.clone(),
     }
@@ -1472,7 +3398,8 @@ fn definition_still_needed(o: &BlockOut, start: usize, dst: &Ex, has_successors:
             _ => {}
         }
     }
-    has_successors || o.defs.values().any(|e| mentions(e, dst)) || match &o.term {
+    has_successors || o.defs.values().any(|e| mentions(e, dst))
+        || o.term.condret_exprs().any(|e| mentions(e, dst)) || match &o.term {
         Term::Ret(Some(e)) | Term::Indirect(e) => mentions(e, dst),
         Term::Cond { cond, .. } => mentions(cond, dst),
         _ => false,
@@ -1483,7 +3410,7 @@ fn propagate_adjacent_copy(o: &mut BlockOut, has_successors: bool) {
     let mut i = 0;
     while i + 1 < o.stmts.len() {
         let (dst, src) = match &o.stmts[i].1 {
-            Stmt::Assign(Ex::Var(dst), Ex::Var(src)) if (dst.starts_with('v') || dst.starts_with('t')) && dst != src => (dst.clone(), src.clone()),
+            Stmt::Assign(Ex::Var(dst), Ex::Var(src)) if is_generated_temp(&dst) && dst != src => (dst.clone(), src.clone()),
             _ => { i += 1; continue; }
         };
         let from = Ex::Var(dst);
@@ -1515,11 +3442,19 @@ fn propagate_adjacent_copy(o: &mut BlockOut, has_successors: bool) {
             i += 1;
         }
     }
-    if let Some((_, Stmt::Assign(Ex::Var(dst), Ex::Var(src)))) = o.stmts.last() {
+    if let Some((_, Stmt::Assign(Ex::Var(dst), Ex::Var(src)))) =
+        o.stmts.last().filter(|(_, s)| matches!(s, Stmt::Assign(Ex::Var(dst), _) if is_generated_temp(dst)))
+    {
         let dst = Ex::Var(dst.clone());
         let src = Ex::Var(src.clone());
         let replace = |e: &Ex| subst(e, &dst, &src);
         let changed = match &mut o.term {
+            Term::CondRet { cond, value, .. } => {
+                let old = (cond.clone(), value.clone());
+                *cond = replace(cond);
+                *value = value.as_ref().map(replace);
+                old != (cond.clone(), value.clone())
+            }
             Term::Ret(Some(e)) => { let n = replace(e); let changed = n != *e; *e = n; changed }
             Term::Indirect(e) => { let n = replace(e); let changed = n != *e; *e = n; changed }
             Term::Cond { cond, .. } => { let n = replace(cond); let changed = n != *cond; *cond = n; changed }
@@ -1539,7 +3474,7 @@ fn propagate_adjacent_constant(o: &mut BlockOut, has_successors: bool) {
     while i < o.stmts.len() {
         let (dst, value) = match &o.stmts[i].1 {
             Stmt::Assign(Ex::Var(dst), value)
-                if (dst.starts_with('v') || dst.starts_with('t'))
+                if is_generated_temp(&dst)
                     && constant_value(value).is_some() => (dst.clone(), constant_value(value).unwrap()),
             _ => { i += 1; continue; }
         };
@@ -1567,6 +3502,7 @@ fn propagate_adjacent_constant(o: &mut BlockOut, has_successors: bool) {
         if j == o.stmts.len() {
             let old = std::mem::replace(&mut o.term, Term::Stop);
             let (new, did_change) = match old {
+                term @ Term::CondRet { .. } => { let new = term.clone().map_condret(|e| subst(&e, &Ex::Var(dst.clone()), &value)); let changed = new != term; (new, changed) }
                 Term::Ret(Some(expr)) => { let n = subst(&expr, &Ex::Var(dst.clone()), &value); (Term::Ret(Some(n.clone())), n != expr) }
                 Term::Indirect(expr) => { let n = subst(&expr, &Ex::Var(dst.clone()), &value); (Term::Indirect(n.clone()), n != expr) }
                 Term::Cond { cond, taken, fall } => { let n = subst(&cond, &Ex::Var(dst.clone()), &value); (Term::Cond { cond: n.clone(), taken, fall }, n != cond) }
@@ -1596,20 +3532,49 @@ fn constant_value(e: &Ex) -> Option<Ex> {
             Ex::Num(value) => constant_value(if value != 0 { yes } else { no })?,
             _ => return None,
         },
-        Ex::Cast(_, value) | Ex::CastOwned(_, value) => constant_value(value)?,
+        Ex::Cast(ty, value) => fold_integer_cast(ty, constant_value(value)?)?,
+        Ex::CastOwned(ty, value) => fold_integer_cast(ty, constant_value(value)?)?,
         _ => return None,
     };
     matches!(value, Ex::Num(_)).then_some(value)
+}
+
+fn fold_integer_cast(ty: &str, value: Ex) -> Option<Ex> {
+    let Ex::Num(n) = value else { return None };
+    let n = match ty.trim() {
+        "int8_t" => n as i8 as i64,
+        "uint8_t" => n as u8 as i64,
+        "int16_t" => n as i16 as i64,
+        "uint16_t" => n as u16 as i64,
+        "int32_t" => n as i32 as i64,
+        "uint32_t" => n as u32 as i64,
+        "int64_t" => n,
+        "uint64_t" if n >= 0 => n,
+        _ => return None,
+    };
+    Some(Ex::Num(n))
 }
 
 fn fold_expression(e: Ex) -> Ex {
     let folded = match e {
         Ex::Bin(op, left, right) => bin(op, fold_expression(*left), fold_expression(*right)),
         Ex::Un(op, value) => un(op, fold_expression(*value)),
-        Ex::Cast(ty, value) => Ex::Cast(ty, Box::new(fold_expression(*value))),
-        Ex::CastOwned(ty, value) => Ex::CastOwned(ty, Box::new(fold_expression(*value))),
+        Ex::Cast(ty, value) => {
+            let cast = Ex::Cast(ty, Box::new(fold_expression(*value)));
+            if ty.contains('*') || matches!(ty, "float" | "double") { return cast; }
+            cast
+        }
+        Ex::CastOwned(ty, value) => {
+            let preserve = ty.contains('*');
+            let cast = Ex::CastOwned(ty, Box::new(fold_expression(*value)));
+            if preserve { return cast; }
+            cast
+        }
         Ex::Deref(value, size) => Ex::Deref(Box::new(fold_expression(*value)), size),
+        Ex::Member(value, name) => Ex::Member(Box::new(fold_expression(*value)), name),
         Ex::Call(func, args) => Ex::Call(Box::new(fold_expression(*func)), args.into_iter().map(fold_expression).collect()),
+        Ex::Aggregate(ty, fields) => Ex::Aggregate(ty, fields.into_iter()
+            .map(|(path, value)| (path, fold_expression(value))).collect()),
         Ex::Tern(cond, yes, no) => tern(fold_expression(*cond), fold_expression(*yes), fold_expression(*no)),
         other => other,
     };
@@ -1622,7 +3587,7 @@ fn propagate_forward_copy(o: &mut BlockOut, has_successors: bool) {
     let mut i = 0;
     while i < o.stmts.len() {
         let (dst, src) = match &o.stmts[i].1 {
-            Stmt::Assign(Ex::Var(dst), Ex::Var(src)) if (dst.starts_with('v') || dst.starts_with('t')) && dst != src => (dst.clone(), src.clone()),
+            Stmt::Assign(Ex::Var(dst), Ex::Var(src)) if is_generated_temp(&dst) && dst != src => (dst.clone(), src.clone()),
             _ => { i += 1; continue; }
         };
         let mut changed = false;
@@ -1646,6 +3611,7 @@ fn propagate_forward_copy(o: &mut BlockOut, has_successors: bool) {
         if j == o.stmts.len() {
             let old = std::mem::replace(&mut o.term, Term::Stop);
             let (new, did_change) = match old {
+                term @ Term::CondRet { .. } => { let new = term.clone().map_condret(|e| subst(&e, &Ex::Var(dst.clone()), &Ex::Var(src.clone()))); let changed = new != term; (new, changed) }
                 Term::Ret(Some(expr)) => { let new = subst(&expr, &Ex::Var(dst.clone()), &Ex::Var(src.clone())); (Term::Ret(Some(new.clone())), new != expr) }
                 Term::Indirect(expr) => { let new = subst(&expr, &Ex::Var(dst.clone()), &Ex::Var(src.clone())); (Term::Indirect(new.clone()), new != expr) }
                 Term::Cond { cond, taken, fall } => { let new = subst(&cond, &Ex::Var(dst.clone()), &Ex::Var(src.clone())); (Term::Cond { cond: new.clone(), taken, fall }, new != cond) }
@@ -1682,7 +3648,7 @@ fn propagate_single_predecessor_copy(outs: &mut [BlockOut], f: &Function) -> boo
     for source in source_order {
         let Some((dst, src)) = outs[source].stmts.last().and_then(|(_, stmt)| match stmt {
             Stmt::Assign(Ex::Var(dst), Ex::Var(src))
-                if (dst.starts_with('v') || dst.starts_with('t')) && dst != src =>
+                if is_generated_temp(&dst) && dst != src =>
             {
                 Some((dst.clone(), src.clone()))
             }
@@ -1718,6 +3684,11 @@ fn propagate_single_predecessor_copy(outs: &mut [BlockOut], f: &Function) -> boo
             if !stopped {
                 let old = std::mem::replace(&mut outs[ti].term, Term::Stop);
                 let (new, changed) = match old {
+                    term @ Term::CondRet { .. } => {
+                        let new = term.clone().map_condret(|e| subst(&e, &Ex::Var(dst.clone()), &Ex::Var(src.clone())));
+                        let changed = new != term;
+                        (new, changed)
+                    }
                     Term::Ret(Some(expr)) => {
                         let n = subst(&expr, &Ex::Var(dst.clone()), &Ex::Var(src.clone()));
                         (Term::Ret(Some(n.clone())), n != expr)
@@ -1763,7 +3734,7 @@ fn propagate_single_predecessor_constant(outs: &mut [BlockOut], f: &Function) ->
     for source in source_order {
         let Some((dst, value)) = outs[source].stmts.last().and_then(|(_, stmt)| match stmt {
             Stmt::Assign(Ex::Var(dst), value)
-                if (dst.starts_with('v') || dst.starts_with('t'))
+                if is_generated_temp(&dst)
                     && constant_value(value).is_some() => Some((dst.clone(), constant_value(value).unwrap())),
             _ => None,
         }) else { continue };
@@ -1794,6 +3765,11 @@ fn propagate_single_predecessor_constant(outs: &mut [BlockOut], f: &Function) ->
             if !stopped {
                 let term = std::mem::replace(&mut outs[ti].term, Term::Stop);
                 let (new, changed) = match term {
+                    term @ Term::CondRet { .. } => {
+                        let new = term.clone().map_condret(|e| subst(&e, &Ex::Var(dst.clone()), &value));
+                        let changed = new != term;
+                        (new, changed)
+                    }
                     Term::Ret(Some(expr)) => {
                         let n = subst(&expr, &Ex::Var(dst.clone()), &value);
                         (Term::Ret(Some(n.clone())), n != expr)
@@ -1843,7 +3819,7 @@ fn propagate_single_predecessor_expression(outs: &mut [BlockOut], f: &Function, 
         source_values.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (dst, value) in source_values {
             let value_size = ex_size(value);
-            if !(dst.starts_with('v') || dst.starts_with('t'))
+            if !is_generated_temp(&dst)
                 || value_size <= 1
                 || value_size > MAX_SOURCE_EXPRESSION_NODES
                 || !merge_safe_expression(value)
@@ -1878,6 +3854,9 @@ fn propagate_single_predecessor_expression(outs: &mut [BlockOut], f: &Function, 
                     outs[target_index].defs.values().fold(0usize, |total, expression| total.saturating_add(count_uses(expression)))
                 );
                 match &outs[target_index].term {
+                    term @ Term::CondRet { .. } => {
+                        for expr in term.condret_exprs() { target_uses = target_uses.saturating_add(count_uses(expr)); }
+                    }
                     Term::Ret(Some(expr)) | Term::Indirect(expr) => target_uses = target_uses.saturating_add(count_uses(expr)),
                     Term::Cond { cond, .. } => target_uses = target_uses.saturating_add(count_uses(cond)),
                     _ => {}
@@ -1912,6 +3891,7 @@ fn propagate_single_predecessor_expression(outs: &mut [BlockOut], f: &Function, 
                     }
                     let old = std::mem::replace(&mut outs[target_index].term, Term::Stop);
                     let new = match old.clone() {
+                        term @ Term::CondRet { .. } => term.map_condret(|e| subst(&e, &Ex::Var(dst.clone()), value)),
                         Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), value))),
                         Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), value)),
                         Term::Cond { cond, taken, fall } => Term::Cond {
@@ -1939,12 +3919,12 @@ fn merge_safe_expression(e: &Ex) -> bool {
         match e {
             Ex::Num(_) | Ex::Var(_) => true,
             Ex::Bin(_, a, b) => visit(a, budget) && visit(b, budget),
-            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => visit(a, budget),
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Member(a, _) => visit(a, budget),
             Ex::Tern(condition, yes, no) => {
                 visit(condition, budget) && visit(yes, budget) && visit(no, budget)
             }
             // Do not duplicate loads, calls, or opaque expressions across a merge.
-            Ex::Deref(..) | Ex::Call(..) | Ex::Raw(..) => false,
+            Ex::Deref(..) | Ex::Call(..) | Ex::Aggregate(..) | Ex::Raw(..) => false,
         }
     }
     visit(e, &mut 256)
@@ -1972,6 +3952,60 @@ fn reaching_merge_values(out: &BlockOut) -> HashMap<String, Ex> {
     candidates.into_iter().filter_map(|(dst, value)| value.map(|value| (dst, value))).collect()
 }
 
+/// Track pure temporary definitions through forward edges. Values survive a
+/// block only when every incoming path agrees and the block preserves all
+/// inputs. Back edges are excluded so loop-carried values cannot be guessed.
+fn forward_merge_values(outs: &[BlockOut], f: &Function, incoming: &[Vec<usize>]) -> Vec<HashMap<String, Ex>> {
+    const MAX_VALUES: usize = 256;
+    const MAX_NODES: usize = 65_536;
+    let mut result = vec![HashMap::<String, Ex>::new(); outs.len()];
+    let mut order: Vec<_> = (0..outs.len()).collect();
+    order.sort_by_key(|&block| f.blocks[block].start);
+    let mut budget = MAX_NODES;
+    for block in order {
+        if budget == 0 { break; }
+        let preds = &incoming[block];
+        let mut values = HashMap::new();
+        if let Some(&first) = preds.first() {
+            if preds.iter().all(|&pred| f.blocks[pred].start < f.blocks[block].start) {
+                let mut names: Vec<_> = result[first].keys().collect();
+                names.sort();
+                for name in names {
+                    if values.len() >= MAX_VALUES { break; }
+                    let value = &result[first][name];
+                    if preds.iter().skip(1).all(|&pred| result[pred].get(name) == Some(value)) {
+                        values.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        let writes: HashSet<_> = outs[block].stmts.iter().filter_map(|(_, stmt)| match stmt {
+            Stmt::Assign(Ex::Var(name), _) => Some(name.clone()), _ => None,
+        }).chain(outs[block].defs.keys().map(|reg| reg_name(*reg))).collect();
+        values.retain(|name, value| {
+            if writes.contains(name) { return false; }
+            let mut inputs = HashMap::new();
+            count_vars(value, &mut inputs);
+            !inputs.keys().any(|input| writes.contains(input))
+        });
+        let mut local: Vec<_> = reaching_merge_values(&outs[block]).into_iter().collect();
+        local.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, value) in local {
+            if values.len() >= MAX_VALUES { break; }
+            if !is_generated_temp(&name) || ex_size(&value) > 128 { continue; }
+            let mut inputs = HashMap::new();
+            count_vars(&value, &mut inputs);
+            if outs[block].defs.keys().any(|reg| inputs.contains_key(&reg_name(*reg))) { continue; }
+            values.insert(name, value);
+        }
+        let cost = values.values().fold(0usize, |total, value| total.saturating_add(ex_size(value)));
+        if cost > budget { break; }
+        budget -= cost;
+        result[block] = values;
+    }
+    result
+}
+
 /// Fold a value through a merge block when every incoming edge assigns the
 /// same temporary from the same side-effect-free expression. This extends
 /// copy/constant propagation without requiring a complete SSA graph.
@@ -1983,7 +4017,7 @@ fn propagate_convergent_copy(outs: &mut [BlockOut], f: &Function) -> bool {
             if let Some(&ti) = index.get(target) { incoming[ti].push(source); }
         }
     }
-    let reaching: Vec<HashMap<String, Ex>> = outs.iter().map(reaching_merge_values).collect();
+    let reaching = forward_merge_values(outs, f, &incoming);
     let mut any_changed = false;
     let mut merge_order: Vec<usize> = (0..f.blocks.len()).collect();
     merge_order.sort_by_key(|&i| f.blocks[i].start);
@@ -1991,50 +4025,55 @@ fn propagate_convergent_copy(outs: &mut [BlockOut], f: &Function) -> bool {
         let preds = &incoming[target];
         if preds.len() < 2 { continue; }
         if preds.iter().any(|&p| f.blocks[p].start >= f.blocks[target].start) { continue; }
-        let mut candidate_names = HashSet::new();
-        let mut candidate = None;
-        for (_, stmt) in &outs[preds[0]].stmts {
-            let Stmt::Assign(Ex::Var(dst), _) = stmt else { continue };
-            if !(dst.starts_with('v') || dst.starts_with('t')) || !candidate_names.insert(dst.clone()) { continue; }
-            let Some(value) = reaching[preds[0]].get(dst) else { continue };
-            if preds.iter().skip(1).all(|&pred| reaching[pred].get(dst) == Some(value)) {
-                candidate = Some((dst.clone(), value));
-                break;
+        let mut candidates: Vec<_> = reaching[preds[0]].iter()
+            .filter(|(dst, value)| is_generated_temp(dst)
+                && ex_size(value) <= 128
+                && preds.iter().skip(1).all(|&pred| reaching[pred].get(*dst) == Some(*value)))
+            .map(|(dst, value)| (dst.clone(), value.clone()))
+            .collect();
+        candidates.sort_by(|(left, _), (right, _)| left.cmp(right));
+        // Bound work per merge while allowing independent values to propagate
+        // in the same pass, including when the first value has no uses.
+        for (dst, value) in candidates.into_iter().take(32) {
+            let mut value_vars = HashMap::new();
+            count_vars(&value, &mut value_vars);
+            // A register mentioned by the expression may have been overwritten
+            // by the time the predecessor exits.
+            if preds.iter().any(|&pred| outs[pred].defs.keys()
+                .any(|register| value_vars.contains_key(&reg_name(*register))))
+            { continue; }
+            let mut stopped = false;
+            let mut changed = false;
+            for (_, stmt) in &mut outs[target].stmts {
+                if writes_var(stmt, &dst) || value_vars.keys().any(|name| writes_var(stmt, name)) { stopped = true; break; }
+                let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
+                let new = match old.clone() {
+                    Stmt::Assign(left, right) => Stmt::Assign(subst(&left, &Ex::Var(dst.clone()), &value), subst(&right, &Ex::Var(dst.clone()), &value)),
+                    Stmt::Expr(expr) => Stmt::Expr(subst(&expr, &Ex::Var(dst.clone()), &value)),
+                    Stmt::Comment(text) => Stmt::Comment(text),
+                };
+                changed |= old != new;
+                *stmt = new;
             }
-        }
-        let Some((dst, value)) = candidate else { continue };
-        let mut value_vars = HashMap::new();
-        count_vars(&value, &mut value_vars);
-        let mut stopped = false;
-        let mut changed = false;
-        for (_, stmt) in &mut outs[target].stmts {
-            if writes_var(stmt, &dst) || value_vars.keys().any(|name| writes_var(stmt, name)) { stopped = true; break; }
-            let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
-            let new = match old.clone() {
-                Stmt::Assign(left, right) => Stmt::Assign(subst(&left, &Ex::Var(dst.clone()), &value), subst(&right, &Ex::Var(dst.clone()), &value)),
-                Stmt::Expr(expr) => Stmt::Expr(subst(&expr, &Ex::Var(dst.clone()), &value)),
-                Stmt::Comment(text) => Stmt::Comment(text),
-            };
-            changed |= old != new;
-            *stmt = new;
-        }
-        if !stopped {
-            for expression in outs[target].defs.values_mut() {
-                let new = subst(expression, &Ex::Var(dst.clone()), &value);
-                changed |= *expression != new;
-                *expression = new;
+            if !stopped {
+                for expression in outs[target].defs.values_mut() {
+                    let new = subst(expression, &Ex::Var(dst.clone()), &value);
+                    changed |= *expression != new;
+                    *expression = new;
+                }
+                let term = std::mem::replace(&mut outs[target].term, Term::Stop);
+                let new = match term.clone() {
+                    term @ Term::CondRet { .. } => term.map_condret(|e| subst(&e, &Ex::Var(dst.clone()), &value)),
+                    Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
+                    Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), &value)),
+                    Term::Cond { cond, taken, fall } => Term::Cond { cond: subst(&cond, &Ex::Var(dst.clone()), &value), taken, fall },
+                    other => other,
+                };
+                changed |= term != new;
+                outs[target].term = new;
             }
-            let term = std::mem::replace(&mut outs[target].term, Term::Stop);
-            let new = match term.clone() {
-                Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
-                Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), &value)),
-                Term::Cond { cond, taken, fall } => Term::Cond { cond: subst(&cond, &Ex::Var(dst), &value), taken, fall },
-                other => other,
-            };
-            changed |= term != new;
-            outs[target].term = new;
+            any_changed |= changed;
         }
-        any_changed |= changed;
     }
     any_changed
 }
@@ -2055,54 +4094,173 @@ fn propagate_convergent_constant(outs: &mut [BlockOut], f: &Function) -> bool {
     merge_order.sort_by_key(|&i| f.blocks[i].start);
     for target in merge_order {
         let preds = &incoming[target];
-        if preds.len() < 2 { continue; }
-        if preds.iter().any(|&p| f.blocks[p].start >= f.blocks[target].start) { continue; }
-        let mut candidate_names = HashSet::new();
-        let mut candidate = None;
-        for (_, stmt) in &outs[preds[0]].stmts {
-            let Stmt::Assign(Ex::Var(dst), _) = stmt else { continue };
-            if !(dst.starts_with('v') || dst.starts_with('t')) || !candidate_names.insert(dst.clone()) { continue; }
-            let Some(value) = reaching[preds[0]].get(dst).and_then(constant_value) else { continue };
+        // Every predecessor must establish the literal locally, including
+        // loop back edges. The entry block also has an implicit caller edge.
+        if preds.len() < 2 || target == 0 { continue; }
+        let mut candidates: Vec<_> = reaching[preds[0]].iter().filter_map(|(dst, value)| {
+            if !is_generated_temp(dst) { return None; }
+            let value = constant_value(value)?;
             if preds.iter().skip(1).all(|&pred| {
                 reaching[pred].get(dst).and_then(constant_value).as_ref() == Some(&value)
             }) {
-                candidate = Some((dst.clone(), value));
-                break;
+                Some((dst.clone(), value))
+            } else { None }
+        }).collect();
+        candidates.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut propagated = 0;
+        for (dst, value) in candidates {
+            if propagated >= 32 { break; }
+            let mut stopped = false;
+            let mut changed = false;
+            for (_, stmt) in &mut outs[target].stmts {
+                if writes_var(stmt, &dst) { stopped = true; break; }
+                let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
+                let new = match old.clone() {
+                    Stmt::Assign(left, right) => Stmt::Assign(subst(&left, &Ex::Var(dst.clone()), &value), subst(&right, &Ex::Var(dst.clone()), &value)),
+                    Stmt::Expr(expr) => Stmt::Expr(subst(&expr, &Ex::Var(dst.clone()), &value)),
+                    Stmt::Comment(text) => Stmt::Comment(text),
+                };
+                changed |= old != new;
+                *stmt = new;
             }
-        }
-        let Some((dst, value)) = candidate else { continue };
-        let mut stopped = false;
-        let mut changed = false;
-        for (_, stmt) in &mut outs[target].stmts {
-            if writes_var(stmt, &dst) { stopped = true; break; }
-            let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
-            let new = match old.clone() {
-                Stmt::Assign(left, right) => Stmt::Assign(subst(&left, &Ex::Var(dst.clone()), &value), subst(&right, &Ex::Var(dst.clone()), &value)),
-                Stmt::Expr(expr) => Stmt::Expr(subst(&expr, &Ex::Var(dst.clone()), &value)),
-                Stmt::Comment(text) => Stmt::Comment(text),
-            };
-            changed |= old != new;
-            *stmt = new;
-        }
-        if !stopped {
-            for expression in outs[target].defs.values_mut() {
-                let new = subst(expression, &Ex::Var(dst.clone()), &value);
-                changed |= *expression != new;
-                *expression = new;
+            if !stopped {
+                for expression in outs[target].defs.values_mut() {
+                    let new = subst(expression, &Ex::Var(dst.clone()), &value);
+                    changed |= *expression != new;
+                    *expression = new;
+                }
+                let term = std::mem::replace(&mut outs[target].term, Term::Stop);
+                let new = match term.clone() {
+                    term @ Term::CondRet { .. } => term.map_condret(|e| subst(&e, &Ex::Var(dst.clone()), &value)),
+                    Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
+                    Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), &value)),
+                    Term::Cond { cond, taken, fall } => Term::Cond { cond: subst(&cond, &Ex::Var(dst), &value), taken, fall },
+                    other => other,
+                };
+                changed |= term != new;
+                outs[target].term = new;
             }
-            let term = std::mem::replace(&mut outs[target].term, Term::Stop);
-            let new = match term.clone() {
-                Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
-                Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), &value)),
-                Term::Cond { cond, taken, fall } => Term::Cond { cond: subst(&cond, &Ex::Var(dst), &value), taken, fall },
-                other => other,
-            };
-            changed |= term != new;
-            outs[target].term = new;
+            any_changed |= changed;
+            if changed { propagated += 1; }
         }
-        any_changed |= changed;
     }
     any_changed
+}
+
+/// Recover literals across chains and loop edges using a forward must analysis.
+/// A fact survives a join only when every reachable predecessor agrees.
+fn propagate_cfg_constants(outs: &mut [BlockOut], f: &Function) -> bool {
+    type Facts = HashMap<String, Ex>;
+    const MAX_FACTS: usize = 128;
+    if outs.is_empty() || outs.len() != f.blocks.len() { return false; }
+    let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let Some(&entry) = index.get(&f.start) else { return false };
+    let mut preds = vec![Vec::new(); outs.len()];
+    let mut succs = vec![Vec::new(); outs.len()];
+    for (i, block) in f.blocks.iter().enumerate() {
+        for (target, _) in &block.succs {
+            if let Some(&j) = index.get(target) { preds[j].push(i); succs[i].push(j); }
+        }
+    }
+    fn replace(e: &Ex, facts: &Facts) -> Ex {
+        let mut used = HashMap::new();
+        count_vars(e, &mut used);
+        let mut result = e.clone();
+        for name in used.keys() {
+            if let Some(value) = facts.get(name) {
+                result = subst(&result, &Ex::Var(name.clone()), value);
+            }
+        }
+        result
+    }
+    fn barrier(e: &Ex) -> bool {
+        match e {
+            Ex::Call(..) | Ex::Raw(..) => true,
+            Ex::Bin(_, a, b) => barrier(a) || barrier(b),
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) | Ex::Member(a, _) => barrier(a),
+            Ex::Tern(a, b, c) => barrier(a) || barrier(b) || barrier(c),
+            Ex::Aggregate(_, fields) => fields.iter().any(|(_, v)| barrier(v)),
+            _ => false,
+        }
+    }
+    fn transfer(stmt: &Stmt, facts: &mut Facts) {
+        match stmt {
+            Stmt::Assign(Ex::Var(dst), rhs) => {
+                let value = if is_generated_temp(dst) && ex_size(rhs) <= 128 {
+                    constant_value(&replace(rhs, facts))
+                } else { None };
+                if barrier(rhs) { facts.clear(); }
+                facts.remove(dst);
+                if let Some(value) = value {
+                    if facts.len() < MAX_FACTS { facts.insert(dst.clone(), value); }
+                }
+            }
+            Stmt::Assign(..) => facts.clear(),
+            Stmt::Expr(e) if barrier(e) => facts.clear(),
+            _ => {}
+        }
+    }
+    let mut incoming: Vec<Option<Facts>> = vec![None; outs.len()];
+    let mut outgoing: Vec<Option<Facts>> = vec![None; outs.len()];
+    let mut work = vec![entry];
+    let mut queued = vec![false; outs.len()];
+    queued[entry] = true;
+    let mut budget = outs.len().saturating_mul(16).saturating_add(1024);
+    while let Some(i) = work.pop() {
+        if budget == 0 { return false; }
+        budget -= 1;
+        queued[i] = false;
+        let mut facts = if i == entry { Facts::new() } else {
+            let mut reachable = preds[i].iter().filter_map(|&p| outgoing[p].as_ref());
+            let Some(first) = reachable.next() else { continue };
+            let mut facts = first.clone();
+            for other in reachable { facts.retain(|name, value| other.get(name) == Some(value)); }
+            facts
+        };
+        incoming[i] = Some(facts.clone());
+        for (_, stmt) in &outs[i].stmts { transfer(stmt, &mut facts); }
+        for reg in outs[i].defs.keys() { facts.remove(&reg_name(*reg)); }
+        if outgoing[i].as_ref() != Some(&facts) {
+            outgoing[i] = Some(facts);
+            for &next in &succs[i] {
+                if !queued[next] { queued[next] = true; work.push(next); }
+            }
+        }
+    }
+    let mut changed = false;
+    for (i, out) in outs.iter_mut().enumerate() {
+        let Some(mut facts) = incoming[i].take() else { continue };
+        if facts.is_empty() { continue; }
+        for (_, stmt) in &mut out.stmts {
+            let original = stmt.clone();
+            match stmt {
+                Stmt::Assign(lhs, rhs) => {
+                    if !matches!(lhs, Ex::Var(_)) { *lhs = replace(lhs, &facts); }
+                    *rhs = replace(rhs, &facts);
+                }
+                Stmt::Expr(e) => *e = replace(e, &facts),
+                _ => {}
+            }
+            changed |= *stmt != original;
+            transfer(&original, &mut facts);
+        }
+        for value in out.defs.values_mut() {
+            let new = replace(value, &facts);
+            changed |= *value != new;
+            *value = new;
+        }
+        let old = std::mem::replace(&mut out.term, Term::Stop);
+        let new = match old.clone() {
+            term @ Term::CondRet { .. } => term.map_condret(|e| replace(&e, &facts)),
+            Term::Ret(Some(e)) => Term::Ret(Some(replace(&e, &facts))),
+            Term::Indirect(e) => Term::Indirect(replace(&e, &facts)),
+            Term::Cond { cond, taken, fall } => Term::Cond { cond: replace(&cond, &facts), taken, fall },
+            other => other,
+        };
+        changed |= old != new;
+        out.term = new;
+    }
+    changed
 }
 
 /// Replace a two-arm phi at a bounded linear diamond merge with a conditional
@@ -2224,16 +4382,18 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
         let then_chain = forward_chain(then_index);
         let else_chain = forward_chain(else_index);
         let mut merge_path: Option<(usize, usize, usize, usize)> = None;
-        for then_pos in 1..then_chain.len() {
-            for else_pos in 1..else_chain.len() {
+        for then_pos in 0..then_chain.len() {
+            for else_pos in 0..else_chain.len() {
                 if remaining_path_checks == 0 { break; }
                 remaining_path_checks -= 1;
                 let target = then_chain[then_pos];
                 if target != else_chain[else_pos] { continue; }
                 let then_path = &then_chain[..then_pos];
                 let else_path = &else_chain[..else_pos];
-                let then_pred = *then_path.last().unwrap();
-                let else_pred = *else_path.last().unwrap();
+                // A conditional can jump directly to the merge on one
+                // edge. In that case the branch itself is the predecessor.
+                let then_pred = then_path.last().copied().unwrap_or(branch);
+                let else_pred = else_path.last().copied().unwrap_or(branch);
                 if then_pred == else_pred
                     || incoming[target].len() != 2
                     || !incoming[target].contains(&then_pred)
@@ -2252,8 +4412,8 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
         let Some((_, then_pos, else_pos, target)) = merge_path else { continue };
         let then_path = &then_chain[..then_pos];
         let else_path = &else_chain[..else_pos];
-        let then_pred = *then_path.last().unwrap();
-        let else_pred = *else_path.last().unwrap();
+        let then_pred = then_path.last().copied().unwrap_or(branch);
+        let else_pred = else_path.last().copied().unwrap_or(branch);
 
             let mut candidates = HashSet::new();
             candidates.extend(outgoing_reaching[then_pred].keys().cloned());
@@ -2261,7 +4421,7 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
             let mut candidates: Vec<_> = candidates.into_iter().collect();
             candidates.sort();
             for dst in candidates {
-                if !(dst.starts_with('v') || dst.starts_with('t')) { continue; }
+                if !is_generated_temp(&dst) { continue; }
                 let Some(then_value) = outgoing_reaching[then_pred].get(&dst) else { continue };
                 let Some(else_value) = outgoing_reaching[else_pred].get(&dst) else { continue };
                 if !merge_safe_expression(then_value) || !merge_safe_expression(else_value) { continue; }
@@ -2269,6 +4429,15 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
                 let else_value = fold_expression(else_value.clone());
                 if then_value == else_value { continue; }
                 let value = Ex::Tern(Box::new(cond.clone()), Box::new(then_value.clone()), Box::new(else_value.clone()));
+                let mut value_inputs = HashMap::new();
+                count_vars(&value, &mut value_inputs);
+                if value_inputs.contains_key(&dst) { continue; }
+                // Register definitions have no statement ordering. Avoid
+                // substituting an expression whose inputs may be overwritten
+                // before its use in this block.
+                if outs[target].defs.keys().any(|r| value_inputs.contains_key(&reg_name(*r))) {
+                    continue;
+                }
 
                 // The condition is re-evaluated at the merge, so its inputs
                 // must survive every block on either arm. The outgoing value
@@ -2303,7 +4472,10 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
                 let mut stopped = false;
                 let mut changed = false;
                 for (_, stmt) in &mut outs[target].stmts {
-                    if writes_var(stmt, &dst) { stopped = true; break; }
+                    if writes_var(stmt, &dst) || value_inputs.keys().any(|input| writes_var(stmt, input)) {
+                        stopped = true;
+                        break;
+                    }
                     let old = std::mem::replace(stmt, Stmt::Comment(String::new()));
                     let new = match old.clone() {
                         Stmt::Assign(left, right) => Stmt::Assign(
@@ -2324,6 +4496,7 @@ fn propagate_diamond_value(outs: &mut [BlockOut], f: &Function) -> bool {
                     }
                     let term = std::mem::replace(&mut outs[target].term, Term::Stop);
                     let new = match term.clone() {
+                        term @ Term::CondRet { .. } => term.map_condret(|e| subst(&e, &Ex::Var(dst.clone()), &value)),
                         Term::Ret(Some(expr)) => Term::Ret(Some(subst(&expr, &Ex::Var(dst.clone()), &value))),
                         Term::Indirect(expr) => Term::Indirect(subst(&expr, &Ex::Var(dst.clone()), &value)),
                         Term::Cond { cond, taken, fall } => Term::Cond {
@@ -2344,7 +4517,7 @@ fn inline_adjacent_call_temp(o: &mut BlockOut) {
     let mut i = 0;
     while i + 1 < o.stmts.len() {
         let (tmp, call) = match &o.stmts[i].1 {
-            Stmt::Assign(Ex::Var(tmp), Ex::Call(_, _)) if tmp.starts_with('v') || tmp.starts_with('t') => (tmp.clone(), o.stmts[i].1.clone()),
+            Stmt::Assign(Ex::Var(tmp), Ex::Call(_, _)) if is_generated_temp(tmp) => (tmp.clone(), o.stmts[i].1.clone()),
             _ => { i += 1; continue; }
         };
         let (left, used) = match &o.stmts[i + 1].1 {
@@ -2355,7 +4528,7 @@ fn inline_adjacent_call_temp(o: &mut BlockOut) {
             Stmt::Assign(l, r) => mentions(l, &Ex::Var(tmp.clone())) || mentions(r, &Ex::Var(tmp.clone())),
             Stmt::Expr(e) => mentions(e, &Ex::Var(tmp.clone())),
             Stmt::Comment(_) => false,
-        }) || match &o.term {
+        }) || o.term.condret_exprs().any(|e| mentions(e, &Ex::Var(tmp.clone()))) || match &o.term {
             Term::Ret(Some(e)) | Term::Indirect(e) => mentions(e, &Ex::Var(tmp.clone())),
             Term::Cond { cond, .. } => mentions(cond, &Ex::Var(tmp.clone())),
             _ => false,
@@ -2386,6 +4559,780 @@ fn typed_call_value(proto: Option<&crate::protos::Proto>, call: Ex) -> Ex {
     }
 }
 
+fn scalar_float(ty: &str) -> bool {
+    matches!(ty.trim(), "float" | "double")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X64Argument {
+    Register(u8),
+    /// Byte offset from the callee's entry stack pointer, including the return address.
+    Stack(i64),
+}
+
+/// Locations for fixed scalar x64 signatures. Aggregates and variadic calls
+/// require additional ABI rules.
+fn x64_scalar_arguments(conv: CallConv, proto: &crate::protos::Proto) -> Option<Vec<X64Argument>> {
+    x64_scalar_arguments_impl(conv, proto, false)
+}
+
+fn x64_entry_scalar_arguments(conv: CallConv, proto: &crate::protos::Proto) -> Option<Vec<X64Argument>> {
+    x64_scalar_arguments_impl(conv, proto, true)
+}
+
+fn x64_scalar_arguments_impl(conv: CallConv, proto: &crate::protos::Proto, entry: bool) -> Option<Vec<X64Argument>> {
+    if proto.variadic { return None; }
+    let integer_registers = conv.arg_regs();
+    if !matches!(conv, CallConv::Win64 | CallConv::SysV64) { return None; }
+    let mut integer = 0usize;
+    let mut floating = 0usize;
+    let mut stack = 0i64;
+    let mut result = Vec::new();
+    for (position, (ty, _)) in proto.params.iter().enumerate() {
+        if ty.trim() == "long double" && entry && conv == CallConv::SysV64 {
+            // SysV AMD64 passes the 80-bit value in a 16-byte aligned stack slot.
+            stack = (stack + 1) & !1;
+            result.push(X64Argument::Stack(8 + stack * 8));
+            stack += 2;
+            continue;
+        }
+        if ty.contains('[') || ty.trim() == "long double"
+            || (!ty.contains('*') && (ty.trim_start().starts_with("struct ") || ty.trim_start().starts_with("union "))) {
+            return None;
+        }
+        let register = if scalar_float(ty) {
+            let slot = if conv == CallConv::Win64 { position } else { floating };
+            floating += 1;
+            (slot < if conv == CallConv::Win64 { 4 } else { 8 }).then_some(16 + slot as u8)
+        } else {
+            let slot = if conv == CallConv::Win64 { position } else { integer };
+            integer += 1;
+            integer_registers.get(slot).and_then(|name| GPR.iter().position(|reg| reg == name)).map(|i| i as u8)
+        };
+        result.push(if let Some(register) = register {
+            X64Argument::Register(register)
+        } else {
+            let offset = if conv == CallConv::Win64 { 40 } else { 8 } + stack * 8;
+            stack += 1;
+            X64Argument::Stack(offset)
+        });
+    }
+    Some(result)
+}
+
+/// Map fixed SysV entry arguments, including register and stack records.
+/// Reject unsupported classes as a whole.
+type SysvStackFields = HashMap<i64, (u8, String)>;
+
+enum SysvCallArgument {
+    Scalar(X64Argument),
+    Record(String, Vec<(String, String, u8, u8)>),
+    StackRecord(String, i64, Vec<(u32, u8, String, String)>),
+    IndirectRecord(String, X64Argument, Vec<(u32, u8, String, String)>),
+}
+
+fn format_position(bytes: &[u8], at: &mut usize) -> Option<Option<usize>> {
+    let start = *at;
+    let mut end = start;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) { end += 1; }
+    if end == start || bytes.get(end) != Some(&b'$') { return Some(None); }
+    let n = std::str::from_utf8(&bytes[start..end]).ok()?.parse::<usize>().ok()?;
+    if !(1..=64).contains(&n) { return None; }
+    *at = end + 1;
+    Some(Some(n - 1))
+}
+fn format_record(types: &mut Vec<Option<String>>, mode: &mut Option<bool>, position: Option<usize>, ty: &str) -> Option<()> {
+    let numbered = position.is_some();
+    if mode.is_some_and(|previous| previous != numbered) { return None; }
+    *mode = Some(numbered);
+    let index = position.unwrap_or(types.len());
+    if index >= 64 { return None; }
+    if types.len() <= index { types.resize(index + 1, None); }
+    match &types[index] {
+        Some(previous) if previous != ty => None,
+        _ => { types[index] = Some(ty.into()); Some(()) }
+}
+}
+
+/// Render a decoded format as a C string literal.
+fn format_c_literal(format: &str, wide: bool) -> String {
+    let escaped = format.chars().map(|ch| match ch {
+        '\n' => "\\n".into(), '\r' => "\\r".into(), '\t' => "\\t".into(),
+        '\\' => "\\\\".into(), '"' => "\\\"".into(),
+        c if c.is_ascii() && !c.is_control() => c.to_string(),
+        c if c.is_ascii() => format!("\\{:03o}", u32::from(c)),
+        c if wide && u32::from(c) <= 0xffff => format!("\\u{:04X}", u32::from(c)),
+        c if wide => format!("\\U{:08X}", u32::from(c)),
+        c => c.to_string(),
+    }).collect::<String>();
+    format!("{}\"{escaped}\"", if wide { "L" } else { "" })
+}
+
+/// Format argument position and whether the conversion is scanf-style.
+fn format_spec(name: &str) -> Option<(usize, bool)> {
+    Some(match name.trim_start_matches('_') {
+            "printf" => (0, false), "fprintf" | "sprintf" | "asprintf" => (1, false),
+            "snprintf" => (2, false), "scanf" => (0, true),
+            "sscanf" | "fscanf" => (1, true),
+            "printf_chk" => (1, false),
+            "fprintf_chk" | "asprintf_chk" | "dprintf_chk" => (2, false),
+            "sprintf_chk" => (3, false), "snprintf_chk" => (4, false),
+            "wprintf" => (0, false), "fwprintf" => (1, false), "swprintf" => (2, false),
+            "wscanf" => (0, true), "fwscanf" => (1, true), "swscanf" => (1, true),
+            _ => return None,
+        })
+
+}
+
+/// Types consumed by a printf format after C default promotions.
+/// Reject mixed numbering, gaps and conflicting uses of the same argument.
+fn printf_argument_types(format: &str) -> Option<Vec<String>> {
+    let bytes = format.as_bytes();
+    let mut at = 0;
+    let mut types = Vec::new();
+    let mut numbered = None;
+    while at < bytes.len() {
+        if bytes[at] != b'%' { at += 1; continue; }
+        at += 1;
+        if bytes.get(at) == Some(&b'%') { at += 1; continue; }
+        let argument = format_position(bytes, &mut at)?;
+        while bytes.get(at).is_some_and(|b| b"-+ #0'".contains(b)) { at += 1; }
+        if bytes.get(at) == Some(&b'*') {
+            at += 1;
+            let width = format_position(bytes, &mut at)?;
+            format_record(&mut types, &mut numbered, width, "int32_t")?;
+        } else {
+            while bytes.get(at).is_some_and(u8::is_ascii_digit) { at += 1; }
+        }
+        if bytes.get(at) == Some(&b'.') {
+            at += 1;
+            if bytes.get(at) == Some(&b'*') {
+                at += 1;
+                let precision = format_position(bytes, &mut at)?;
+                format_record(&mut types, &mut numbered, precision, "int32_t")?;
+            } else {
+                while bytes.get(at).is_some_and(u8::is_ascii_digit) { at += 1; }
+            }
+        }
+        let length = if bytes.get(at..at + 2).is_some_and(|s| s == b"hh" || s == b"ll") {
+            let len = &format[at..at + 2]; at += 2; len
+        } else if bytes.get(at).is_some_and(|b| b"hljztL".contains(b)) {
+            let len = &format[at..at + 1]; at += 1; len
+        } else { "" };
+        let conversion = *bytes.get(at)?;
+        at += 1;
+        let ty = match (conversion, length) {
+            (b'd' | b'i', "" | "h" | "hh") => "int32_t",
+            (b'u' | b'o' | b'x' | b'X', "" | "h" | "hh") => "uint32_t",
+            (b'd' | b'i', "l") => "long",
+            (b'u' | b'o' | b'x' | b'X', "l") => "unsigned long",
+            (b'd' | b'i', "ll") => "long long",
+            (b'u' | b'o' | b'x' | b'X', "ll") => "unsigned long long",
+            (b'd' | b'i', "j") => "intmax_t",
+            (b'u' | b'o' | b'x' | b'X', "j") => "uintmax_t",
+            (b'd' | b'i', "z") => "ssize_t",
+            (b'd' | b'i', "t") => "ptrdiff_t",
+            (b'u' | b'o' | b'x' | b'X', "z") => "size_t",
+            (b'u' | b'o' | b'x' | b'X', "t") => "uintptr_t",
+            (b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A', "" | "l") => "double",
+            (b'c', "") => "int32_t",
+            (b'c', "l") => "wint_t",
+            (b's', "") => "const char *",
+            (b's', "l") => "const wchar_t *",
+            (b'p', "") => "void *",
+            (b'n', "hh") => "signed char *",
+            (b'n', "h") => "short *",
+            (b'n', "") => "int *",
+            (b'n', "l") => "long *",
+            (b'n', "ll") => "long long *",
+            (b'n', "j") => "intmax_t *",
+            (b'n', "z" | "t") => "ptrdiff_t *",
+            _ => return None,
+        };
+        format_record(&mut types, &mut numbered, argument, ty)?;
+    }
+    types.into_iter().collect()
+}
+
+/// Destination pointer types for scanf conversions, including POSIX positions.
+fn scanf_argument_types(format: &str) -> Option<Vec<String>> {
+    let bytes = format.as_bytes();
+    let (mut at, mut types, mut numbered) = (0, Vec::new(), None);
+    while at < bytes.len() {
+        if bytes[at] != b'%' { at += 1; continue; }
+        at += 1;
+        if bytes.get(at) == Some(&b'%') { at += 1; continue; }
+        let position = format_position(bytes, &mut at)?;
+        let suppressed = bytes.get(at) == Some(&b'*');
+        if suppressed && position.is_some() { return None; }
+        if suppressed { at += 1; }
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) { at += 1; }
+        let allocate = bytes.get(at) == Some(&b'm');
+        if allocate { at += 1; }
+        let length = if bytes.get(at..at + 2).is_some_and(|s| s == b"hh" || s == b"ll") {
+            let len = &format[at..at + 2]; at += 2; len
+        } else if bytes.get(at).is_some_and(|b| b"hljztL".contains(b)) {
+            let len = &format[at..at + 1]; at += 1; len
+        } else { "" };
+        let conversion = *bytes.get(at)?;
+        at += 1;
+        if conversion == b'[' {
+            if bytes.get(at) == Some(&b'^') { at += 1; }
+            if bytes.get(at) == Some(&b']') { at += 1; }
+            let end = bytes.get(at..)?.iter().position(|b| *b == b']')?;
+            at = at.checked_add(end + 1)?;
+        }
+        let ty = if allocate {
+            match (conversion, length) {
+                (b'c' | b's' | b'[', "") => "char **",
+                (b'c' | b's' | b'[', "l") => "wchar_t **",
+                _ => return None,
+            }
+        } else { match (conversion, length) {
+            (b'd' | b'i' | b'n', "hh") => "signed char *",
+            (b'd' | b'i' | b'n', "h") => "short *",
+            (b'd' | b'i' | b'n', "") => "int *",
+            (b'd' | b'i' | b'n', "l") => "long *",
+            (b'd' | b'i' | b'n', "ll") => "long long *",
+            (b'd' | b'i' | b'n', "j") => "intmax_t *",
+            (b'd' | b'i' | b'n', "z" | "t") => "ptrdiff_t *",
+            (b'u' | b'o' | b'x' | b'X', "hh") => "unsigned char *",
+            (b'u' | b'o' | b'x' | b'X', "h") => "unsigned short *",
+            (b'u' | b'o' | b'x' | b'X', "") => "unsigned int *",
+            (b'u' | b'o' | b'x' | b'X', "l") => "unsigned long *",
+            (b'u' | b'o' | b'x' | b'X', "ll") => "unsigned long long *",
+            (b'u' | b'o' | b'x' | b'X', "j") => "uintmax_t *",
+            (b'u' | b'o' | b'x' | b'X', "z") => "size_t *",
+            (b'u' | b'o' | b'x' | b'X', "t") => "uintptr_t *",
+            (b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A', "") => "float *",
+            (b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A', "l") => "double *",
+            (b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A', "L") => "long double *",
+            (b'c' | b's' | b'[', "") => "char *",
+            (b'c' | b's' | b'[', "l") => "wchar_t *",
+            (b'p', "") => "void **",
+            _ => return None,
+        }};
+        if !suppressed {
+            format_record(&mut types, &mut numbered, position, ty)?;
+        }
+    }
+    types.into_iter().collect()
+}
+
+/// SysV passes records with unaligned scalar members in memory, even
+/// when their total size fits in one or two eightbytes.
+fn sysv_memory_record(record: &crate::types::StructDef, structs: &[crate::types::StructDef]) -> Option<bool> {
+    if record.size == 0 || record.is_union || record.is_enum || record.alias_of.is_some() { return None; }
+    if record.size > 16 { return Some(true); }
+    let mut fields = Vec::new();
+    if sysv_stack_fields(record, structs, 0, "", 0, &mut fields).is_none() { return Some(false); }
+    Some(fields.iter().any(|(offset, width, _, _)| offset % u32::from(*width) != 0))
+}
+
+/// Allocate fixed SysV arguments using independent integer and SSE banks.
+/// Record entries carry the field path, type, register and bit offset.
+fn sysv_register_call_plan(proto: &crate::protos::Proto, structs: &[crate::types::StructDef])
+    -> Option<Vec<SysvCallArgument>>
+{
+    if proto.variadic { return None; }
+    let ints = [Register::RDI, Register::RSI, Register::RDX, Register::RCX, Register::R8, Register::R9];
+    let floats = [Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3,
+        Register::XMM4, Register::XMM5, Register::XMM6, Register::XMM7];
+    let (mut integer, mut floating, mut stack) = (0usize, 0usize, 0i64);
+    let mut result = Vec::new();
+    for (ty, _) in &proto.params {
+        let base = unqualified_type(ty);
+        if let Some(name) = base.strip_prefix("struct ").filter(|_| !base.contains('*')) {
+            let record = structs.iter().find(|r| r.name == name)?;
+            let memory = sysv_memory_record(record, structs)?;
+            let fields = if memory { None }
+                else if let Some(fields) = sysv_scalar_return_fields(record, structs) { Some(fields) }
+                else { generic::a64_word_return_fields(record, structs, false).map(|fields| fields.into_iter()
+                    .map(|(path, slot, shift, ty)| (path,
+                        if slot == 0 { Register::RAX } else { Register::RDX }, shift, ty, false)).collect()) };
+            if record.size == 0 || record.alignment > 16 { return None; }
+            if fields.is_none() && !memory { return None; }
+            let mut groups = BTreeMap::<u8, Vec<(String, String, u8)>>::new();
+            for (path, reg, shift, field_ty, fp) in fields.unwrap_or_default() {
+                let slot = match reg { Register::RAX => 0, Register::RDX => 1,
+                    Register::XMM0 => 2, Register::XMM1 => 3, _ => return None };
+                if fp && shift != 0 && slot >= 2
+                    && (shift != 32 || generic::float_abi_type_width(&field_ty) != Some(32)) { return None; }
+                groups.entry(slot).or_default().push((path, field_ty, shift));
+            }
+            let ni = groups.keys().filter(|slot| **slot < 2).count();
+            let nf = groups.len() - ni;
+            if memory || integer + ni > ints.len() || floating + nf > floats.len() {
+                let alignment = i64::from(record.alignment.clamp(8, 16));
+                stack = (stack + alignment - 1) / alignment * alignment;
+                let mut fields = Vec::new();
+                sysv_stack_fields(record, structs, 0, "", 0, &mut fields)?;
+                result.push(SysvCallArgument::StackRecord(base.to_string(), stack, fields));
+                stack = stack.checked_add(i64::from(record.size).checked_add(7)? / 8 * 8)?;
+                continue;
+            }
+            let mut members = Vec::new();
+            for (slot, fields) in groups {
+                let reg = if slot < 2 { let r = ints[integer]; integer += 1; r }
+                    else { let r = floats[floating]; floating += 1; r };
+                let reg = reg_index(reg)?;
+                for (path, ty, shift) in fields { members.push((path, ty, reg, shift)); }
+            }
+            result.push(SysvCallArgument::Record(base.to_string(), members));
+        } else {
+            if base.starts_with("union ") && !base.contains('*') || ty.contains('[') || ty == "long double" { return None; }
+            let reg = if scalar_float(ty) {
+                floats.get(floating).map(|r| { floating += 1; *r })
+            } else { ints.get(integer).map(|r| { integer += 1; *r }) };
+            let location = if let Some(reg) = reg { X64Argument::Register(reg_index(reg)?) }
+                else { let at = 8 + stack; stack += 8; X64Argument::Stack(at) };
+            result.push(SysvCallArgument::Scalar(location));
+        }
+    }
+    Some(result)
+}
+
+/// Win64 passes records of these exact sizes as integer values.
+fn win64_indirect_record(size: u32) -> bool {
+    size != 0 && !matches!(size, 1 | 2 | 4 | 8)
+}
+
+fn sysv_memory_return(proto: &crate::protos::Proto, structs: &[crate::types::StructDef]) -> Option<String> {
+    let name = unqualified_type(&proto.ret).strip_prefix("struct ").filter(|name| !name.contains('*'))?;
+    let record = structs.iter().find(|record| record.name == name && !record.is_union && !record.is_enum)?;
+    sysv_memory_record(record, structs)?.then(|| proto.ret.clone())
+}
+
+fn win64_memory_return(proto: &crate::protos::Proto, structs: &[crate::types::StructDef]) -> Option<String> {
+    let name = unqualified_type(&proto.ret).strip_prefix("struct ").filter(|name| !name.contains('*'))?;
+    let record = structs.iter().find(|record| record.name == name)?;
+    win64_indirect_record(record.size).then(|| proto.ret.clone())
+}
+
+fn x64_lowered_return_proto(proto: &crate::protos::Proto, ty: &str) -> crate::protos::Proto {
+    let mut lowered = proto.clone();
+    lowered.ret = "void".into();
+    lowered.params.insert(0, (format!("{ty} *"), "__lens_return_buffer".into()));
+    lowered
+}
+
+/// Allocate Win64 fixed arguments by position. Small records occupy one
+/// integer slot even when their fields contain floating-point values.
+fn win64_call_plan(proto: &crate::protos::Proto, structs: &[crate::types::StructDef])
+    -> Option<Vec<SysvCallArgument>>
+{
+    if proto.variadic { return None; }
+    let ret = unqualified_type(&proto.ret);
+    if let Some(name) = ret.strip_prefix("struct ").filter(|_| !ret.contains('*')) {
+        let record = structs.iter().find(|r| r.name == name)?;
+        if !matches!(record.size, 1 | 2 | 4 | 8) { return None; }
+    }
+    let ints = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+    let floats = [Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3];
+    let mut result = Vec::new();
+    for (index, (ty, _)) in proto.params.iter().enumerate() {
+        let base = unqualified_type(ty);
+        if let Some(name) = base.strip_prefix("struct ").filter(|_| !base.contains('*')) {
+            let record = structs.iter().find(|r| r.name == name)?;
+            if win64_indirect_record(record.size) {
+                let mut fields = Vec::new();
+                sysv_stack_fields(record, structs, 0, "", 0, &mut fields)?;
+                let location = if index < 4 { X64Argument::Register(reg_index(ints[index])?) }
+                    else { X64Argument::Stack(8 + index as i64 * 8) };
+                result.push(SysvCallArgument::IndirectRecord(base.to_string(), location, fields));
+                continue;
+            }
+            let fields = win64_record_fields(record, structs)?;
+            if index < 4 {
+                let reg = reg_index(ints[index])?;
+                let members = fields.into_iter().map(|(offset, _, path, field_ty)|
+                    (path.trim_start_matches('.').to_string(), field_ty, reg, (offset * 8) as u8)).collect();
+                result.push(SysvCallArgument::Record(base.to_string(), members));
+            } else {
+                result.push(SysvCallArgument::StackRecord(base.to_string(), index as i64 * 8, fields));
+            }
+        } else {
+            if base.starts_with("union ") && !base.contains('*') || ty.contains('[') || ty == "long double" { return None; }
+            let location = if index < 4 {
+                X64Argument::Register(reg_index(if scalar_float(ty) { floats[index] } else { ints[index] })?)
+            } else { X64Argument::Stack(8 + index as i64 * 8) };
+            result.push(SysvCallArgument::Scalar(location));
+        }
+    }
+    Some(result)
+}
+
+/// Flatten ordinary scalar members of a memory-class argument.
+fn sysv_stack_fields(record: &crate::types::StructDef, structs: &[crate::types::StructDef],
+    base: u32, prefix: &str, depth: usize, out: &mut Vec<(u32, u8, String, String)>) -> Option<()>
+{
+    if depth > 16 || out.len() >= 16384 || record.fields.is_empty()
+        || record.is_union || record.is_enum || record.alias_of.is_some() { return None; }
+    for field in &record.fields {
+        if field.bit_width.is_some() || field.name.is_empty()
+            || !field.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || field.off.checked_add(field.size)? > record.size { return None; }
+        let off = base.checked_add(field.off)?;
+        let path = format!("{prefix}.{}", field.name);
+        if let Some((element, dimensions)) = crate::types::resolve_array_typedef(&field.ty, structs) {
+            let count = dimensions.iter().try_fold(1u32, |n, d| n.checked_mul(*d))?;
+            if count == 0 || count > 4096 || field.size % count != 0 { return None; }
+            let stride = field.size / count;
+            if stride == 0 { return None; }
+            let nested_name = unqualified_type(&element).strip_prefix("struct ").unwrap_or(&element);
+            let nested = structs.iter().find(|r| r.name == nested_name && r.size == stride
+                && !r.is_enum && !r.is_union && r.alias_of.is_none());
+            let scalar_type = expand_plain_typedef(&element, structs);
+            let scalar_width = generic::integer_abi_type_width(&scalar_type, 8)
+                .or_else(|| generic::float_abi_type_width(&scalar_type)).map(|bits| u32::from(bits / 8));
+            if nested.is_none() && (scalar_width != Some(stride) || !matches!(stride, 1 | 2 | 4 | 8)) { return None; }
+            for index in 0..count {
+                if out.len() >= 16384 { return None; }
+                let mut remainder = index;
+                let mut element_path = path.clone();
+                for (dimension, extent) in dimensions.iter().enumerate() {
+                    let step = dimensions[dimension + 1..].iter().try_fold(1u32, |n, d| n.checked_mul(*d))?;
+                    if *extent == 0 || step == 0 { return None; }
+                    element_path.push_str(&format!("[{}]", remainder / step));
+                    remainder %= step;
+                }
+                let element_off = off.checked_add(index.checked_mul(stride)?)?;
+                if let Some(nested) = nested {
+                    sysv_stack_fields(nested, structs, element_off, &element_path, depth + 1, out)?;
+                } else {
+                    out.push((element_off, stride as u8, element_path, scalar_type.clone()));
+                }
+            }
+            continue;
+        }
+        let scalar_type = expand_plain_typedef(&field.ty, structs);
+        if matches!(field.size, 1 | 2 | 4 | 8)
+            && (generic::integer_abi_type_width(&scalar_type, 8).is_some()
+                || generic::float_abi_type_width(&scalar_type).is_some())
+        {
+            if out.len() >= 16384 { return None; }
+            out.push((off, field.size as u8, path, scalar_type));
+        } else {
+            let name = unqualified_type(&field.ty).strip_prefix("struct ").unwrap_or(&field.ty);
+            let nested = structs.iter().find(|r| r.name == name && r.size == field.size)?;
+            sysv_stack_fields(nested, structs, off, &path, depth + 1, out)?;
+        }
+    }
+    Some(())
+}
+
+/// Recognize the SSE2 bias construction used by compilers for u64 -> double.
+/// Require the exact constants and ensure the intermediate XMM register is
+/// unused afterward within the block.
+fn x86_u64_double_sequence(insns: &[Instruction], index: usize, bin: &Binary) -> Option<Register> {
+    let s = insns.get(index..index.checked_add(6)?)?;
+    let reg = |ins: &Instruction, operand| {
+        (ins.op_kind(operand) == OpKind::Register).then(|| ins.op_register(operand))
+    };
+    if s[0].mnemonic() != Mnemonic::Movq || !reg(&s[0], 1)?.is_gpr() || reg(&s[0], 1)?.size() != 8
+        || s[1].mnemonic() != Mnemonic::Punpckldq || !s[1].is_ip_rel_memory_operand()
+        || s[2].mnemonic() != Mnemonic::Subpd || !s[2].is_ip_rel_memory_operand()
+        || s[3].mnemonic() != Mnemonic::Movapd
+        || s[4].mnemonic() != Mnemonic::Unpckhpd
+        || s[5].mnemonic() != Mnemonic::Addsd { return None; }
+    let temp = reg(&s[0], 0)?;
+    let dst = reg(&s[3], 0)?;
+    if !temp.is_xmm() || !dst.is_xmm() || temp == dst || temp == Register::XMM0
+        || reg(&s[1], 0)? != temp || reg(&s[2], 0)? != temp
+        || reg(&s[3], 1)? != temp || reg(&s[4], 0)? != dst
+        || reg(&s[4], 1)? != temp || reg(&s[5], 0)? != dst || reg(&s[5], 1)? != temp
+    { return None; }
+    let unpack = bin.read(s[1].ip_rel_memory_address(), 8);
+    let bias = bin.read(s[2].ip_rel_memory_address(), 16);
+    for ins in [&s[1], &s[2]] {
+        let address = ins.ip_rel_memory_address();
+        let segment = bin.segment_of(address)?;
+        if segment.write || segment.exec || !segment.contains(address.checked_add(15)?) { return None; }
+    }
+    let expected_bias = [0x4330_0000_0000_0000u64.to_le_bytes(), 0x4530_0000_0000_0000u64.to_le_bytes()].concat();
+    if unpack != [0, 0, 0x30, 0x43, 0, 0, 0x30, 0x45] || bias != expected_bias { return None; }
+    if insns.last()?.mnemonic() != Mnemonic::Ret { return None; }
+    for ins in &insns[index + 6..] {
+        if !matches!(ins.mnemonic(), Mnemonic::Ret | Mnemonic::Pop | Mnemonic::Leave
+            | Mnemonic::Nop | Mnemonic::Addsd | Mnemonic::Subsd | Mnemonic::Mulsd | Mnemonic::Divsd)
+            || (0..ins.op_count()).any(|i| reg(ins, i) == Some(temp))
+        { return None; }
+    }
+    Some(dst)
+}
+
+type SysvPackedFloats = HashMap<u8, Vec<String>>;
+
+/// Win64 passes 1-, 2-, 4- and 8-byte records as integer values.
+/// Other sizes use the indirect convention.
+fn win64_record_fields(record: &crate::types::StructDef, structs: &[crate::types::StructDef])
+    -> Option<Vec<(u32, u8, String, String)>>
+{
+    if !matches!(record.size, 1 | 2 | 4 | 8) { return None; }
+    let mut fields = Vec::new();
+    sysv_stack_fields(record, structs, 0, "", 0, &mut fields)?;
+    // Integer register classification depends on the record size on Win64.
+    // Packed members may start at any byte within that register.
+    if fields.iter().any(|(at, width, _, _)|
+        at.checked_add(u32::from(*width)).is_none_or(|end| end > record.size))
+    { return None; }
+    Some(fields)
+}
+
+fn win64_entry_records(proto: &crate::protos::Proto, structs: &[crate::types::StructDef])
+    -> Option<(Vec<String>, HashMap<String, String>, SysvStackFields, HashMap<i64, usize>, SysvPackedFloats)>
+{
+    if proto.variadic { return None; }
+    let ints = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+    let floats = [Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3];
+    let (mut args, mut expressions, mut stack_fields, mut scalars) =
+        (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
+    for (index, (ty, name)) in proto.params.iter().enumerate() {
+        let base = unqualified_type(ty);
+        if let Some(name_ty) = base.strip_prefix("struct ").filter(|_| !base.contains('*')) {
+            let record = structs.iter().find(|r| r.name == name_ty)?;
+            let display = if name.is_empty() { format!("a{}", index + 1) } else { name.clone() };
+            // Win64 passes other record sizes through a pointer to a caller-made
+            // copy. The source-level parameter remains a by-value record.
+            if win64_indirect_record(record.size) {
+                if index < 4 {
+                    expressions.insert(reg_name(reg_index(ints[index])?), format!("(&{display})"));
+                }
+                args.push(format!("aggregate_arg_{index}"));
+                continue;
+            }
+            let fields = win64_record_fields(record, structs)?;
+            if index < 4 {
+                let mut pieces = Vec::new();
+                for (offset, width, path, field_ty) in fields {
+                    let width_bits = u32::from(width) * 8;
+                    let value = if generic::float_abi_type_width(&field_ty).is_some() {
+                        format!("(uint64_t)__builtin_bit_cast(uint{width_bits}_t, {display}{path})")
+                    } else { format!("(uint64_t)(uint{width_bits}_t)({display}{path})") };
+                    pieces.push(if offset == 0 { value } else { format!("({value} << {})", offset * 8) });
+                }
+                expressions.insert(reg_name(reg_index(ints[index])?), format!("({})", pieces.join(" | ")));
+            } else {
+                let offset = 40 + (index as i64 - 4) * 8;
+                for (at, width, path, _) in fields {
+                    stack_fields.insert(offset + i64::from(at), (width, format!("{display}{path}")));
+                }
+            }
+            args.push(format!("aggregate_arg_{index}"));
+        } else {
+            if base.starts_with("union ") && !base.contains('*') || ty.contains('[') { return None; }
+            if index < 4 {
+                let reg = if scalar_float(ty) { floats[index] } else { ints[index] };
+                args.push(reg_name(reg_index(reg)?));
+            } else {
+                scalars.insert(40 + (index as i64 - 4) * 8, index + 1);
+                args.push(format!("a{}", index + 1));
+            }
+        }
+    }
+    Some((args, expressions, stack_fields, scalars, HashMap::new()))
+}
+
+fn sysv_entry_records(proto: &crate::protos::Proto, structs: &[crate::types::StructDef])
+    -> Option<(Vec<String>, HashMap<String, String>, SysvStackFields, HashMap<i64, usize>, SysvPackedFloats)>
+{
+    if proto.variadic { return None; }
+    let mut integer = 0usize;
+    let mut floating = 0usize;
+    let mut arguments = Vec::new();
+    let mut expressions = HashMap::new();
+    let mut stack_fields = HashMap::new();
+    let mut stack_scalars = HashMap::new();
+    let mut packed_floats = HashMap::new();
+    let mut stack = 8i64;
+    let int_regs = [Register::RDI, Register::RSI, Register::RDX, Register::RCX, Register::R8, Register::R9];
+    let float_regs = [Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3,
+        Register::XMM4, Register::XMM5, Register::XMM6, Register::XMM7];
+    for (index, (ty, name)) in proto.params.iter().enumerate() {
+        let base = unqualified_type(ty);
+        if let Some(record_name) = base.strip_prefix("struct ").filter(|_| !base.contains('*')) {
+            let record = structs.iter().find(|record| record.name == record_name)?;
+            if record.alignment > 16 || record.size == 0 { return None; }
+            let memory = sysv_memory_record(record, structs)?;
+            let fields: Option<Vec<(String, Register, u8, String, bool)>> = if memory {
+                None
+            } else {
+                if let Some(fields) = sysv_scalar_return_fields(record, structs) { fields }
+                else {
+                    generic::a64_word_return_fields(record, structs, false)?.into_iter().map(|(path, slot, shift, ty)|
+                        (path, if slot == 0 { Register::RAX } else { Register::RDX }, shift, ty, false)).collect::<Vec<_>>()
+                }.into()
+            };
+            let display = if name.is_empty() { format!("a{}", index + 1) } else { name.clone() };
+            let needs_stack = fields.as_ref().is_none_or(|fields| {
+                let ints = fields.iter().filter(|(_, reg, ..)| matches!(reg, Register::RAX | Register::RDX))
+                    .map(|(_, reg, ..)| *reg).collect::<HashSet<_>>().len();
+                let floats = fields.iter().filter(|(_, reg, ..)| matches!(reg, Register::XMM0 | Register::XMM1))
+                    .map(|(_, reg, ..)| *reg).collect::<HashSet<_>>().len();
+                integer + ints > int_regs.len() || floating + floats > float_regs.len()
+            });
+            if needs_stack {
+                let alignment = i64::from(record.alignment.clamp(8, 16));
+                stack = 8 + (stack - 8 + alignment - 1) / alignment * alignment;
+                let mut members = Vec::new();
+                sysv_stack_fields(record, structs, 0, &display, 0, &mut members)?;
+                for (offset, width, path, _) in members {
+                    if stack_fields.insert(stack.checked_add(i64::from(offset))?, (width, path)).is_some() { return None; }
+                }
+                stack = stack.checked_add(i64::from(record.size).checked_add(7)? / 8 * 8)?;
+                arguments.push(format!("aggregate_arg_{index}"));
+                continue;
+            }
+            let fields = fields?;
+            if fields.iter().any(|(_, reg, shift, ty, float)|
+                if *float { *shift != 0 && !matches!(reg, Register::XMM0 | Register::XMM1) && *shift != 32 } else {
+                    generic::integer_abi_type_width(ty, 8).is_none_or(|bits| u16::from(*shift) % bits != 0)
+                }) { return None; }
+            let mut groups = BTreeMap::<u8, Vec<(String, u8, String, bool)>>::new();
+            for (path, reg, shift, field_ty, float) in fields {
+                let slot = match reg { Register::RAX => 0, Register::RDX => 1,
+                    Register::XMM0 => 2, Register::XMM1 => 3, _ => return None };
+                groups.entry(slot).or_default().push((path, shift, field_ty, float));
+            }
+            // SSE and INTEGER slots consume independent register banks.
+            for (slot, members) in groups {
+                let reg = if slot >= 2 {
+                    let reg = *float_regs.get(floating)?; floating += 1; reg
+                } else {
+                    let reg = *int_regs.get(integer)?; integer += 1; reg
+                };
+                if slot >= 2 && members.len() > 1 {
+                    let mut lanes = vec![String::new(); 2];
+                    for (path, shift, ty, fp) in members {
+                        if !fp || generic::float_abi_type_width(&ty) != Some(32) || !matches!(shift, 0 | 32) { return None; }
+                        lanes[(shift / 32) as usize] = format!("{display}.{path}");
+                    }
+                    if lanes.iter().any(String::is_empty) { return None; }
+                    packed_floats.insert(reg_index(reg)?, lanes);
+                    continue;
+                }
+                let expression = if members.len() == 1 && members[0].1 == 0
+                    && (members[0].3 || generic::integer_abi_type_width(&members[0].2, 8) == Some(64))
+                {
+                    format!("{display}.{}", members[0].0)
+                } else {
+                    let mut pieces = Vec::new();
+                    for (path, shift, ty, float) in members {
+                        let width = if float { generic::float_abi_type_width(&ty)? }
+                            else { generic::integer_abi_type_width(&ty, 8)? };
+                        let value = if float {
+                            let cast = if width == 32 { "uint32_t" } else { "uint64_t" };
+                            format!("(uint64_t)__builtin_bit_cast({cast}, {display}.{path})")
+                        } else { format!("(uint64_t)(uint{width}_t)({display}.{path})") };
+                        pieces.push(if shift == 0 { value } else { format!("({value} << {shift})") });
+                    }
+                    format!("({})", pieces.join(" | "))
+                };
+                expressions.insert(reg_name(reg_index(reg)?), expression);
+            }
+            arguments.push(format!("aggregate_arg_{index}"));
+        } else {
+            if base.starts_with("union ") && !base.contains('*') || ty.contains('[') || ty == "long double" { return None; }
+            let reg = if scalar_float(ty) { float_regs.get(floating).copied() }
+                else { int_regs.get(integer).copied() };
+            if let Some(reg) = reg {
+                if scalar_float(ty) { floating += 1; } else { integer += 1; }
+                arguments.push(reg_name(reg_index(reg)?));
+            } else {
+                stack_scalars.insert(stack, index + 1);
+                stack = stack.checked_add(8)?;
+                arguments.push(format!("a{}", index + 1));
+            }
+        }
+    }
+    Some((arguments, expressions, stack_fields, stack_scalars, packed_floats))
+}
+
+/// Bytes the callee may use in the caller's outgoing argument area.
+fn outgoing_x64_bytes(conv: CallConv, proto: &crate::protos::Proto, structs: &[crate::types::StructDef]) -> Option<i64> {
+    let memory_return = match conv {
+        CallConv::Win64 => win64_memory_return(proto, structs),
+        CallConv::SysV64 => sysv_memory_return(proto, structs),
+        _ => None,
+    };
+    if let Some(ty) = memory_return {
+        return outgoing_x64_bytes(conv, &x64_lowered_return_proto(proto, &ty), structs);
+    }
+    if conv == CallConv::Win64 && proto.params.iter().any(|(ty, _)|
+        unqualified_type(ty).starts_with("struct ") && !ty.contains('*'))
+    {
+        win64_call_plan(proto, structs)?;
+        return Some((proto.params.len() as i64 * 8).max(32));
+    }
+    if conv == CallConv::SysV64 && proto.params.iter().any(|(ty, _)|
+        unqualified_type(ty).starts_with("struct ") && !ty.contains('*'))
+    {
+        let plan = sysv_register_call_plan(proto, structs)?;
+        return Some(plan.iter().filter_map(|arg| match arg {
+            SysvCallArgument::Scalar(X64Argument::Stack(offset)) => Some(*offset),
+            SysvCallArgument::StackRecord(ty, offset, _) => {
+                let name = ty.strip_prefix("struct ")?;
+                let size = i64::from(structs.iter().find(|r| r.name == name)?.size);
+                Some(offset + (size + 7) / 8 * 8)
+            }
+            _ => None,
+        }).max().unwrap_or(0));
+    }
+    for (ty, _) in &proto.params {
+        if crate::types::is_pointer_type(ty, structs)
+            || function_pointer_proto_with_aliases(ty, structs).is_some() { continue; }
+        match scalar_class(ty, structs, 0)? {
+            ScalarClass::Integer { bits, .. } if bits <= 64 => {}
+            ScalarClass::Float { bits } if bits <= 64 && scalar_float(ty) => {}
+            _ => return None,
+        }
+    }
+    let locations = x64_scalar_arguments(conv, proto)?;
+    let home = if conv == CallConv::Win64 { 32 } else { 0 };
+    Some(locations.iter().filter_map(|location| match location {
+        X64Argument::Stack(offset) => Some(offset - 8 + 8),
+        _ => None,
+    }).max().unwrap_or(home).max(home))
+}
+
+/// A local callback slot survives a call when it lies inside the allocated
+/// frame and outside the callee's outgoing argument and home space.
+fn callback_slot_survives(slot: &str, fp: bool, sp: i64, bp: Option<i64>, outgoing: Option<i64>) -> bool {
+    let Some(offset) = slot.strip_prefix("var_").and_then(|hex| i64::from_str_radix(hex, 16).ok()) else { return false };
+    let Some(outgoing) = outgoing else { return false };
+    let (start, frame_end) = if fp {
+        let Some(bp) = bp else { return false };
+        (bp - offset, bp)
+    } else { (-offset, 0) };
+    start >= sp + outgoing && start.checked_add(8).is_some_and(|end| end <= frame_end)
+}
+
+fn float_argument_literal(bin: &Binary, ty: &str, a: &mut Ex) {
+    // Scalar constants loaded from read-only sections often have
+    // no symbol or debug type. Interpret their bits only when
+    // the callee's prototype establishes the floating type.
+    if scalar_float(ty) {
+        if let Ex::Var(name) = a {
+            let address = ["dword_", "qword_"].iter().find_map(|prefix|
+                name.strip_prefix(prefix).and_then(|hex| u64::from_str_radix(hex, 16).ok()));
+            if let Some(address) = address.filter(|address|
+                bin.segment_of(*address).is_some_and(|segment| !segment.write && !segment.exec))
+            {
+                let literal = if ty == "float" {
+                    bin.read(address, 4).try_into().ok()
+                        .map(u32::from_le_bytes).map(f32::from_bits)
+                        .filter(|value| value.is_finite()).map(|value| format!("{value:?}f"))
+                } else {
+                    bin.read(address, 8).try_into().ok()
+                        .map(u64::from_le_bytes).map(f64::from_bits)
+                        .filter(|value| value.is_finite()).map(|value| format!("{value:?}"))
+                };
+                if let Some(literal) = literal { *a = Ex::Raw(literal); }
+            }
+        }
+    }
+}
+
 fn count_vars(e: &Ex, m: &mut HashMap<String, usize>) {
     match e {
         Ex::Var(v) => *m.entry(v.clone()).or_default() += 1,
@@ -2393,11 +5340,12 @@ fn count_vars(e: &Ex, m: &mut HashMap<String, usize>) {
             count_vars(a, m);
             count_vars(b, m)
         }
-        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) => count_vars(a, m),
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) | Ex::Member(a, _) => count_vars(a, m),
         Ex::Call(f, args) => {
             count_vars(f, m);
             args.iter().for_each(|a| count_vars(a, m))
         }
+        Ex::Aggregate(_, fields) => fields.iter().for_each(|(_, value)| count_vars(value, m)),
         Ex::Tern(a, b, c) => {
             count_vars(a, m);
             count_vars(b, m);
@@ -2420,6 +5368,7 @@ fn add_temp_uses(expr: &Ex, uses: &mut HashSet<String>) {
 }
 
 fn add_term_temp_uses(term: &Term, uses: &mut HashSet<String>) {
+    for expr in term.condret_exprs() { add_temp_uses(expr, uses); }
     match term {
         Term::Ret(Some(expr)) | Term::Indirect(expr) => add_temp_uses(expr, uses),
         Term::Cond { cond, .. } => add_temp_uses(cond, uses),
@@ -2435,6 +5384,12 @@ fn remove_cfg_dead_temps(
     successors: &[Vec<usize>],
     materialized: &[Vec<(u8, Ex)>],
 ) {
+    // Lifted instructions can leave standalone calculations whose results
+    // are already represented in later expressions. Drop only evaluations
+    // that cannot call, access memory, divide, or contain unknown code.
+    for out in outs.iter_mut() {
+        out.stmts.retain(|(_, stmt)| !matches!(stmt, Stmt::Expr(expr) if !observable_eval(expr)));
+    }
     // Keep the additional set-based fixed point bounded on unusually large
     // functions; the conservative function-wide cleanup still handles those.
     if outs.len() > 512 { return; }
@@ -2536,15 +5491,33 @@ fn remove_cfg_dead_temps(
     }
 }
 
+/// A guarded unsigned division of plain values cannot trap or change state.
+fn pure_guarded_unsigned_division(e: &Ex) -> bool {
+    fn plain(value: &Ex) -> bool {
+        matches!(value, Ex::Var(_) | Ex::Num(_))
+            || matches!(value, Ex::Cast("uint32_t" | "uint64_t", inner)
+                if matches!(inner.as_ref(), Ex::Var(_) | Ex::Num(_)))
+    }
+    let Ex::Tern(condition, zero, operation) = e else { return false; };
+    let Ex::Bin("==", checked, zero_check) = condition.as_ref() else { return false; };
+    let Ex::Bin("/" | "%", numerator, denominator) = operation.as_ref() else { return false; };
+    **zero == Ex::Num(0) && **zero_check == Ex::Num(0) && checked == denominator
+        && matches!(numerator.as_ref(), Ex::Cast("uint32_t" | "uint64_t", _))
+        && matches!(denominator.as_ref(), Ex::Cast("uint32_t" | "uint64_t", _))
+        && plain(numerator) && plain(denominator)
+}
+
 fn observable_eval(e: &Ex) -> bool {
+    if pure_guarded_unsigned_division(e) { return false; }
     match e {
         // Keep calls and memory reads when their result is unused: the former
         // can change program state, and a dereference may target volatile data.
         Ex::Call(..) | Ex::Deref(..) | Ex::Raw(..) => true,
         Ex::Bin("/" | "%", _, _) => true,
         Ex::Bin(_, a, b) => observable_eval(a) || observable_eval(b),
-        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => observable_eval(a),
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Member(a, _) => observable_eval(a),
         Ex::Tern(a, b, c) => observable_eval(a) || observable_eval(b) || observable_eval(c),
+        Ex::Aggregate(_, fields) => fields.iter().any(|(_, value)| observable_eval(value)),
         Ex::Num(_) | Ex::Var(_) => false,
     }
 }
@@ -2566,8 +5539,10 @@ fn reg_index(r: Register) -> Option<u8> {
         return Some(r.full_register().number() as u8);
     }
     if r.is_xmm() || r.is_ymm() || r.is_zmm() {
-        return Some(16 + (r.number() as u8 % 16));
+        let n = r.number() as u8;
+        return Some(if n < 16 { 16 + n } else { 128 + (n - 16) });
     }
+    if r.is_k() { return Some(144 + r.number() as u8); }
     None
 }
 
@@ -2607,11 +5582,15 @@ fn reg_by_name(n: &str) -> Option<u8> {
                 x.names.iter().position(|g| g == n).map(|i| i as u8)
             }
         }
-        _ => GPR.iter().position(|g| *g == n).map(|i| i as u8),
+        _ => GPR.iter().position(|g| *g == n).map(|i| i as u8).or_else(|| {
+            n.strip_prefix("xmm").and_then(|v| v.parse::<u8>().ok()).filter(|i| *i < 16).map(|i| 16 + i)
+        }),
     })
 }
 
 fn reg_name(i: u8) -> String {
+    if (128..144).contains(&i) { return format!("xmm{}", i - 128 + 16); }
+    if (144..152).contains(&i) { return format!("k{}", i - 144); }
     if (64..128).contains(&i) {
         return format!("f{}", i - 64);
     }
@@ -2626,11 +5605,114 @@ fn reg_name(i: u8) -> String {
     }
 }
 
+/// Find integer argument registers read before being overwritten in a
+/// callee's entry block. This helps recognize arguments forwarded unchanged.
+fn x86_entry_arguments(bin: &Binary, function: &Function, conv: CallConv) -> (usize, HashMap<u8, usize>) {
+    let registers: HashSet<u8> = conv.arg_regs().iter()
+        .filter_map(|name| GPR.iter().position(|reg| reg == name).map(|i| i as u8)).collect();
+    let Some(entry) = function.blocks.iter().find(|block| block.start == function.start) else { return (0, HashMap::new()); };
+    let mut factory = InstructionInfoFactory::new();
+    let mut overwritten = HashSet::new();
+    let mut inputs: HashMap<u8, usize> = HashMap::new();
+    for address in entry.insns.iter().take(64) {
+        let Some((instruction, _)) = decode_at(bin, *address) else { break; };
+        let info = factory.info(&instruction);
+        for used in info.used_registers() {
+            if matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
+                if let Some(register) = reg_index(used.register()) {
+                    if registers.contains(&register) && !overwritten.contains(&register) {
+                        let width = used.register().size();
+                        inputs.entry(register).and_modify(|previous| *previous = (*previous).max(width)).or_insert(width);
+                    }
+                }
+            }
+        }
+        for used in info.used_registers() {
+            if matches!(used.access(), OpAccess::Write) && used.register().size() >= 4 {
+                if let Some(register) = reg_index(used.register()) { overwritten.insert(register); }
+            }
+        }
+        if matches!(instruction.mnemonic(), Mnemonic::Call | Mnemonic::Ret | Mnemonic::Jmp) { break; }
+    }
+    let count = conv.arg_regs().iter().rposition(|name| {
+        GPR.iter().position(|reg| reg == name).is_some_and(|i| inputs.contains_key(&(i as u8)))
+    }).map_or(0, |index| index + 1);
+    (count, inputs)
+}
+
+/// Track reads of the original argument values across CFG edges. A 32-bit
+/// GPR write also replaces the upper half on x86-64.
+fn x86_incoming_widths(bin: &Binary, function: &Function, conv: CallConv)
+    -> (HashMap<u8, usize>, HashMap<u8, Option<u8>>)
+{
+    let args: HashSet<u8> = conv.arg_regs().iter()
+        .filter_map(|name| GPR.iter().position(|reg| reg == name).map(|i| i as u8)).collect();
+    let indices: HashMap<u64, usize> = function.blocks.iter().enumerate()
+        .map(|(index, block)| (block.start, index)).collect();
+    let Some(&entry) = indices.get(&function.start) else { return (HashMap::new(), HashMap::new()); };
+    let mut seen = vec![HashSet::<u8>::new(); function.blocks.len()];
+    let mut work = vec![(entry, args)];
+    let mut widths: HashMap<u8, usize> = HashMap::new();
+    let mut elements: HashMap<u8, Option<u8>> = HashMap::new();
+    let mut factory = InstructionInfoFactory::new();
+    while let Some((index, mut incoming)) = work.pop() {
+        incoming.retain(|register| seen[index].insert(*register));
+        if incoming.is_empty() { continue; }
+        let block = &function.blocks[index];
+        for address in &block.insns {
+            let Some((instruction, _)) = decode_at(bin, *address) else { incoming.clear(); break; };
+            let info = factory.info(&instruction);
+            // Indexed scalar accesses establish an element stride even when
+            // the loaded value is consumed only by flags.
+            if instruction.memory_index() != Register::None {
+                if let Some(base) = reg_index(instruction.memory_base()) {
+                    let size = instruction.memory_size().size();
+                    if incoming.contains(&base) && matches!(size, 1 | 2 | 4 | 8)
+                        && instruction.memory_index_scale() as usize == size
+                    {
+                        elements.entry(base).and_modify(|previous| {
+                            if *previous != Some(size as u8) { *previous = None; }
+                        }).or_insert(Some(size as u8));
+                    }
+                }
+            }
+            // Calls and tail jumps may forward registers without explicitly
+            // reading them. Keep those incoming values as possible inputs.
+            if matches!(instruction.mnemonic(), Mnemonic::Call)
+                || (instruction.mnemonic() == Mnemonic::Jmp
+                    && !indices.contains_key(&instruction.near_branch_target()))
+            {
+                for register in &incoming { widths.entry(*register).or_insert(0); }
+            }
+            for used in info.used_registers() {
+                if matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
+                    if let Some(register) = reg_index(used.register()) {
+                        if incoming.contains(&register) {
+                            let width = used.register().size();
+                            widths.entry(register).and_modify(|previous| *previous = (*previous).max(width)).or_insert(width);
+                        }
+                    }
+                }
+            }
+            for used in info.used_registers() {
+                if used.access() == OpAccess::Write && used.register().size() >= 4 {
+                    if let Some(register) = reg_index(used.register()) { incoming.remove(&register); }
+                }
+            }
+            if matches!(instruction.mnemonic(), Mnemonic::Call) { incoming.clear(); }
+        }
+        for (target, _) in &block.succs {
+            if let Some(&next) = indices.get(target) { work.push((next, incoming.clone())); }
+        }
+    }
+    (widths, elements)
+}
+
 fn x86_dwarf_register_name(arch: crate::loader::Arch, dwarf_register: u16) -> Option<String> {
     let gpr = match arch {
         crate::loader::Arch::X64 => match dwarf_register {
             0 => "rax", 1 => "rdx", 2 => "rcx", 3 => "rbx",
-            4 => "rsp", 5 => "rbp", 6 => "rsi", 7 => "rdi",
+            4 => "rsi", 5 => "rdi", 6 => "rbp", 7 => "rsp",
             8..=15 => return Some(format!("r{}", dwarf_register)),
             _ => return match dwarf_register {
                 17..=32 => Some(format!("xmm{}", dwarf_register - 17)),
@@ -2651,7 +5733,7 @@ fn x86_dwarf_register_name(arch: crate::loader::Arch, dwarf_register: u16) -> Op
 /// Map DWARF register numbers to the shared pseudocode register names. The
 /// mappings below are limited to the architectural register sets Lens tracks;
 /// unsupported vector and control registers remain unnamed.
-fn dwarf_register_name(arch: crate::loader::Arch, register: u16) -> Option<String> {
+pub(crate) fn dwarf_register_name(arch: crate::loader::Arch, register: u16) -> Option<String> {
     use crate::loader::Arch;
     match arch {
         Arch::X64 | Arch::X86 | Arch::X16 => x86_dwarf_register_name(arch, register),
@@ -2709,8 +5791,507 @@ fn dwarf_frame_register(arch: crate::loader::Arch) -> Option<u16> {
     }
 }
 
+fn dwarf_stack_register(arch: crate::loader::Arch) -> Option<u16> {
+    use crate::loader::Arch;
+    match arch {
+        Arch::Arm64 => Some(31),
+        Arch::Arm32 | Arch::Thumb => Some(13),
+        Arch::RiscV32 | Arch::RiscV64 => Some(2),
+        _ => None,
+    }
+}
+
 fn argument_variable(index: usize, registers: &[String]) -> String {
     registers.get(index).cloned().unwrap_or_else(|| format!("a{}", index + 1))
+}
+
+fn summarized_float_arguments(target: u64, names: &HashMap<u64, (String, NameKind)>,
+    summaries: &HashMap<String, String>, windows: bool) -> Vec<(u8, &'static str)> {
+    let name = names.get(&target).map(|(name, _)| display_symbol(name))
+        .unwrap_or_else(|| format!("sub_{target:X}"));
+    let name = name.trim_start_matches("__imp_").trim_start_matches('_');
+    let mut result = Vec::new();
+    let mut float_slot = 0u8;
+    for position in 0..32 {
+        let Some(ty) = summaries.get(&function_parameter_summary_key(name, position)) else { break };
+        let scalar = match ty.trim() { "float" => Some("float"), "double" => Some("double"), _ => None };
+        if let Some(ty) = scalar {
+            let slot = if windows { position as u8 } else { float_slot };
+            if slot < if windows { 4 } else { 8 } { result.push((slot, ty)); }
+            float_slot += 1;
+        }
+    }
+    result
+}
+
+/// Recover scalar AAPCS64 floating inputs read before the vector register is
+/// written in the entry block. Vector operations do not establish scalar types.
+fn a64_scalar_float_inputs(bin: &Binary, function: &Function, names: &HashMap<u64, (String, NameKind)>,
+    summaries: &HashMap<String, String>) -> Vec<(String, &'static str)> {
+    let blocks = &function.blocks;
+    if blocks.is_empty() || blocks.len() > 128 { return vec![]; }
+    let indices: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let Some(&entry) = indices.get(&function.start) else { return vec![]; };
+    let scalar = |operand: &str| -> Option<(u8, &'static str)> {
+        let (prefix, ty) = if operand.starts_with('s') { ("s", "float") }
+            else if operand.starts_with('d') { ("d", "double") } else { return None; };
+        let slot = operand.strip_prefix(prefix)?.parse::<u8>().ok()?;
+        (slot < 8).then_some((slot, ty))
+    };
+    let register = |operand: &str| -> Option<u8> {
+        scalar(operand).map(|(slot, _)| slot).or_else(||
+            operand.strip_prefix('v').or_else(|| operand.strip_prefix('q'))
+                .and_then(|s| s.split('.').next()).and_then(|s| s.parse::<u8>().ok())
+                .filter(|slot| *slot < 8))
+    };
+    let mut predecessors = vec![Vec::new(); blocks.len()];
+    let mut reachable = HashSet::new();
+    let mut pending = vec![entry];
+    while let Some(index) = pending.pop() {
+        if !reachable.insert(index) { continue; }
+        for (target, _) in &blocks[index].succs {
+            if let Some(&next) = indices.get(target) {
+                predecessors[next].push(index);
+                pending.push(next);
+            }
+        }
+    }
+    let mut effects = vec![Vec::new(); blocks.len()];
+    let mut writes = vec![0u8; blocks.len()];
+    for &index in &reachable {
+        for address in &blocks[index].insns {
+            let Some(ins) = crate::multiarch::one(bin, *address) else { return vec![]; };
+            let mnemonic = ins.mnemonic.as_str();
+            if matches!(mnemonic, "bl" | "blr" | "b") {
+                let target = crate::analysis::decode_info(bin, *address).map(|ins| ins.target);
+                let external = target.filter(|target| !indices.contains_key(target));
+                let used = external.map(|target| summarized_float_arguments(target, names, summaries, false))
+                    .unwrap_or_default();
+                let clobber = if matches!(mnemonic, "bl" | "blr") { u8::MAX } else { 0 };
+                writes[index] |= clobber;
+                effects[index].push((used, clobber));
+                continue;
+            }
+            let operands: Vec<_> = ins.ops.split(',').map(str::trim).collect();
+            let reads: Vec<usize> = match mnemonic {
+                "fadd" | "fsub" | "fmul" | "fdiv" | "fmin" | "fmax" | "fminnm" | "fmaxnm" | "fcsel" => vec![1, 2],
+                "fneg" | "fabs" | "fsqrt" | "fcvt" | "fmov" | "fcvtzs" | "fcvtzu" => vec![1],
+                "fmadd" | "fmsub" | "fnmadd" | "fnmsub" => vec![1, 2, 3],
+                "fmla" | "fmls" => vec![0, 1, 2],
+                "fcmp" | "fcmpe" | "str" | "stur" => if mnemonic.starts_with("fc") { vec![0, 1] } else { vec![0] },
+                "stp" => vec![0, 1],
+                _ if mnemonic.starts_with("frint") => vec![1],
+                _ => vec![],
+            };
+            let mut used = Vec::new();
+            for operand_index in reads {
+                let Some(operand) = operands.get(operand_index) else { continue; };
+                let indexed = (operand_index == 2 && matches!(mnemonic, "fmla" | "fmls")).then(|| {
+                    let (register, selector) = operand.split_once('.')?;
+                    let ty = match selector { "s[0]" => "float", "d[0]" => "double", _ => return None };
+                    let slot = register.strip_prefix('v')?.parse::<u8>().ok()?;
+                    (slot < 8).then_some((slot, ty))
+                }).flatten();
+                if let Some(value) = scalar(operand).or(indexed) { used.push(value); }
+            }
+            let mut written = 0u8;
+            if !matches!(mnemonic, "fcmp" | "fcmpe" | "str" | "stur" | "stp" | "cmp" | "tst") {
+                let count = if mnemonic == "ldp" { 2 } else { 1 };
+                for slot in operands.iter().take(count).filter_map(|operand| register(operand)) {
+                    written |= 1 << slot;
+                }
+            }
+            writes[index] |= written;
+            effects[index].push((used, written));
+        }
+    }
+    // A register is definitely written on entry only when every predecessor
+    // writes it. Start at the lattice top so loops converge conservatively.
+    let mut incoming = vec![u8::MAX; blocks.len()];
+    incoming[entry] = 0;
+    for _ in 0..=blocks.len() * 8 {
+        let mut changed = false;
+        for &index in &reachable {
+            if index == entry { continue; }
+            let mask = predecessors[index].iter().fold(u8::MAX, |mask, &pred| mask & (incoming[pred] | writes[pred]));
+            if incoming[index] != mask { incoming[index] = mask; changed = true; }
+        }
+        if !changed { break; }
+    }
+    let mut inputs = BTreeMap::<u8, &'static str>::new();
+    for &index in &reachable {
+        let mut written = incoming[index];
+        for (used, defined) in &effects[index] {
+            for &(slot, ty) in used {
+                if written & (1 << slot) == 0 && inputs.insert(slot, ty).is_some_and(|old| old != ty) {
+                    return vec![];
+                }
+            }
+            written |= defined;
+        }
+    }
+    if inputs.keys().copied().ne(0..inputs.len() as u8) { return vec![]; }
+    inputs.into_iter().map(|(slot, ty)| (format!("v{slot}"), ty)).collect()
+}
+
+/// Scalar FMA3 operand order and signs. Packed forms retain vector intrinsics.
+fn x86_scalar_fma(m: Mnemonic) -> Option<(u8, bool, bool, &'static str)> {
+    match m {
+        Mnemonic::Vfmadd132ss => Some((132, false, false, "float")),
+        Mnemonic::Vfmadd132sd => Some((132, false, false, "double")),
+        Mnemonic::Vfmadd213ss => Some((213, false, false, "float")),
+        Mnemonic::Vfmadd213sd => Some((213, false, false, "double")),
+        Mnemonic::Vfmadd231ss => Some((231, false, false, "float")),
+        Mnemonic::Vfmadd231sd => Some((231, false, false, "double")),
+        Mnemonic::Vfmsub132ss => Some((132, false, true, "float")),
+        Mnemonic::Vfmsub132sd => Some((132, false, true, "double")),
+        Mnemonic::Vfmsub213ss => Some((213, false, true, "float")),
+        Mnemonic::Vfmsub213sd => Some((213, false, true, "double")),
+        Mnemonic::Vfmsub231ss => Some((231, false, true, "float")),
+        Mnemonic::Vfmsub231sd => Some((231, false, true, "double")),
+        Mnemonic::Vfnmadd132ss => Some((132, true, false, "float")),
+        Mnemonic::Vfnmadd132sd => Some((132, true, false, "double")),
+        Mnemonic::Vfnmadd213ss => Some((213, true, false, "float")),
+        Mnemonic::Vfnmadd213sd => Some((213, true, false, "double")),
+        Mnemonic::Vfnmadd231ss => Some((231, true, false, "float")),
+        Mnemonic::Vfnmadd231sd => Some((231, true, false, "double")),
+        Mnemonic::Vfnmsub132ss => Some((132, true, true, "float")),
+        Mnemonic::Vfnmsub132sd => Some((132, true, true, "double")),
+        Mnemonic::Vfnmsub213ss => Some((213, true, true, "float")),
+        Mnemonic::Vfnmsub213sd => Some((213, true, true, "double")),
+        Mnemonic::Vfnmsub231ss => Some((231, true, true, "float")),
+        Mnemonic::Vfnmsub231sd => Some((231, true, true, "double")),
+        _ => None,
+    }
+}
+
+fn x86_scalar_input_type(mnemonic: Mnemonic) -> Option<&'static str> {
+    if let Some((_, _, _, ty)) = x86_scalar_fma(mnemonic) { return Some(ty); }
+    match mnemonic {
+            Mnemonic::Cvttss2si | Mnemonic::Cvtss2si | Mnemonic::Vcvttss2si | Mnemonic::Vcvtss2si
+            | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd
+            | Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Addss | Mnemonic::Subss
+            | Mnemonic::Mulss | Mnemonic::Divss | Mnemonic::Vaddss | Mnemonic::Vsubss
+            | Mnemonic::Vmulss | Mnemonic::Vdivss | Mnemonic::Ucomiss | Mnemonic::Comiss
+            | Mnemonic::Minss | Mnemonic::Maxss | Mnemonic::Vminss | Mnemonic::Vmaxss
+            | Mnemonic::Sqrtss | Mnemonic::Vsqrtss
+            | Mnemonic::Vucomiss | Mnemonic::Vcomiss => Some("float"),
+            Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si | Mnemonic::Vcvttsd2si | Mnemonic::Vcvtsd2si
+            | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss
+            | Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Addsd | Mnemonic::Subsd
+            | Mnemonic::Mulsd | Mnemonic::Divsd | Mnemonic::Vaddsd | Mnemonic::Vsubsd
+            | Mnemonic::Vmulsd | Mnemonic::Vdivsd | Mnemonic::Ucomisd | Mnemonic::Comisd
+            | Mnemonic::Minsd | Mnemonic::Maxsd | Mnemonic::Vminsd | Mnemonic::Vmaxsd
+            | Mnemonic::Sqrtsd | Mnemonic::Vsqrtsd
+            | Mnemonic::Vucomisd | Mnemonic::Vcomisd => Some("double"),
+            _ => None,
+    }
+}
+
+/// Recover scalar SSE inputs for x64 functions using definite-write dataflow. SysV uses
+/// independent register banks and Windows uses positional register slots.
+fn x86_scalar_float_inputs(bin: &Binary, function: &Function, windows: bool,
+    names: &HashMap<u64, (String, NameKind)>, summaries: &HashMap<String, String>) -> Option<Vec<(String, &'static str)>> {
+    let blocks = &function.blocks;
+    if blocks.is_empty() || blocks.len() > 128 { return None; }
+    let indices: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let entry = *indices.get(&function.start)?;
+    let mut predecessors = vec![Vec::new(); blocks.len()];
+    let mut writes_by_block = vec![0u8; blocks.len()];
+    let mut scalar_uses = [None; 16];
+    let mut conflicting_uses = [false; 16];
+    let mut factory = InstructionInfoFactory::new();
+    for (index, block) in blocks.iter().enumerate() {
+        for (target, _) in &block.succs {
+            if let Some(&next) = indices.get(target) { predecessors[next].push(index); }
+        }
+        for address in &block.insns {
+            let (ins, _) = decode_at(bin, *address)?;
+            if matches!(ins.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall) {
+                writes_by_block[index] = u8::MAX;
+                continue;
+            }
+            if let Some(ty) = x86_scalar_input_type(ins.mnemonic()) {
+                for operand in 0..ins.op_count() {
+                    let reads_destination = matches!(ins.mnemonic(), Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss
+                        | Mnemonic::Divss | Mnemonic::Minss | Mnemonic::Maxss | Mnemonic::Addsd | Mnemonic::Subsd
+                        | Mnemonic::Mulsd | Mnemonic::Divsd | Mnemonic::Minsd | Mnemonic::Maxsd);
+                    if (operand == 0 && !reads_destination) || ins.op_kind(operand) != OpKind::Register { continue; }
+                    let reg = ins.op_register(operand);
+                    if !reg.is_xmm() { continue; }
+                    let slot = reg.number() as usize % 16;
+                    if scalar_uses[slot].is_some_and(|previous| previous != ty) { conflicting_uses[slot] = true; }
+                    scalar_uses[slot] = Some(ty);
+                }
+            }
+            for used in factory.info(&ins).used_registers() {
+                let reg = used.register();
+                let slot = reg.number() as u8 % 16;
+                if reg.is_xmm() && slot < 8 && matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                    writes_by_block[index] |= 1 << slot;
+                }
+            }
+        }
+    }
+    // A register is defined at entry only if every incoming path defines it.
+    let mut incoming = vec![u8::MAX; blocks.len()];
+    incoming[entry] = 0;
+    for _ in 0..=blocks.len() * 8 {
+        let mut changed = false;
+        for index in 0..blocks.len() {
+            if index == entry { continue; }
+            if predecessors[index].is_empty() { return None; }
+            let mask = predecessors[index].iter().fold(u8::MAX, |mask, &pred| {
+                mask & (incoming[pred] | writes_by_block[pred])
+            });
+            if incoming[index] != mask { incoming[index] = mask; changed = true; }
+        }
+        if !changed { break; }
+    }
+    let mut inputs = BTreeMap::<u8, &'static str>::new();
+    for (index, block) in blocks.iter().enumerate() {
+      let mut written: HashSet<u8> = (0..8).filter(|slot| incoming[index] & (1 << slot) != 0).collect();
+      for address in &block.insns {
+        let (ins, _) = decode_at(bin, *address)?;
+        let call = matches!(ins.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall);
+        let tail = ins.mnemonic() == Mnemonic::Jmp && !indices.contains_key(&ins.near_branch_target());
+        if call || tail {
+            if matches!(ins.flow_control(), iced_x86::FlowControl::Call) || tail {
+                for (slot, ty) in summarized_float_arguments(ins.near_branch_target(), names, summaries, windows) {
+                    if !written.contains(&slot) && inputs.insert(slot, ty).is_some_and(|old| old != ty) { return None; }
+                }
+            }
+            if call { written.extend(0..8); }
+            continue;
+        }
+        let ty = x86_scalar_input_type(ins.mnemonic()).or_else(|| {
+            if !matches!(ins.mnemonic(), Mnemonic::Movaps | Mnemonic::Movapd | Mnemonic::Movups | Mnemonic::Movupd
+                | Mnemonic::Vmovaps | Mnemonic::Vmovapd | Mnemonic::Vmovups | Mnemonic::Vmovupd)
+                || ins.op0_kind() != OpKind::Register || !ins.op0_register().is_xmm()
+                || ins.op1_kind() != OpKind::Register || !ins.op1_register().is_xmm()
+            { return None; }
+            let slot = ins.op0_register().number() as usize % 16;
+            if conflicting_uses[slot] { None } else { scalar_uses[slot] }
+        });
+        let effects = factory.info(&ins);
+        // Scalar conversions and VEX moves can read upper lanes from a
+        // separate operand. Only the final operand supplies the scalar.
+        let scalar_conversion = matches!(ins.mnemonic(), Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd
+            | Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtsi2sd
+            | Mnemonic::Vcvtss2sd | Mnemonic::Vcvtsd2ss
+            | Mnemonic::Sqrtss | Mnemonic::Sqrtsd | Mnemonic::Vsqrtss | Mnemonic::Vsqrtsd)
+            || (matches!(ins.mnemonic(), Mnemonic::Vmovss | Mnemonic::Vmovsd) && ins.op_count() == 3);
+        let source = ins.op_count().saturating_sub(1);
+        let scalar_source = if scalar_conversion && ins.op_kind(source) == OpKind::Register
+            && ins.op_register(source).is_xmm()
+        { Some(ins.op_register(source).number() as u8 % 16) } else { None };
+        let mut writes = Vec::new();
+        for used in effects.used_registers() {
+            let register = used.register();
+            if !register.is_xmm() { continue; }
+            let index = register.number() as u8 % 16;
+            if index >= if windows { 4 } else { 8 } { continue; }
+            let access = used.access();
+            if matches!(access, OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+                && !written.contains(&index) && (!scalar_conversion || scalar_source == Some(index)) {
+                let ty = ty?;
+                if inputs.insert(index, ty).is_some_and(|old| old != ty) { return None; }
+            }
+            if matches!(access, OpAccess::Write | OpAccess::ReadWrite) { writes.push(index); }
+        }
+        written.extend(writes);
+      }
+    }
+    if inputs.is_empty() || (!windows && inputs.keys().copied().ne(0..inputs.len() as u8)) { return None; }
+    Some(inputs.into_iter().map(|(index, ty)| (format!("xmm{index}"), ty)).collect())
+}
+
+/// Infer an AAPCS64 scalar floating return when every reachable return
+/// receives a scalar value in V0 and no integer return competes with it.
+fn summarized_float_width(
+    target: u64, names: &HashMap<u64, (String, NameKind)>, summaries: &HashMap<String, String>,
+) -> Option<u8> {
+    let name = names.get(&target).map(|(name, _)| display_symbol(name))
+        .unwrap_or_else(|| format!("sub_{target:X}"));
+    let name = name.trim_start_matches("__imp_").trim_start_matches('_');
+    match summaries.get(&function_return_summary_key(name))?.trim() {
+        "float" => Some(4),
+        "double" => Some(8),
+        _ => None,
+    }
+}
+
+fn a64_scalar_float_return(bin: &Binary, function: &Function,
+    names: &HashMap<u64, (String, NameKind)>, summaries: &HashMap<String, String>) -> Option<&'static str> {
+    let blocks = &function.blocks;
+    if blocks.is_empty() || blocks.len() > 128 { return None; }
+    let indices: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let entry = *indices.get(&function.start)?;
+    let mut incoming = vec![None; blocks.len()];
+    incoming[entry] = Some(0u8);
+    let mut pending = vec![entry];
+    let mut returns = vec![None; blocks.len()];
+    while let Some(index) = pending.pop() {
+        let mut width = incoming[index]?;
+        let mut returned = false;
+        let instructions = &blocks[index].insns;
+        let first = *instructions.first()?;
+        let length = usize::try_from(instructions.last()?.checked_sub(first)?.checked_add(4)?).ok()?;
+        if length > 65536 { return None; }
+        let bytes = bin.read(first, length);
+        let decoded = crate::multiarch::disasm(bin.arch, bin.big_endian, bytes, first, 0);
+        if decoded.len() != instructions.len() { return None; }
+        for (raw, address) in decoded.into_iter().zip(instructions) {
+            let mnemonic = raw.mnemonic.as_str();
+            // Calls clobber the scalar result register. A later scalar write
+            // can still establish the return type on this path.
+            if mnemonic == "bl" || mnemonic == "blr" {
+                width = if mnemonic == "bl" {
+                    crate::analysis::decode_info(bin, *address)
+                        .and_then(|ins| summarized_float_width(ins.target, names, summaries)).unwrap_or(0)
+                } else { 0 };
+                continue;
+            }
+            if mnemonic == "ret" { returned = true; break; }
+            let destination = raw.ops.split(',').next().unwrap_or("").trim();
+            let scalar = matches!(mnemonic.trim_end_matches(".s").trim_end_matches(".d"),
+                "ldr" | "ldur" | "fadd" | "fsub" | "fmul" | "fdiv"
+                | "fsqrt" | "fneg" | "fabs" | "fcvt" | "fmov" | "fmin" | "fmax" | "fminnm" | "fmaxnm"
+                | "fmla" | "fmls" | "fmadd" | "fmsub" | "fnmadd" | "fnmsub" | "fcsel" | "scvtf" | "ucvtf")
+                || mnemonic.starts_with("frint");
+            if scalar && matches!(destination, "s0" | "d0") {
+                width = if destination == "s0" { 4 } else { 8 };
+            } else if matches!(destination, "x0" | "w0" | "s0" | "d0" | "v0" | "q0")
+                && !matches!(mnemonic, "cmp" | "cmn" | "tst" | "fcmp" | "fcmpe" | "str" | "stur" | "stp" | "cbz" | "cbnz" | "tbz" | "tbnz")
+            {
+                width = 0;
+            }
+        }
+        if returned { returns[index] = Some(width); continue; }
+        for (target, _) in &blocks[index].succs {
+            let Some(&next) = indices.get(target) else { continue };
+            let joined = match incoming[next] { None => width, Some(old) if old == width => width, _ => 0 };
+            if incoming[next] != Some(joined) {
+                incoming[next] = Some(joined);
+                pending.push(next);
+            }
+        }
+    }
+    let mut values = returns.into_iter().flatten();
+    let width = values.next()?;
+    if values.any(|other| other != width) { return None; }
+    match width { 4 => Some("float"), 8 => Some("double"), _ => None }
+}
+
+/// Track scalar XMM values through control flow. A zeroed register can
+/// participate in either floating type, but cannot establish one by itself.
+fn x86_scalar_float_return(bin: &Binary, function: &Function,
+    names: &HashMap<u64, (String, NameKind)>, summaries: &HashMap<String, String>) -> Option<&'static str> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Value { Unknown, Zero, Float, Double }
+    fn merge(a: Value, b: Value) -> Value {
+        if a == b { a }
+        else if a == Value::Zero { b }
+        else if b == Value::Zero { a }
+        else { Value::Unknown }
+    }
+    let blocks = &function.blocks;
+    if blocks.is_empty() || blocks.len() > 128 { return None; }
+    let indices: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let entry = *indices.get(&function.start)?;
+    let mut incoming = vec![None; blocks.len()];
+    incoming[entry] = Some([Value::Unknown; 16]);
+    let mut pending = vec![entry];
+    let mut factory = InstructionInfoFactory::new();
+    let mut returns = vec![None; blocks.len()];
+    while let Some(index) = pending.pop() {
+        let mut values = incoming[index]?;
+        let mut returned = false;
+        for address in &blocks[index].insns {
+            let (ins, _) = decode_at(bin, *address)?;
+            if matches!(ins.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall) {
+                values.fill(Value::Unknown);
+                if ins.flow_control() == iced_x86::FlowControl::Call {
+                    values[0] = match summarized_float_width(ins.near_branch_target(), names, summaries) {
+                        Some(4) => Value::Float, Some(8) => Value::Double, _ => Value::Unknown,
+                    };
+                }
+                continue;
+            }
+            if matches!(ins.mnemonic(), Mnemonic::Ret | Mnemonic::Retf) {
+                returned = true;
+                break;
+            }
+            // A scalar-to-integer conversion into the integer return register
+            // leaves XMM0 intact, but makes its value incidental to the return.
+            if matches!(ins.mnemonic(), Mnemonic::Cvttss2si | Mnemonic::Cvtss2si
+                | Mnemonic::Vcvttss2si | Mnemonic::Vcvtss2si | Mnemonic::Cvttsd2si
+                | Mnemonic::Cvtsd2si | Mnemonic::Vcvttsd2si | Mnemonic::Vcvtsd2si)
+                && ins.op0_kind() == OpKind::Register && ins.op0_register().full_register() == Register::RAX
+            {
+                values[0] = Value::Unknown;
+            }
+            let destination = (ins.op0_kind() == OpKind::Register && ins.op0_register().is_xmm())
+                .then(|| ins.op0_register().number() as usize % 16);
+            let value = destination.and_then(|dst| {
+                let m = ins.mnemonic();
+                let ty = match m {
+                    Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Cvtsi2ss | Mnemonic::Vcvtsi2ss
+                    | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss | Mnemonic::Addss | Mnemonic::Subss
+                    | Mnemonic::Mulss | Mnemonic::Divss | Mnemonic::Sqrtss | Mnemonic::Vaddss
+                    | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss | Mnemonic::Vsqrtss
+                    | Mnemonic::Minss | Mnemonic::Maxss | Mnemonic::Vminss | Mnemonic::Vmaxss => Value::Float,
+                    Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Cvtsi2sd | Mnemonic::Vcvtsi2sd
+                    | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd | Mnemonic::Addsd | Mnemonic::Subsd
+                    | Mnemonic::Mulsd | Mnemonic::Divsd | Mnemonic::Sqrtsd | Mnemonic::Vaddsd
+                    | Mnemonic::Vsubsd | Mnemonic::Vmulsd | Mnemonic::Vdivsd | Mnemonic::Vsqrtsd
+                    | Mnemonic::Minsd | Mnemonic::Maxsd | Mnemonic::Vminsd | Mnemonic::Vmaxsd => Value::Double,
+                    Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor
+                        if ins.op1_kind() == OpKind::Register && ins.op1_register() == ins.op0_register() => Value::Zero,
+                    Mnemonic::Vxorps | Mnemonic::Vxorpd | Mnemonic::Vpxor
+                        if ins.op_count() >= 3 && ins.op1_kind() == OpKind::Register
+                            && ins.op2_kind() == OpKind::Register && ins.op1_register() == ins.op2_register() => Value::Zero,
+                    Mnemonic::Movaps | Mnemonic::Movapd | Mnemonic::Movups | Mnemonic::Movupd
+                    | Mnemonic::Vmovaps | Mnemonic::Vmovapd | Mnemonic::Vmovups | Mnemonic::Vmovupd
+                        if ins.op1_kind() == OpKind::Register && ins.op1_register().is_xmm() =>
+                            values[ins.op1_register().number() as usize % 16],
+                    _ => match x86_scalar_fma(m) {
+                        Some((_, _, _, "float")) => Value::Float,
+                        Some((_, _, _, "double")) => Value::Double,
+                        _ => return None,
+                    },
+                };
+                Some((dst, ty))
+            });
+            for used in factory.info(&ins).used_registers() {
+                let reg = used.register();
+                if (reg.is_xmm() || reg.is_ymm() || reg.is_zmm())
+                    && matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite)
+                {
+                    values[reg.number() as usize % 16] = Value::Unknown;
+                }
+            }
+            if let Some((dst, value)) = value { values[dst] = value; }
+        }
+        if returned { returns[index] = Some(values[0]); continue; }
+        for (target, _) in &blocks[index].succs {
+            let Some(&next) = indices.get(target) else { continue; };
+            let joined = match incoming[next] {
+                None => values,
+                Some(old) => std::array::from_fn(|i| merge(old[i], values[i])),
+            };
+            if incoming[next] != Some(joined) {
+                incoming[next] = Some(joined);
+                pending.push(next);
+            }
+        }
+    }
+    let mut result = Value::Zero;
+    for value in returns.into_iter().flatten() {
+        result = merge(result, value);
+        if result == Value::Unknown { return None; }
+    }
+    match result { Value::Float => Some("float"), Value::Double => Some("double"), _ => None }
 }
 
 fn parameter_index(name: &str) -> Option<usize> {
@@ -2720,7 +6301,7 @@ fn parameter_index(name: &str) -> Option<usize> {
 
 fn is_callee_saved(i: u8, conv: CallConv) -> bool {
     match conv {
-        CallConv::Win64 => matches!(i, 3 | 5 | 6 | 7 | 12 | 13 | 14 | 15),
+        CallConv::Win64 => matches!(i, 3 | 5 | 6 | 7 | 12 | 13 | 14 | 15 | 22..=31),
         _ => matches!(i, 3 | 5 | 12 | 13 | 14 | 15) || (matches!(conv, CallConv::Cdecl32 | CallConv::Fastcall32 | CallConv::Delphi32) && matches!(i, 6 | 7)),
     }
 }
@@ -2739,8 +6320,30 @@ enum Flags {
     None,
     Cmp(Ex, Ex),
     UCmp(Ex, Ex),
+    /// Integer subtraction flags with the instruction's operand width.
+    IntegerCmp { left: Ex, right: Ex, width: usize },
+    IntegerSub { left: Ex, right: Ex, width: usize },
+    IntegerAddImmediate { left: Ex, threshold: i64, width: usize, flags: Box<Flags> },
+    A64Add { result: Ex, flags: Box<Flags> },
     /// Result of an operation: zero / sign tests apply to it.
     Op(Ex),
+    X86Arithmetic { left: Ex, right: Ex, result: Ex, carry: Option<Ex>, width: usize, subtract: bool },
+    /// ADX updates CF or OF independently and preserves the other flags.
+    X86Adx { carry: Ex, overflow: Ex, previous: Box<Flags> },
+    X86Logic { result: Ex, width: usize },
+    /// BMI operations define SF, ZF, CF and clear OF. PF and AF are undefined.
+    X86Bmi { result: Ex, width: usize, carry: Ex, sign_defined: bool },
+    /// MUL/IMUL define carry and overflow when the product does not fit.
+    X86Multiply { overflow: Ex },
+    X86IncDec { arithmetic: Box<Flags>, carry: Ex },
+    X86RotateCarry { carry: Ex, overflow: Option<Ex>, previous: Box<Flags> },
+    X86FloatCmp { left: Ex, right: Ex },
+    /// x86 bit-test instructions replace CF and preserve ZF.
+    X86BitTest { carry: Ex, previous: Box<Flags> },
+    /// Bit scans and counts define ZF and, for count instructions, CF.
+    X86BitCount { zero: Ex, carry: Option<Ex>, clear_others: bool },
+    /// String comparisons with a zero repeat count preserve the prior flags.
+    ConditionalFlags { condition: Ex, current: Box<Flags>, previous: Box<Flags> },
     /// SPARC SMULcc/UMULcc use N/Z from the low product word and define V/C as zero.
     SparcMultiply { result: Ex },
     /// SPARC SDIVcc/UDIVcc use the saturated quotient for N/Z, overflow for V, and zero C.
@@ -2783,11 +6386,31 @@ enum Flags {
 #[derive(Clone, PartialEq, Debug)]
 enum Term {
     Ret(Option<Ex>),
+    CondRet { cond: Ex, value: Option<Ex>, fall: u64 },
     Jmp(u64),
     Cond { cond: Ex, taken: u64, fall: u64 },
     Indirect(Ex),
     Fall(u64),
     Stop,
+}
+
+impl Term {
+    fn map_condret(self, mut map: impl FnMut(Ex) -> Ex) -> Self {
+        match self {
+            Self::CondRet { cond, value, fall } => Self::CondRet {
+                cond: map(cond), value: value.map(map), fall,
+            },
+            other => other,
+        }
+    }
+
+    fn condret_exprs(&self) -> impl Iterator<Item = &Ex> {
+        let (cond, value) = match self {
+            Self::CondRet { cond, value, .. } => (Some(cond), value.as_ref()),
+            _ => (None, None),
+        };
+        cond.into_iter().chain(value)
+    }
 }
 
 struct BlockOut {
@@ -2796,6 +6419,181 @@ struct BlockOut {
     uses: BTreeSet<u8>,
     term: Term,
     term_addr: u64,
+}
+
+/// Recover a return register carried into a shared epilogue.
+fn recover_shared_returns(bin: &Binary, blocks: &[crate::analysis::Block], outs: &mut [BlockOut], result: u8) {
+    if blocks.is_empty() || blocks.len() != outs.len() { return; }
+    let index: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut preds = vec![Vec::new(); blocks.len()];
+    let mut reachable = BTreeSet::from([0usize]);
+    let mut work = vec![0];
+    while let Some(i) = work.pop() {
+        for (target, _) in &blocks[i].succs {
+            if let Some(&j) = index.get(target) {
+                preds[j].push(i);
+                if reachable.insert(j) { work.push(j); }
+            }
+        }
+    }
+    // A definition must reach the epilogue along every incoming path.
+    let clobbers: Vec<bool> = blocks.iter().map(|block| block.insns.iter().any(|addr|
+        crate::analysis::decode_info(bin, *addr).is_some_and(|ins|
+            matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall)))).collect();
+    let mut defined = vec![true; blocks.len()];
+    loop {
+        let mut changed = false;
+        for &i in &reachable {
+            let incoming = i != 0 && !preds[i].is_empty() && preds[i].iter().all(|p| defined[*p]);
+            let next = outs[i].defs.contains_key(&result) || (incoming && !clobbers[i]);
+            if next != defined[i] { defined[i] = next; changed = true; }
+        }
+        if !changed { break; }
+    }
+    for &i in &reachable {
+        if matches!(outs[i].term, Term::Ret(None)) && i != 0 && !clobbers[i]
+            && !preds[i].is_empty() && preds[i].iter().all(|p| defined[*p])
+        {
+            outs[i].term = Term::Ret(Some(var(&reg_name(result))));
+            outs[i].uses.insert(result);
+        }
+    }
+}
+
+/// A shared AArch64 return can receive either the incoming X0 or a value
+/// written on another path. Preserve both when no call can clobber X0.
+fn recover_a64_mixed_shared_return(bin: &Binary, blocks: &[crate::analysis::Block], outs: &mut [BlockOut]) {
+    if blocks.is_empty() || blocks.len() != outs.len()
+        || !outs.iter().any(|out| out.defs.contains_key(&0))
+        || !outs.iter().any(|out| out.uses.contains(&0))
+    { return; }
+    if blocks.iter().any(|block| block.insns.iter().any(|addr|
+        crate::analysis::decode_info(bin, *addr).is_some_and(|ins|
+            matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall)))) { return; }
+    let index: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut reached = vec![[false; 2]; blocks.len()];
+    let mut work = vec![(0usize, false)];
+    while let Some((block, written)) = work.pop() {
+        if reached[block][written as usize] { continue; }
+        reached[block][written as usize] = true;
+        let written = written || outs[block].defs.contains_key(&0);
+        for (target, _) in &blocks[block].succs {
+            if let Some(&next) = index.get(target) { work.push((next, written)); }
+        }
+    }
+    for (i, out) in outs.iter_mut().enumerate() {
+        if reached[i] == [true, true] && !out.defs.contains_key(&0)
+            && matches!(out.term, Term::Ret(None))
+        {
+            out.term = Term::Ret(Some(var("x0")));
+            out.uses.insert(0);
+        }
+    }
+}
+
+/// An AArch64 leaf path can return its incoming X0 without writing it.
+/// Only recover that identity when another path establishes a value return
+/// and every path to the bare return preserves X0.
+fn recover_a64_entry_returns(bin: &Binary, blocks: &[crate::analysis::Block], outs: &mut [BlockOut]) {
+    recover_entry_returns(bin, blocks, outs, "x0");
+}
+
+fn recover_entry_returns(bin: &Binary, blocks: &[crate::analysis::Block], outs: &mut [BlockOut], result: &str) {
+    if blocks.is_empty() || blocks.len() != outs.len()
+        || !outs.iter().any(|out| matches!(out.term, Term::Ret(Some(_)))) { return; }
+    let index: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let clobbers: Vec<bool> = blocks.iter().zip(outs.iter()).map(|(block, out)|
+        out.defs.contains_key(&0) || block.insns.iter().any(|addr|
+            crate::analysis::decode_info(bin, *addr).is_some_and(|ins|
+                matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall)))).collect();
+    let mut reached = vec![[false; 2]; blocks.len()];
+    let mut work = vec![(0usize, false)];
+    while let Some((block, dirty)) = work.pop() {
+        if reached[block][dirty as usize] { continue; }
+        reached[block][dirty as usize] = true;
+        let dirty = dirty || clobbers[block];
+        for (target, _) in &blocks[block].succs {
+            if let Some(&next) = index.get(target) { work.push((next, dirty)); }
+        }
+    }
+    for (i, out) in outs.iter_mut().enumerate() {
+        if reached[i][0] && !reached[i][1] && !clobbers[i] {
+            match &mut out.term {
+                Term::Ret(None) => { out.term = Term::Ret(Some(var(result))); out.uses.insert(0); }
+                Term::CondRet { value, .. } if value.is_none() => {
+                    *value = Some(var(result));
+                    out.uses.insert(0);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Recover W-register provenance through AArch64 control-flow edges. A fact
+/// survives a merge only when every reachable predecessor supplies it.
+fn a64_return_zero_extended(
+    blocks: &[crate::analysis::Block],
+    outs: &[BlockOut],
+    local: &HashMap<u64, (BTreeSet<u8>, bool)>,
+) -> bool {
+    if blocks.is_empty() || blocks.len() != outs.len() { return false; }
+    let index: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut predecessors = vec![Vec::new(); blocks.len()];
+    let mut reachable = BTreeSet::from([0usize]);
+    let mut work = vec![0];
+    while let Some(i) = work.pop() {
+        for (target, _) in &blocks[i].succs {
+            if let Some(&j) = index.get(target) {
+                predecessors[j].push(i);
+                if reachable.insert(j) { work.push(j); }
+            }
+        }
+    }
+    let registers: BTreeSet<u8> = (0..31).collect();
+    let names: HashMap<String, u8> = (0..31).map(|r| (reg_name(r), r)).collect();
+    fn narrow(expr: &Ex, incoming: &BTreeSet<u8>, names: &HashMap<String, u8>) -> bool {
+        match expr {
+            Ex::Cast("uint32_t", _) => true,
+            Ex::Var(name) => names.get(name).is_some_and(|r| incoming.contains(r)),
+            _ => false,
+        }
+    }
+    let mut incoming = vec![registers.clone(); blocks.len()];
+    let mut outgoing = vec![registers.clone(); blocks.len()];
+    loop {
+        let mut changed = false;
+        for &i in &reachable {
+            let mut input = if i == 0 { BTreeSet::new() } else { registers.clone() };
+            if i != 0 {
+                for &p in &predecessors[i] { input.retain(|r| outgoing[p].contains(r)); }
+            }
+            let (zero, call) = local.get(&blocks[i].start).cloned().unwrap_or_default();
+            let mut output = if call { BTreeSet::new() } else { input.clone() };
+            for r in 0..31 {
+                if let Some(value) = outs[i].defs.get(&r) {
+                    if !call && (zero.contains(&r) || narrow(value, &input, &names)) {
+                        output.insert(r);
+                    } else { output.remove(&r); }
+                }
+            }
+            if input != incoming[i] || output != outgoing[i] {
+                incoming[i] = input;
+                outgoing[i] = output;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    let mut saw_return = false;
+    for &i in &reachable {
+        if let Term::Ret(Some(value)) = &outs[i].term {
+            saw_return = true;
+            let (zero, call) = local.get(&blocks[i].start).cloned().unwrap_or_default();
+            if call || !(zero.contains(&0) || narrow(value, &incoming[i], &names)) { return false; }
+        }
+    }
+    saw_return
 }
 
 fn enum_const_int(e: &Ex) -> Option<i64> {
@@ -2839,13 +6637,14 @@ fn enum_var_source(e: &Ex, vars: &HashMap<String, String>, current_name: &str, e
     match e {
         Ex::Var(name) => vars.get(name).cloned(),
         Ex::Cast(_, inner) | Ex::CastOwned(_, inner) => enum_var_source(inner, vars, current_name, enum_return),
-        // Keep enum identity through integer unary transforms such as bitwise complement.
-        Ex::Un("+" | "-" | "~", inner) => enum_var_source(inner, vars, current_name, enum_return),
+        // Unary plus preserves the value. Negation and complement produce
+        // integers whose enum identity cannot be established from the input.
+        Ex::Un("+", inner) => enum_var_source(inner, vars, current_name, enum_return),
         Ex::Tern(_, yes, no) => {
             let ty = enum_var_source(yes, vars, current_name, enum_return)?;
             (enum_var_source(no, vars, current_name, enum_return).as_deref() == Some(ty.as_str())).then_some(ty)
         }
-        Ex::Bin(op, left, right) if matches!(*op, "+" | "-" | "|" | "&" | "^" | "<<" | ">>") => {
+        Ex::Bin(op, left, right) if matches!(*op, "|" | "&" | "^") => {
             if let Some(ty) = enum_var_source(left, vars, current_name, enum_return) {
                 enum_const_int(right).is_some().then_some(ty)
             } else if let Some(ty) = enum_var_source(right, vars, current_name, enum_return) {
@@ -2909,8 +6708,76 @@ pub struct DLine {
 
 pub struct Decompiled {
     pub lines: Vec<DLine>,
+    /// Instructions handled by an opaque fallback. This is a lower bound on
+    /// uncertainty, since modeled operations may also be approximate.
+    pub opaque_operations: BTreeMap<u64, String>,
     /// Explicit or body-inferred function return type, if known.
     pub return_type: Option<String>,
+    pub parameter_types: Vec<String>,
+    /// Candidate layouts keyed by zero-based parameter index.
+    pub inferred_records: Vec<(usize, crate::types::StructDef)>,
+    pub inferred_dependencies: Vec<crate::types::StructDef>,
+    /// Local declarations, using the identifiers accepted by annotation tools.
+    pub variables: Vec<DecompiledVariable>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecompiledVariable {
+    pub variable: String,
+    pub name: String,
+    pub ty: String,
+    pub fallback: bool,
+}
+
+/// Apply analyst variable names simultaneously, preserving literals and comments.
+pub fn apply_variable_names(d: &mut Decompiled, function: u64, names: &HashMap<String, String>) {
+    let prefix = format!("{function:X}:");
+    let replacements: HashMap<&str, &str> = names.iter()
+        .filter_map(|(key, value)| Some((key.strip_prefix(&prefix)?, value.as_str())))
+        .collect();
+    for variable in &mut d.variables {
+        if let Some(name) = replacements.get(variable.variable.as_str()) {
+            variable.name = (*name).to_string();
+        }
+    }
+    if replacements.is_empty() { return; }
+    for line in &mut d.lines {
+        let text = &line.text;
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"//") || bytes[i..].starts_with(b"/*") {
+                out.push_str(&text[i..]);
+                break;
+            }
+            if matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' { i = (i + 2).min(bytes.len()); }
+                    else if bytes[i] == quote { i += 1; break; }
+                    else { i += 1; }
+                }
+                out.push_str(&text[start..i]);
+            } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                let word = &text[start..i];
+                let before = text[..start].trim_end();
+                if !before.ends_with('.') && !before.ends_with("->") {
+                    out.push_str(replacements.get(word).copied().unwrap_or(word));
+                } else { out.push_str(word); }
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        line.text = out;
+    }
 }
 
 fn sysz_cc_carry_bit(fl: &Flags) -> Ex {
@@ -2932,8 +6799,284 @@ fn sysz_cc_carry_bit(fl: &Flags) -> Ex {
     Ex::Bin("||", Box::new(cc_expr(C::g, fl)), Box::new(cc_expr(C::o, fl)))
 }
 
+fn integer_cmp_other_condition(cc: ConditionCode, left: &Ex, right: &Ex, signed: &'static str, unsigned: &'static str) -> Ex {
+    use ConditionCode as C;
+    let l = Ex::Cast(unsigned, Box::new(left.clone()));
+    let r = Ex::Cast(unsigned, Box::new(right.clone()));
+    let negative = |value| Ex::Bin("<", Box::new(Ex::Cast(signed, Box::new(value))), Box::new(Ex::Num(0)));
+    let sign = negative(Ex::Bin("-", Box::new(l.clone()), Box::new(r.clone())));
+    let overflow = negative(Ex::Bin("&",
+        Box::new(Ex::Bin("^", Box::new(l.clone()), Box::new(r.clone()))),
+        Box::new(Ex::Bin("^", Box::new(l.clone()), Box::new(Ex::Bin("-", Box::new(l), Box::new(r)))))));
+    match cc {
+        C::s => sign,
+        C::ns => Ex::Un("!", Box::new(sign)),
+        C::o => overflow,
+        C::no => Ex::Un("!", Box::new(overflow)),
+        C::p | C::np => {
+            let difference = Ex::Bin("-", Box::new(left.clone()), Box::new(right.clone()));
+            let parity = Ex::Call(Box::new(var("__even_parity8")), vec![difference]);
+            if cc == C::p { parity } else { Ex::Un("!", Box::new(parity)) }
+        }
+        _ => Ex::Raw(format!("/* unsupported integer condition {:?} */ cond", cc)),
+    }
+}
+
 fn cc_expr(cc: ConditionCode, fl: &Flags) -> Ex {
     use ConditionCode as C;
+    if let Flags::X86Adx { carry, overflow, previous } = fl {
+        let zero = || cc_expr(C::e, previous);
+        let sign = || cc_expr(C::s, previous);
+        let less = || bin("!=", sign(), overflow.clone());
+        return match cc {
+            C::b => carry.clone(),
+            C::ae => Ex::Un("!", Box::new(carry.clone())),
+            C::be => bin("||", carry.clone(), zero()),
+            C::a => Ex::Un("!", Box::new(bin("||", carry.clone(), zero()))),
+            C::o => overflow.clone(),
+            C::no => Ex::Un("!", Box::new(overflow.clone())),
+            C::l => less(),
+            C::ge => Ex::Un("!", Box::new(less())),
+            C::le => bin("||", zero(), less()),
+            C::g => Ex::Un("!", Box::new(bin("||", zero(), less()))),
+            _ => cc_expr(cc, previous),
+        };
+    }
+    if let Flags::ConditionalFlags { condition, current, previous } = fl {
+        return tern(condition.clone(), cc_expr(cc, current), cc_expr(cc, previous));
+    }
+    if let Flags::A64Add { result, flags } = fl {
+        return match cc {
+            C::e => bin("==", result.clone(), Ex::Num(0)),
+            C::ne => bin("!=", result.clone(), Ex::Num(0)),
+            _ => cc_expr(cc, flags),
+        };
+    }
+    if let Flags::IntegerAddImmediate { left, threshold, width, flags } = fl {
+        let op = match cc {
+            C::l => Some("<"), C::le => Some("<="), C::g => Some(">"), C::ge => Some(">="),
+            _ => None,
+        };
+        if let Some(op) = op {
+            let ty = if *width == 4 { "int32_t" } else { "int64_t" };
+            return bin(op, Ex::Cast(ty, Box::new(left.clone())), Ex::Num(*threshold));
+        }
+        return cc_expr(cc, flags);
+    }
+    if let Flags::X86Multiply { overflow } = fl {
+        return match cc {
+            C::b | C::o => overflow.clone(),
+            C::ae | C::no => Ex::Un("!", Box::new(overflow.clone())),
+            _ => Ex::Raw(format!("/* undefined multiply condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::X86RotateCarry { carry, overflow, previous } = fl {
+        return match cc {
+            C::b => carry.clone(),
+            C::ae => Ex::Un("!", Box::new(carry.clone())),
+            C::be => bin("||", carry.clone(), cc_expr(C::e, previous)),
+            C::a => bin("&&", Ex::Un("!", Box::new(carry.clone())), cc_expr(C::ne, previous)),
+            C::e | C::ne | C::s | C::ns | C::p | C::np => cc_expr(cc, previous),
+            C::o => overflow.clone().unwrap_or_else(|| Ex::Raw("/* undefined OF */ cond".into())),
+            C::no => Ex::Un("!", Box::new(overflow.clone().unwrap_or_else(|| Ex::Raw("/* undefined OF */ cond".into())))),
+            C::l | C::ge | C::le | C::g => {
+                let of = overflow.clone().unwrap_or_else(|| Ex::Raw("/* undefined OF */ cond".into()));
+                let less = bin("!=", cc_expr(C::s, previous), of);
+                match cc {
+                    C::l => less,
+                    C::ge => Ex::Un("!", Box::new(less)),
+                    C::le => bin("||", cc_expr(C::e, previous), less),
+                    _ => bin("&&", cc_expr(C::ne, previous), Ex::Un("!", Box::new(less))),
+                }
+            }
+            _ => Ex::Raw(format!("/* unsupported rotate condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::X86IncDec { arithmetic, carry } = fl {
+        return match cc {
+            C::b => carry.clone(),
+            C::ae => Ex::Un("!", Box::new(carry.clone())),
+            C::be => bin("||", carry.clone(), cc_expr(C::e, arithmetic)),
+            C::a => bin("&&", Ex::Un("!", Box::new(carry.clone())), cc_expr(C::ne, arithmetic)),
+            _ => cc_expr(cc, arithmetic),
+        };
+    }
+    if let Flags::X86Bmi { result, width, carry, sign_defined } = fl {
+        let logic = Flags::X86Logic { result: result.clone(), width: *width };
+        return match cc {
+            C::b => carry.clone(),
+            C::ae => Ex::Un("!", Box::new(carry.clone())),
+            C::be => bin("||", carry.clone(), cc_expr(C::e, &logic)),
+            C::a => bin("&&", Ex::Un("!", Box::new(carry.clone())), cc_expr(C::ne, &logic)),
+            C::p | C::np => Ex::Raw("/* undefined BMI parity */ cond".into()),
+            C::s | C::ns | C::l | C::ge | C::le | C::g if !sign_defined =>
+                Ex::Raw("/* undefined BMI sign */ cond".into()),
+            _ => cc_expr(cc, &logic),
+        };
+    }
+    if let Flags::X86Logic { result, width } = fl {
+        let signed = match width { 1 => "int8_t", 2 => "int16_t", 4 => "int32_t", _ => "int64_t" };
+        let zero = bin("==", Ex::Cast(signed, Box::new(result.clone())), Ex::Num(0));
+        let sign = bin("<", Ex::Cast(signed, Box::new(result.clone())), Ex::Num(0));
+        return match cc {
+            C::b | C::o => Ex::Num(0),
+            C::ae | C::no => Ex::Num(1),
+            C::be | C::e => zero,
+            C::a | C::ne => Ex::Un("!", Box::new(zero)),
+            C::s | C::l => sign,
+            C::ns | C::ge => Ex::Un("!", Box::new(sign)),
+            C::le => bin("||", sign, zero),
+            C::g => Ex::Un("!", Box::new(bin("||", sign, zero))),
+            C::p | C::np => {
+                let odd = Ex::Call(Box::new(var("__builtin_parity")), vec![
+                    Ex::Cast("uint8_t", Box::new(result.clone()))]);
+                if cc == C::p { Ex::Un("!", Box::new(odd)) } else { odd }
+            }
+            _ => Ex::Raw(format!("/* unsupported logical condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::X86Arithmetic { left, right, result, carry, width, subtract } = fl {
+        let (unsigned, signed) = match width {
+            1 => ("uint8_t", "int8_t"),
+            2 => ("uint16_t", "int16_t"),
+            4 => ("uint32_t", "int32_t"),
+            _ => ("uint64_t", "int64_t"),
+        };
+        let cast = |ty, value: &Ex| Ex::Cast(ty, Box::new(value.clone()));
+        let a = cast(unsigned, left);
+        let b = cast(unsigned, right);
+        let r = cast(unsigned, result);
+        let carry_out = if *subtract {
+            let less = bin("<", a.clone(), b.clone());
+            if let Some(input) = carry {
+                bin("||", less, bin("&&", input.clone(), bin("==", a.clone(), b.clone())))
+            } else { less }
+        } else {
+            let less = bin("<", r.clone(), a.clone());
+            if let Some(input) = carry {
+                bin("||", less, bin("&&", input.clone(), bin("==", r.clone(), a.clone())))
+            } else { less }
+        };
+        let negative = |value: &Ex| bin("<", cast(signed, value), Ex::Num(0));
+        let sign = negative(result);
+        let left_sign = negative(left);
+        let right_sign = negative(right);
+        let overflow = bin("&&", bin(if *subtract { "!=" } else { "==" }, left_sign.clone(), right_sign),
+            bin("!=", sign.clone(), left_sign));
+        let zero = bin("==", r, Ex::Num(0));
+        let signed_less = bin("!=", sign.clone(), overflow.clone());
+        return match cc {
+            C::b => carry_out,
+            C::ae => Ex::Un("!", Box::new(carry_out)),
+            C::be => bin("||", carry_out, zero),
+            C::a => Ex::Un("!", Box::new(bin("||", carry_out, zero))),
+            C::e => zero,
+            C::ne => Ex::Un("!", Box::new(zero)),
+            C::s => sign,
+            C::ns => Ex::Un("!", Box::new(sign)),
+            C::o => overflow,
+            C::no => Ex::Un("!", Box::new(overflow)),
+            C::l => signed_less,
+            C::ge => Ex::Un("!", Box::new(signed_less)),
+            C::le => bin("||", signed_less, zero),
+            C::g => Ex::Un("!", Box::new(bin("||", signed_less, zero))),
+            C::p | C::np => {
+                let odd = Ex::Call(Box::new(var("__builtin_parity")), vec![
+                    Ex::Cast("uint8_t", Box::new(result.clone()))]);
+                if cc == C::p { Ex::Un("!", Box::new(odd)) } else { odd }
+            }
+            _ => Ex::Raw(format!("/* unsupported arithmetic condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::X86FloatCmp { left, right } = fl {
+        // Floating self-comparisons must survive integer algebra folding.
+        let compare = |op, a: &Ex, b: &Ex| Ex::Bin(op, Box::new(a.clone()), Box::new(b.clone()));
+        let isnan = |value: &Ex| Ex::Call(Box::new(var("__builtin_isnan")), vec![value.clone()]);
+        let cmp = |op| {
+            if left == right {
+                match op {
+                    "==" | "<=" | ">=" => Ex::Un("!", Box::new(isnan(left))),
+                    "!=" | "<" | ">" => Ex::Num(0),
+                    _ => compare(op, left, right),
+                }
+            } else { compare(op, left, right) }
+        };
+        let unordered = || bin("||", isnan(left), isnan(right));
+        return match cc {
+            C::e | C::le => bin("||", cmp("=="), unordered()),
+            C::ne | C::g => bin("||", cmp("<"), cmp(">")),
+            C::b => bin("||", cmp("<"), unordered()),
+            C::ae => cmp(">="),
+            C::be => bin("||", cmp("<="), unordered()),
+            C::a => cmp(">"),
+            C::p => unordered(),
+            C::np => Ex::Un("!", Box::new(unordered())),
+            C::l | C::s | C::o => Ex::Num(0),
+            C::ge | C::ns | C::no => Ex::Num(1),
+            _ => Ex::Raw(format!("/* unsupported floating condition {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::X86BitCount { zero, carry, clear_others } = fl {
+        return match cc {
+            C::e => zero.clone(),
+            C::ne => Ex::Un("!", Box::new(zero.clone())),
+            C::b | C::ae | C::be | C::a if carry.is_some() => {
+                let c = carry.as_ref().unwrap().clone();
+                match cc {
+                    C::b => c,
+                    C::ae => Ex::Un("!", Box::new(c)),
+                    C::be => bin("||", c, zero.clone()),
+                    _ => bin("&&", Ex::Un("!", Box::new(c)), Ex::Un("!", Box::new(zero.clone()))),
+                }
+            }
+            C::s | C::o | C::p | C::l | C::g if *clear_others => match cc {
+                C::l => Ex::Num(0),
+                C::g => Ex::Un("!", Box::new(zero.clone())),
+                _ => Ex::Num(0),
+            },
+            C::ns | C::no | C::np | C::ge | C::le if *clear_others => match cc {
+                C::le => zero.clone(),
+                _ => Ex::Num(1),
+            },
+            _ => Ex::Raw(format!("/* undefined bit-count flags {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::X86BitTest { carry, previous } = fl {
+        return match cc {
+            C::b => carry.clone(),
+            C::ae => Ex::Un("!", Box::new(carry.clone())),
+            C::e | C::ne => cc_expr(cc, previous),
+            C::be => bin("||", carry.clone(), cc_expr(C::e, previous)),
+            C::a => bin("&&", Ex::Un("!", Box::new(carry.clone())), cc_expr(C::ne, previous)),
+            _ => Ex::Raw(format!("/* undefined bit-test flags {:?} */ cond", cc)),
+        };
+    }
+    if let Flags::IntegerCmp { left, right, width } | Flags::IntegerSub { left, right, width } = fl {
+        let (signed, unsigned) = match width {
+            1 => ("int8_t", "uint8_t"),
+            2 => ("int16_t", "uint16_t"),
+            4 => ("int32_t", "uint32_t"),
+            _ => ("int64_t", "uint64_t"),
+        };
+        let compare = |op, ty| Ex::Bin(op, Box::new(Ex::Cast(ty, Box::new(left.clone()))),
+            Box::new(Ex::Cast(ty, Box::new(right.clone()))));
+        // A width-truncated subtraction is zero exactly when its two
+        // width-truncated operands match. Comparing them directly avoids
+        // introducing signed overflow into the recovered C expression.
+        return match cc {
+            C::e => compare("==", unsigned),
+            C::ne => compare("!=", unsigned),
+            C::l => compare("<", signed),
+            C::le => compare("<=", signed),
+            C::g => compare(">", signed),
+            C::ge => compare(">=", signed),
+            C::b => compare("<", unsigned),
+            C::be => compare("<=", unsigned),
+            C::a => compare(">", unsigned),
+            C::ae => compare(">=", unsigned),
+            _ => return integer_cmp_other_condition(cc, left, right, signed, unsigned),
+        };
+    }
     if let Flags::SparcMultiply { result } = fl {
         let zero = Ex::Bin("==", Box::new(result.clone()), Box::new(Ex::Num(0)));
         let negative = Ex::Bin("<", Box::new(Ex::Cast("int32_t", Box::new(result.clone()))), Box::new(Ex::Num(0)));
@@ -3366,7 +7509,8 @@ fn cc_expr(cc: ConditionCode, fl: &Flags) -> Ex {
     let (a, b): (Ex, Ex) = match fl {
         Flags::Cmp(x, y) | Flags::UCmp(x, y) => (x.clone(), y.clone()),
         Flags::Op(r) => (r.clone(), Ex::Num(0)),
-        Flags::SparcMultiply { .. } | Flags::SparcDivide { .. } | Flags::SparcArithmetic { .. } | Flags::SparcLogical { .. } | Flags::SysZLogicalAdd { .. } | Flags::SysZLogicalAddCarry { .. } | Flags::SysZLogicalSubBorrow { .. } | Flags::SysZSignedArithmetic { .. } | Flags::SysZSignedMultiply { .. } | Flags::SysZArithmeticShiftLeft { .. } | Flags::SysZLogicalSub { .. } | Flags::SysZLogicalResult { .. } | Flags::SysZTranslateTest { .. } | Flags::SysZTestMask { .. } | Flags::SysZFloatingCondition { .. } | Flags::A64Nzcv { .. } => unreachable!("handled above"),
+        Flags::X86Bmi { .. } | Flags::X86Multiply { .. } | Flags::X86RotateCarry { .. } | Flags::X86IncDec { .. } | Flags::X86Logic { .. } | Flags::X86Arithmetic { .. } | Flags::X86FloatCmp { .. } | Flags::X86BitTest { .. } | Flags::IntegerCmp { .. } | Flags::IntegerSub { .. } | Flags::SparcMultiply { .. } | Flags::SparcDivide { .. } | Flags::SparcArithmetic { .. } | Flags::SparcLogical { .. } | Flags::SysZLogicalAdd { .. } | Flags::SysZLogicalAddCarry { .. } | Flags::SysZLogicalSubBorrow { .. } | Flags::SysZSignedArithmetic { .. } | Flags::SysZSignedMultiply { .. } | Flags::SysZArithmeticShiftLeft { .. } | Flags::SysZLogicalSub { .. } | Flags::SysZLogicalResult { .. } | Flags::SysZTranslateTest { .. } | Flags::SysZTestMask { .. } | Flags::SysZFloatingCondition { .. } | Flags::A64Nzcv { .. } => unreachable!("handled above"),
+        Flags::IntegerAddImmediate { .. } | Flags::A64Add { .. } | Flags::X86BitCount { .. } | Flags::ConditionalFlags { .. } | Flags::X86Adx { .. } => unreachable!("handled above"),
         Flags::None => return Ex::Raw(format!("/* flags {:?} */ cond", cc)),
     };
     let is_cmp = matches!(fl, Flags::Cmp(..) | Flags::UCmp(..));
@@ -3396,6 +7540,22 @@ fn cc_expr(cc: ConditionCode, fl: &Flags) -> Ex {
 // ------------------------------------------------------------------ the decompiler
 
 struct Dc<'a> {
+    callee_summaries: &'a HashMap<String, String>,
+    opaque_operations: BTreeMap<u64, String>,
+    x86_bit_permutations: BTreeSet<&'static str>,
+    callback_safe_slots: HashSet<String>,
+    // Type hints may survive an address escape even when the value changes.
+    callback_slot_types: HashMap<String, crate::protos::Proto>,
+    x86_call_frames: HashMap<u64, (i64, Option<i64>, Option<i64>)>,
+    callback_origins: HashMap<String, String>,
+    callback_call_targets: HashMap<u64, (String, crate::protos::Proto)>,
+    x86_stack_store_widths: HashMap<String, Vec<u8>>,
+    callback_inputs: HashMap<String, crate::protos::Proto>,
+    scalar_stack_types: HashMap<String, Option<&'static str>>,
+    structs: &'a [crate::types::StructDef],
+    aggregate_temp_types: HashMap<String, String>,
+    x86_saved_comparisons: HashSet<u64>,
+    a64_exclusive_inputs: HashMap<u64, A64ReservationInput>,
     bin: &'a Binary,
     an: &'a Analysis,
     names: &'a HashMap<u64, (String, NameKind)>,
@@ -3404,6 +7564,36 @@ struct Dc<'a> {
     fp: bool,
     locals: BTreeMap<String, u8>,
     stack_args: BTreeSet<usize>,
+    x64_stack_parameters: HashMap<i64, usize>,
+    x64_stack_fields: SysvStackFields,
+    x64_indirect_stack: HashMap<i64, (String, String)>,
+    x64_packed_float_inputs: SysvPackedFloats,
+    x87_float_params: HashMap<usize, &'static str>,
+    x87_stack_parameters: HashMap<i64, usize>,
+    callee_arguments: HashMap<u64, (usize, HashMap<u8, usize>)>,
+    /// Widths observed when reading incoming AArch64 argument registers.
+    a64_input_widths: HashMap<u8, u8>,
+    a64_vector_regs: HashSet<u8>,
+    a64_flag_wide_inputs: HashSet<String>,
+    x86_input_widths: std::cell::RefCell<HashMap<u8, usize>>,
+    x86_last_return_width: Option<usize>,
+    x86_float_return: bool,
+    x86_return_words: Option<(String, Vec<(String, u8, u8, String)>)>,
+    x86_return_scalars: Option<(String, Vec<(String, Register, u8, String, bool)>)>,
+    x86_sret: Option<String>,
+    sret_spill_slots: HashSet<String>,
+    x87_return: bool,
+    a64_float_return: Option<u8>,
+    a64_return_hfa: Option<(String, Vec<(u32, String, u32)>)>,
+    a64_return_words: Option<(String, Vec<(String, u8, u8, String)>)>,
+    a64_packed_results: HashMap<u8, (Ex, String, String, HashSet<String>)>,
+    a64_stack_fields: Vec<(i64, u32, usize, String, String, bool)>,
+    a64_stack_scalars: Vec<(i64, usize, bool)>,
+    a64_stack_types: HashMap<i64, (usize, String)>,
+    x86_return_widths: Vec<usize>,
+    a64_last_return_width: Option<u8>,
+    a64_return_widths: Vec<u8>,
+    a64_block_zero: HashMap<u64, (BTreeSet<u8>, bool)>,
     tmp: usize,
     dem: std::cell::RefCell<HashMap<u64, String>>,
     /// Stack slots that only hold saved registers (non-x86 front-end).
@@ -3411,25 +7601,68 @@ struct Dc<'a> {
     enum_constants: &'a HashMap<String, HashMap<i64, String>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum A64ReservationInput {
+    Loaded(u64, u8, bool),
+    Cleared,
+}
+
 #[derive(Clone)]
 struct St {
+    callback_inputs_live: bool,
+    callback_slots: HashMap<String, crate::protos::Proto>,
     env: HashMap<u8, Ex>,
+    a64_scalar_simd: HashMap<u8, u8>,
+    /// A locally observed exclusive load, its address and acquire ordering.
+    a64_exclusive: Option<(Ex, Ex, u8, bool)>,
+    a64_exclusive_cleared: bool,
+    /// AArch64 registers whose last local write was to Wn.
+    a64_zero_upper: BTreeSet<u8>,
+    /// x64 registers whose most recent full write cleared the upper 32 bits.
+    x86_zero_upper: BTreeSet<u8>,
     flags: Flags,
+    /// x86 direction flag. Unknown after an untracked control-flow edge.
+    x86_direction: Option<bool>,
+    /// Number of live x87 stack slots when the stack shape is known.
+    x87_depth: Option<u8>,
     /// SPARC floating condition codes are independent of integer ICC flags.
     sparc_fcc: [Option<Ex>; 4],
     sp: i64,
     bp: Option<i64>,
+    stack_aliases: HashMap<u8, i64>,
     pending: Vec<Ex>,
     dirty: BTreeSet<u8>,
     uses: BTreeSet<u8>,
     modified: BTreeSet<u8>,
     /// Values placed in outgoing stack argument slots, keyed from current SP.
     stack_writes: HashMap<i64, Ex>,
+    stack_write_sizes: HashMap<i64, u8>,
+    /// Frame-relative stores whose named slot can supply narrower reads.
+    frame_stores: Vec<(i64, u8, Ex)>,
+    /// Proven scalar pieces of a locally loaded 128-bit stack copy.
+    vector_stack_values: HashMap<u8, (i64, Vec<(u8, u8, Ex)>)>,
     stmts: Vec<(u64, Stmt)>,
     out_args_used: bool,
 }
 
 impl<'a> Dc<'a> {
+    /// Recover scalar ABI locations for a directly forwarded call. Explicit
+    /// prototypes take precedence over these inferred summaries.
+    fn inferred_callee_proto(&self, name: &str) -> Option<crate::protos::Proto> {
+        let name = name.trim_start_matches("__imp_").trim_start_matches('_');
+        let ret = self.callee_summaries.get(&function_return_summary_key(name))?.clone();
+        let mut params = Vec::new();
+        for index in 0..32 {
+            let Some(ty) = self.callee_summaries.get(&function_parameter_summary_key(name, index)) else { break };
+            if ty.contains('(') || ty.contains('[')
+                || ((ty.starts_with("struct ") || ty.starts_with("union ")) && !ty.ends_with('*')) {
+                return None;
+            }
+            params.push((ty.clone(), String::new()));
+        }
+        if params.is_empty() { return None; }
+        Some(crate::protos::Proto { name: name.into(), ret, params, variadic: false, noreturn: false })
+    }
     fn disp(&self, a: u64, raw: &str) -> String {
         if let Some(s) = self.dem.borrow().get(&a) {
             return s.clone();
@@ -3448,7 +7681,14 @@ impl<'a> Dc<'a> {
     }
 
     fn global(&self, a: u64) -> Ex {
+        // Keep wide format addresses intact until the callee ABI is known.
+        if self.wide_format_candidate(a) && self.wide_format(&Ex::Num(a as i64)).is_some_and(|s| s.contains('%')) {
+            return Ex::Num(a as i64);
+        }
         if let Some(i) = self.an.string_at.get(&a) {
+            // Preserve addresses classified as wide. The scanner can
+            // misclassify adjacent narrow bytes as UTF-16.
+            if self.an.strings[*i].wide { return Ex::Num(a as i64); }
             return Ex::Raw(format!("\"{}\"", crate::code::escape_str(&self.an.strings[*i].text, 60)));
         }
         match self.names.get(&a) {
@@ -3469,13 +7709,47 @@ impl<'a> Dc<'a> {
             Some(e) => e.clone(),
             None => {
                 st.uses.insert(i);
+                if !st.modified.contains(&i) {
+                    if let Some(lanes) = self.x64_packed_float_inputs.get(&i) {
+                        return Ex::Call(Box::new(var("__x86_pack_f32x2")),
+                            lanes.iter().map(|lane| Ex::Raw(lane.clone())).collect());
+                    }
+                }
+                if self.bin.arch.is_x86() && self.word == 8 && r.is_gpr() && matches!(r.size(), 4 | 8) {
+                    self.x86_input_widths.borrow_mut().entry(i)
+                        .and_modify(|width| *width = (*width).max(r.size()))
+                        .or_insert(r.size());
+                }
                 Ex::Var(reg_name(i))
             }
         };
         let sz = r.size();
         if r.is_gpr() && sz < 4 {
+            // A partial write followed by a read of the same low part does
+            // not depend on the previous high bits of the full register.
+            if matches!(r, Register::AL | Register::BL | Register::CL | Register::DL
+                | Register::SPL | Register::BPL | Register::SIL | Register::DIL
+                | Register::AX | Register::BX | Register::CX | Register::DX
+                | Register::SP | Register::BP | Register::SI | Register::DI
+                | Register::R8L | Register::R9L | Register::R10L | Register::R11L
+                | Register::R12L | Register::R13L | Register::R14L | Register::R15L
+                | Register::R8W | Register::R9W | Register::R10W | Register::R11W
+                | Register::R12W | Register::R13W | Register::R14W | Register::R15W)
+            {
+                let mask = if sz == 1 { 0xff } else { 0xffff };
+                if let Ex::Bin("|", high, low) = &base {
+                    if let (Ex::Bin("&", _, high_mask), Ex::Bin("&", value, low_mask)) = (&**high, &**low) {
+                        if **high_mask == Ex::Num(!mask) && **low_mask == Ex::Num(mask) {
+                            return Ex::Cast(if sz == 1 { "uint8_t" } else { "uint16_t" }, value.clone());
+                        }
+                    }
+                }
+            }
             if r == Register::AH || r == Register::BH || r == Register::CH || r == Register::DH {
-                return Ex::Cast("uint8_t", Box::new(bin(">>>", base, Ex::Num(8))));
+                return Ex::Cast("uint8_t", Box::new(x86_right_shift(base, Ex::Num(8), 8, false)));
+            }
+            if matches!(base, Ex::Bin("&" | "|", _, _)) {
+                return bin("&", base, Ex::Num(if sz == 1 { 0xff } else { 0xffff }));
             }
             let t = if sz == 1 { "uint8_t" } else { "uint16_t" };
             if is_narrow(&base) {
@@ -3487,7 +7761,13 @@ impl<'a> Dc<'a> {
     }
 
     fn wr_reg(&mut self, st: &mut St, r: Register, v: Ex, addr: u64) {
+        if let Some(index) = reg_index(r) { st.vector_stack_values.remove(&index); }
         let Some(i) = reg_index(r) else { return };
+        st.stack_aliases.remove(&i);
+        if matches!(&v, Ex::Raw(name) if name == "sp") && r.is_gpr() && r.size() == 8 {
+            st.stack_aliases.insert(i, st.sp);
+        }
+        if i == RAX && r.is_gpr() { self.x86_last_return_width = Some(r.size()); }
         if i == RSP {
             return;
         }
@@ -3495,9 +7775,11 @@ impl<'a> Dc<'a> {
             return;
         }
         // writing al / ax keeps the rest of the register
-        let v = if r.is_gpr() && r.size() < 4 && !is_narrow(&v) {
+        let v = if r.is_gpr() && r.size() < 4 {
             let old = self.rd_reg(st, r.full_register());
-            let mask: i64 = if r.size() == 1 { 0xFF } else { 0xFFFF };
+            let high_byte = matches!(r, Register::AH | Register::BH | Register::CH | Register::DH);
+            let mask: i64 = if high_byte { 0xFF00 } else if r.size() == 1 { 0xFF } else { 0xFFFF };
+            let v = if high_byte { bin("<<", bin("&", v, Ex::Num(0xFF)), Ex::Num(8)) } else { v };
             if matches!(old, Ex::Num(0)) {
                 bin("&", v, Ex::Num(mask))
             } else {
@@ -3506,6 +7788,10 @@ impl<'a> Dc<'a> {
         } else {
             v
         };
+        if self.word == 8 && r.is_gpr() {
+            if r.size() == 4 { st.x86_zero_upper.insert(i); }
+            else if r.size() == 8 { st.x86_zero_upper.remove(&i); }
+        }
         // keep expressions small: long chains become a named temporary
         let v = if ex_size(&v) > 16 {
             self.tmp += 1;
@@ -3520,8 +7806,89 @@ impl<'a> Dc<'a> {
         st.dirty.insert(i);
     }
 
+    /// Recover a scalar from adjacent proven frame stores, including packed
+    /// fields split across machine-word boundaries.
+    fn frame_field_pieces(&self, st: &St, start: i64, width: u8) -> Option<Vec<(Ex, u8, u8)>> {
+        let end = start.checked_add(i64::from(width))?;
+        let mut at = start;
+        let mut pieces = Vec::new();
+        while at < end {
+            let (base, size, slot) = st.frame_stores.iter().rev().find(|(base, size, _)|
+                *base <= at && at < base.saturating_add(i64::from(*size)))?;
+            let count = (end - at).min(*base + i64::from(*size) - at) as u8;
+            pieces.push((slot.clone(), ((at - base) * 8) as u8, count));
+            at += i64::from(count);
+        }
+        Some(pieces)
+    }
+
+    fn packed_frame_field(&self, st: &St, start: i64, width: u8, ty: &str) -> Option<Ex> {
+        let pieces = self.frame_field_pieces(st, start, width)?;
+        let mut offset = 0u8;
+        let mut result = None;
+        for (mut slot, shift, count) in pieces {
+            if let Ex::Var(name) = &slot {
+                if let Some(Some(float_ty)) = self.scalar_stack_types.get(name) {
+                    let bits = if *float_ty == "float" { "uint32_t" } else { "uint64_t" };
+                    slot = Ex::Call(Box::new(var("__builtin_bit_cast")), vec![Ex::Raw(bits.into()), slot]);
+                }
+            }
+            let mut part = Ex::Cast("uint64_t", Box::new(slot));
+            if shift != 0 { part = bin(">>", part, Ex::Num(i64::from(shift))); }
+            if count < 8 { part = bin("&", part, Ex::Num((1i64 << (u32::from(count) * 8)) - 1)); }
+            if offset != 0 { part = bin("<<", part, Ex::Num(i64::from(offset) * 8)); }
+            result = Some(match result { Some(previous) => bin("|", previous, part), None => part });
+            offset += count;
+        }
+        let result = result?;
+        if let Some(bits) = generic::float_abi_type_width(ty) {
+            let unsigned = if bits == 32 { "uint32_t" } else { "uint64_t" };
+            Some(Ex::Call(Box::new(var("__builtin_bit_cast")), vec![Ex::Raw(ty.into()), Ex::Cast(unsigned, Box::new(result))]))
+        } else { Some(Ex::CastOwned(ty.into(), Box::new(result))) }
+    }
+
     fn frame_slot(&mut self, off: i64, size: u8, bp: Option<i64>) -> Ex {
         let w = self.word;
+        if size == 8 {
+            if let Some((name, ty)) = self.x64_indirect_stack.get(&off) {
+                return Ex::CastOwned(format!("{ty} *"), Box::new(Ex::Un("&", Box::new(var(name)))));
+            }
+        }
+        if let Some((width, path)) = self.x64_stack_fields.get(&off) {
+            if size == *width { return Ex::Raw(path.clone()); }
+            if self.conv == CallConv::SysV64 && size == 8 && off % 8 == 0 && *width < size {
+                let mut at = 0u8;
+                let mut pieces = Vec::new();
+                let root = path.split('.').next();
+                while at < size {
+                    let Some((width, path)) = self.x64_stack_fields.get(&(off + i64::from(at))) else { break };
+                    if path.split('.').next() != root { break; }
+                    if !matches!(*width, 1 | 2 | 4 | 8) || at + *width > size { break; }
+                    let bits = u32::from(*width) * 8;
+                    let value = format!("(uint64_t)__builtin_bit_cast(uint{bits}_t, {path})");
+                    pieces.push(if at == 0 { value } else { format!("({value} << {})", u32::from(at) * 8) });
+                    at += *width;
+                }
+                // A wide load may include trailing padding in the stack slot.
+                if pieces.len() > 1 { return Ex::Raw(format!("({})", pieces.join(" | "))); }
+            }
+            if self.conv == CallConv::Win64 && size == 8 && *width == 4 {
+                if let Some((4, upper)) = self.x64_stack_fields.get(&(off + 4)) {
+                    return Ex::Raw(format!("((uint64_t)__builtin_bit_cast(uint32_t, {path}) | ((uint64_t)__builtin_bit_cast(uint32_t, {upper}) << 32))"));
+                }
+            }
+        }
+        if let Some(&position) = self.x87_stack_parameters.get(&off) {
+            self.stack_args.insert(position);
+            return Ex::Var(format!("a{position}"));
+        }
+        if let Some((&start, &position)) = self.x64_stack_parameters.iter()
+            .find(|(start, _)| off >= **start && off < **start + 8)
+        {
+            let _ = start;
+            self.stack_args.insert(position);
+            return Ex::Var(format!("a{position}"));
+        }
         if off >= w && off < 0x400 {
             // arguments
             match self.conv {
@@ -3550,7 +7917,8 @@ impl<'a> Dc<'a> {
             return Ex::Var("retaddr".into());
         }
         let name = match (self.fp, bp) {
-            (true, Some(b)) => format!("var_{:X}", (b - off).max(0)),
+            (true, Some(b)) if off >= b => format!("var_fp_{:X}", off - b),
+            (true, Some(b)) => format!("var_{:X}", b - off),
             _ => format!("var_{:X}", -off),
         };
         let e = self.locals.entry(name.clone()).or_insert(size.max(1));
@@ -3558,6 +7926,15 @@ impl<'a> Dc<'a> {
             *e = size;
         }
         Ex::Var(name)
+    }
+
+    fn read_address_register(&self, st: &mut St, register: Register) -> Ex {
+        let value = self.rd_reg(st, register);
+        if self.word == 8 && register.is_gpr() && register.size() == 8
+            && reg_index(register).is_some_and(|index| st.x86_zero_upper.contains(&index))
+        {
+            Ex::Cast("uint64_t", Box::new(Ex::Cast("uint32_t", Box::new(value))))
+        } else { value }
     }
 
     /// Value of a memory operand's address, and the lvalue it names.
@@ -3581,24 +7958,55 @@ impl<'a> Dc<'a> {
             return (Ex::Raw(format!("&__{s}[{}]", Fmt::num(disp))), lv);
         }
         // stack-frame slots
+        if index != Register::None {
+            let frame_offset = match reg_index(base) {
+                Some(RSP) => st.sp.checked_add(disp),
+                Some(RBP) if self.fp => st.bp.and_then(|bp| bp.checked_add(disp)),
+                _ => None,
+            }.filter(|off| *off < 0);
+            if let Some(off) = frame_offset {
+                let slot = self.frame_slot(off, 1, st.bp);
+                let ix = self.read_address_register(st, index);
+                let scale = ins.memory_index_scale() as i64;
+                let offset = if scale == 1 { ix } else { bin("*", ix, Ex::Num(scale)) };
+                let address = bin("+", Ex::Un("&", Box::new(slot)), offset);
+                return (address.clone(), Ex::Deref(Box::new(address), size));
+            }
+        }
         if index == Register::None {
             let bi = reg_index(base);
+            if let Some(off) = bi.and_then(|i| st.stack_aliases.get(&i)).and_then(|at| at.checked_add(disp)) {
+                let slot = self.frame_slot(off, size, st.bp);
+                return (Ex::Un("&", Box::new(slot.clone())), slot);
+            }
             if bi == Some(RSP) {
                 let off = st.sp + disp;
+                if ins.mnemonic() == Mnemonic::Lea {
+                    if let Some((_, path)) = self.x64_stack_fields.get(&off) {
+                        let field = Ex::Raw(path.clone());
+                        return (Ex::Un("&", Box::new(field.clone())), field);
+                    }
+                }
                 let slot = self.frame_slot(off, size, st.bp);
                 return (Ex::Un("&", Box::new(slot.clone())), slot);
             }
             if bi == Some(RBP) && self.fp {
                 if let Some(b) = st.bp {
                     let off = b + disp;
+                    if ins.mnemonic() == Mnemonic::Lea {
+                        if let Some((_, path)) = self.x64_stack_fields.get(&off) {
+                            let field = Ex::Raw(path.clone());
+                            return (Ex::Un("&", Box::new(field.clone())), field);
+                        }
+                    }
                     let slot = self.frame_slot(off, size, st.bp);
                     return (Ex::Un("&", Box::new(slot.clone())), slot);
                 }
             }
         }
-        let mut addr = if base != Register::None { self.rd_reg(st, base) } else { Ex::Num(0) };
+        let mut addr = if base != Register::None { self.read_address_register(st, base) } else { Ex::Num(0) };
         if index != Register::None {
-            let ix = self.rd_reg(st, index);
+            let ix = self.read_address_register(st, index);
             let sc = ins.memory_index_scale() as i64;
             addr = bin("+", addr, if sc == 1 { ix } else { bin("*", ix, Ex::Num(sc)) });
         }
@@ -3613,7 +8021,14 @@ impl<'a> Dc<'a> {
     }
 
     fn global_addr(&self, a: u64) -> Ex {
+        // Keep wide format addresses intact until the callee ABI is known.
+        if self.wide_format_candidate(a) && self.wide_format(&Ex::Num(a as i64)).is_some_and(|s| s.contains('%')) {
+            return Ex::Num(a as i64);
+        }
         if let Some(i) = self.an.string_at.get(&a) {
+            // Preserve addresses classified as wide. The scanner can
+            // misclassify adjacent narrow bytes as UTF-16.
+            if self.an.strings[*i].wide { return Ex::Num(a as i64); }
             return Ex::Raw(format!("\"{}\"", crate::code::escape_str(&self.an.strings[*i].text, 60)));
         }
         match self.names.get(&a) {
@@ -3630,8 +8045,91 @@ impl<'a> Dc<'a> {
     }
 
     fn read_op(&mut self, st: &mut St, ins: &Instruction, i: u32) -> Ex {
+        if ins.op_kind(i) == OpKind::Memory && ins.has_op_mask() && !ins.is_broadcast() {
+            if let Some(bits) = x86_masked_scalar_lane(ins.mnemonic()) {
+                let (address, _) = self.mem_operand(st, ins, bits / 8);
+                let mask = self.rd_reg(st, ins.op_mask());
+                return Ex::Call(Box::new(var(&format!("__x86_mask_scalar_load{bits}"))), vec![mask, address]);
+            }
+        }
+        // EVEX broadcast reads one scalar and replicates its bits. With a
+        // mask, an all-zero mask suppresses the memory access altogether.
+        if ins.op_kind(i) == OpKind::Memory && ins.is_broadcast() {
+            let width = ins.memory_size().element_size();
+            if matches!(width, 4 | 8) {
+                let (address, _) = self.mem_operand(st, ins, width as u8);
+                let bits = width * 8;
+                if ins.has_op_mask() {
+                    let mask = self.rd_reg(st, ins.op_mask());
+                    return Ex::Call(Box::new(var(&format!("__x86_mask_broadcast_load{bits}"))), vec![mask, address]);
+                }
+                return Ex::Call(Box::new(var(&format!("__x86_broadcast_load{bits}"))), vec![address]);
+            }
+        }
+        // Masked vector loads access only active lanes. Retain the address
+        // rather than constructing an unconditional full-width dereference.
+        if ins.op_kind(i) == OpKind::Memory && ins.has_op_mask() && !ins.is_broadcast() {
+            if let Some(bits) = x86_masked_packed_lane(ins.mnemonic()) {
+                let size = (ins.memory_size().size() as u8).max(1);
+                let (address, _) = self.mem_operand(st, ins, size);
+                let mask = self.rd_reg(st, ins.op_mask());
+                return Ex::Call(Box::new(var(&format!("__x86_mask_load{bits}"))), vec![mask, address]);
+            }
+        }
+        // Inline only finite scalar values from immutable, non-code sections.
+        // Writable data and vector operands retain their normal memory form.
+        if ins.op_kind(i) == OpKind::Memory && ins.is_ip_rel_memory_operand() {
+            let ty = match ins.mnemonic() {
+                Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss
+                | Mnemonic::Minss | Mnemonic::Maxss | Mnemonic::Vminss | Mnemonic::Vmaxss
+                | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss | Mnemonic::Sqrtss | Mnemonic::Vsqrtss
+                | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd | Mnemonic::Cvttss2si | Mnemonic::Cvtss2si
+                | Mnemonic::Vcvttss2si | Mnemonic::Vcvtss2si => Some(("float", 4)),
+                Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Addsd | Mnemonic::Subsd | Mnemonic::Mulsd | Mnemonic::Divsd
+                | Mnemonic::Minsd | Mnemonic::Maxsd | Mnemonic::Vminsd | Mnemonic::Vmaxsd
+                | Mnemonic::Vaddsd | Mnemonic::Vsubsd | Mnemonic::Vmulsd | Mnemonic::Vdivsd | Mnemonic::Sqrtsd | Mnemonic::Vsqrtsd
+                | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss | Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si
+                | Mnemonic::Vcvttsd2si | Mnemonic::Vcvtsd2si => Some(("double", 8)),
+                _ => x86_scalar_fma(ins.mnemonic()).map(|(_, _, _, ty)|
+                    if ty == "float" { ("float", 4) } else { ("double", 8) }),
+            };
+            let address = ins.ip_rel_memory_address();
+            if let Some((ty, width)) = ty.filter(|_| self.bin.segment_of(address)
+                .is_some_and(|segment| !segment.write && !segment.exec && segment.contains(address.saturating_add(ins.memory_size().size().saturating_sub(1) as u64))))
+            {
+                let bytes = self.bin.read(address, width);
+                let literal = if width == 4 {
+                    <[u8; 4]>::try_from(bytes).ok().map(f32::from_le_bytes).filter(|v| v.is_finite())
+                        .map(|v| format!("{v:?}f"))
+                } else {
+                    <[u8; 8]>::try_from(bytes).ok().map(f64::from_le_bytes).filter(|v| v.is_finite())
+                        .map(|v| format!("{v:?}"))
+                };
+                if let Some(literal) = literal { return Ex::Cast(ty, Box::new(Ex::Raw(literal))); }
+            }
+        }
         match ins.op_kind(i) {
-            OpKind::Register => self.rd_reg(st, ins.op_register(i)),
+            OpKind::Register => {
+                let register = ins.op_register(i);
+                let mut value = self.rd_reg(st, register);
+                if register.is_xmm() && matches!(ins.mnemonic(), Mnemonic::Movss | Mnemonic::Vmovss
+                    | Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss
+                    | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss
+                    | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomiss | Mnemonic::Vcomiss
+                    | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd | Mnemonic::Cvttss2si
+                    | Mnemonic::Cvtss2si | Mnemonic::Vcvttss2si | Mnemonic::Vcvtss2si)
+                    && matches!(&value, Ex::Call(callee, _) if matches!(&**callee, Ex::Var(name)
+                        if matches!(name.as_str(), "__x86_pack_f32x2" | "__x86_shufps" | "__x86_unpacklo_ps"
+                            | "__x86_zero_extend_u32" | "__x86_zero_extend_u64")))
+                {
+                    value = x86_return_float_lane(value, 0);
+                }
+                if self.word == 8 && register.is_gpr() && register.size() == 8
+                    && reg_index(register).is_some_and(|index| st.x86_zero_upper.contains(&index))
+                {
+                    Ex::Cast("uint64_t", Box::new(Ex::Cast("uint32_t", Box::new(value))))
+                } else { value }
+            }
             OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate8to16
             | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32to64 | OpKind::Immediate8_2nd => {
                 let v = ins.immediate(i);
@@ -3651,7 +8149,129 @@ impl<'a> Dc<'a> {
             }
             OpKind::Memory => {
                 let sz = ins.memory_size().size() as u8;
-                let (_, lv) = self.mem_operand(st, ins, sz.max(1));
+                // Optimized and unoptimized aggregate copies can load two
+                // adjacent stack fields with one GPR instruction. Preserve
+                // both existing slots instead of widening the first one.
+                if matches!(sz, 1 | 2 | 4 | 8) && ins.memory_index() == Register::None
+                    && !ins.is_ip_rel_memory_operand()
+                {
+                    let disp = ins.memory_displacement64() as i64;
+                    let off = match reg_index(ins.memory_base()) {
+                        Some(RSP) => st.sp.checked_add(disp),
+                        Some(RBP) if self.fp => st.bp.and_then(|bp| bp.checked_add(disp)),
+                        Some(i) => st.stack_aliases.get(&i).and_then(|at| at.checked_add(disp)),
+                        _ => None,
+                    };
+                    if let Some(off) = off.filter(|off| *off < 0 && *off + i64::from(sz) <= 0) {
+                        if matches!(ins.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd)
+                            && self.frame_field_pieces(st, off, sz).is_some_and(|pieces| pieces.len() > 1)
+                        {
+                            let ty = match sz { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                            if let Some(value) = self.packed_frame_field(st, off, sz, ty) { return value; }
+                        }
+                        if let Some((start, width, slot)) = st.frame_stores.iter().rev()
+                            .find(|(start, width, _)| *start <= off && off + i64::from(sz) <= *start + i64::from(*width))
+                        {
+                            if matches!(*width, 1 | 2 | 4 | 8) && (*start != off || *width != sz) {
+                                let ty = match sz { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                                let slot = if let Ex::Var(name) = slot {
+                                    if let Some(Some(ty)) = self.scalar_stack_types.get(name) {
+                                        let bits = if *ty == "float" { "uint32_t" } else { "uint64_t" };
+                                        Ex::Call(Box::new(var("__builtin_bit_cast")), vec![Ex::Raw(bits.into()), slot.clone()])
+                                    } else { slot.clone() }
+                                } else { slot.clone() };
+                                let value = Ex::Cast("uint64_t", Box::new(slot));
+                                let value = if off != *start { bin(">>", value, Ex::Num((off - *start) * 8)) } else { value };
+                                let value = Ex::Cast(ty, Box::new(value));
+                                if sz == 4 && matches!(ins.mnemonic(), Mnemonic::Movss | Mnemonic::Vmovss
+                                    | Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss
+                                    | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss
+                                    | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomiss | Mnemonic::Vcomiss
+                                    | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd | Mnemonic::Cvttss2si
+                                    | Mnemonic::Cvtss2si | Mnemonic::Vcvttss2si | Mnemonic::Vcvtss2si)
+                                {
+                                    return Ex::Call(Box::new(var("__x86_bits_f32")), vec![value]);
+                                }
+                                return value;
+                            }
+                        }
+                        let mut parts = Vec::new();
+                        let mut offset = 0u8;
+                        while offset < sz {
+                            let at = off + i64::from(offset);
+                            let name = match (self.fp, st.bp) {
+                                (true, Some(bp)) if at >= bp => format!("var_fp_{:X}", at - bp),
+                                (true, Some(bp)) => format!("var_{:X}", bp - at),
+                                _ => format!("var_{:X}", -at),
+                            };
+                            let Some(&width) = self.locals.get(&name) else { break };
+                            let slot = Ex::Var(name);
+                            if !matches!(width, 1 | 2 | 4 | 8) || width > sz - offset { break; }
+                            parts.push((offset, width, slot));
+                            offset += width;
+                        }
+                        if offset == sz && parts.len() > 1 {
+                            let mut result = None;
+                            for (offset, width, slot) in parts {
+                                let ty = match width { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                                let slot = if width == 4 && matches!(&slot, Ex::Var(name)
+                                    if self.scalar_stack_types.get(name) == Some(&Some("float")))
+                                {
+                                    Ex::Call(Box::new(var("__x86_f32_bits")), vec![slot])
+                                } else { slot };
+                                let part = Ex::Cast("uint64_t", Box::new(Ex::Cast(ty, Box::new(slot))));
+                                let part = if offset == 0 { part } else { bin("<<", part, Ex::Num(i64::from(offset) * 8)) };
+                                result = Some(match result { Some(previous) => bin("|", previous, part), None => part });
+                            }
+                            if let Some(result) = result { return result; }
+                        }
+                    }
+                }
+                let (address, lv) = self.mem_operand(st, ins, sz.max(1));
+                let scalar = match ins.mnemonic() {
+                    Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Addss | Mnemonic::Subss
+                    | Mnemonic::Mulss | Mnemonic::Divss | Mnemonic::Minss | Mnemonic::Maxss
+                    | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss
+                    | Mnemonic::Vminss | Mnemonic::Vmaxss | Mnemonic::Vsqrtss
+                    | Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Vucomiss | Mnemonic::Vcomiss
+                    | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd | Mnemonic::Cvttss2si
+                    | Mnemonic::Cvtss2si | Mnemonic::Vcvttss2si | Mnemonic::Vcvtss2si => Some(("float *", 4)),
+                    Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Addsd | Mnemonic::Subsd
+                    | Mnemonic::Mulsd | Mnemonic::Divsd | Mnemonic::Minsd | Mnemonic::Maxsd
+                    | Mnemonic::Vaddsd | Mnemonic::Vsubsd | Mnemonic::Vmulsd | Mnemonic::Vdivsd
+                    | Mnemonic::Vminsd | Mnemonic::Vmaxsd | Mnemonic::Vsqrtsd
+                    | Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Vucomisd | Mnemonic::Vcomisd
+                    | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss | Mnemonic::Cvttsd2si
+                    | Mnemonic::Cvtsd2si | Mnemonic::Vcvttsd2si | Mnemonic::Vcvtsd2si => Some(("double *", 8)),
+                    _ => None,
+                };
+                if let (Some((ty, width)), Ex::Var(name)) = (scalar, &lv) {
+                    if name.starts_with("var_") && width == sz {
+                        let ty = if ty == "float *" { "float" } else { "double" };
+                        self.scalar_stack_types.entry(name.clone()).and_modify(|previous| {
+                            if *previous != Some(ty) { *previous = None; }
+                        }).or_insert(Some(ty));
+                    }
+                }
+                if let Ex::Var(name) = &lv {
+                    if let Some(Some(ty)) = self.scalar_stack_types.get(name) {
+                        let width = if *ty == "float" { 4 } else { 8 };
+                        if sz == width && scalar.is_none() {
+                            let bits = if width == 4 { "uint32_t" } else { "uint64_t" };
+                            return Ex::Call(Box::new(var("__builtin_bit_cast")), vec![Ex::Raw(bits.into()), lv]);
+                        }
+                    }
+                }
+                if x86_integer_vector_op(ins.mnemonic()) && matches!(lv, Ex::Deref(..)) {
+                    let ty = match sz { 16 => Some("__m128i *"), 32 => Some("__m256i *"),
+                        64 => Some("__m512i *"), _ => None };
+                    if let Some(ty) = ty {
+                        return Ex::Deref(Box::new(Ex::Cast(ty, Box::new(address))), sz);
+                    }
+                }
+                if let Some((ty, width)) = scalar.filter(|(_, width)| *width == sz && matches!(lv, Ex::Deref(..))) {
+                    return Ex::Deref(Box::new(Ex::Cast(ty, Box::new(address))), width);
+                }
                 lv
             }
             OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => self.global_addr(ins.near_branch_target()),
@@ -3688,29 +8308,357 @@ impl<'a> Dc<'a> {
         }
     }
 
-    fn store(&mut self, st: &mut St, addr: u64, lv: Ex, v: Ex) {
+    fn store(&mut self, st: &mut St, addr: u64, lv: Ex, v: Ex, size: u8) {
+        st.vector_stack_values.clear();
+        if self.bin.arch.is_x86() && self.word == 8 {
+            if let Ex::Var(name) = &lv {
+                if name.starts_with("var_") {
+                    self.x86_stack_store_widths.entry(name.clone()).or_default().push(size);
+                }
+            }
+        }
         if lv == v {
             return;
         }
+        if self.bin.arch.is_x86() {
+            if let Ex::Var(destination) = &lv {
+                if destination.starts_with("var_") {
+                    let callback = match &v {
+                        Ex::Var(source) => st.callback_slots.get(source).or_else(||
+                            st.callback_inputs_live.then(|| self.callback_inputs.get(source)).flatten()).cloned(),
+                        _ => None,
+                    };
+                    let offset = |name: &str| i64::from_str_radix(name.strip_prefix("var_")?, 16).ok().map(|n| -n);
+                    if let Some(start) = offset(destination) {
+                        let end = start + i64::from(size.max(1));
+                        st.callback_slots.retain(|name, _| offset(name)
+                            .is_some_and(|at| at >= end || at + 8 <= start));
+                    } else {
+                        st.callback_slots.remove(destination);
+                    }
+                    if let Some(callback) = callback.filter(|_| size == 8) {
+                        st.callback_slots.insert(destination.clone(), callback);
+                    }
+                }
+            }
+        }
+        let first_frozen = st.stmts.len();
         self.freeze(st, addr, false, Some(&lv));
-        // a call's return value stored directly keeps a single statement
+        // The source was read before freezing aliased registers. If it is
+        // exactly the value just saved, use that snapshot for the store too.
+        // Re-emitting the expression could duplicate a load or call.
+        let v = st.stmts[first_frozen..].iter().find_map(|(_, stmt)| match stmt {
+            Stmt::Assign(Ex::Var(temp), value) if *value == v => Some(Ex::Var(temp.clone())),
+            _ => None,
+        }).unwrap_or(v);
         st.stmts.push((addr, Stmt::Assign(lv, v)));
     }
 
     fn write_op(&mut self, st: &mut St, ins: &Instruction, i: u32, v: Ex) {
         let addr = ins.ip();
         match ins.op_kind(i) {
-            OpKind::Register => self.wr_reg(st, ins.op_register(i), v, addr),
+            OpKind::Register => {
+                // Packed EVEX arithmetic writes selected lanes. Preserve the
+                // old destination for merging masks and clear inactive lanes
+                // for zeroing masks.
+                let scalar = if i == 0 && ins.has_op_mask() { x86_masked_scalar_lane(ins.mnemonic()).is_some() } else { false };
+                let lane = if i == 0 && ins.has_op_mask() { x86_masked_packed_lane(ins.mnemonic()) } else { None };
+                let v = if scalar {
+                    let mask = self.rd_reg(st, ins.op_mask());
+                    let enabled = bin("&", mask, Ex::Num(1));
+                    let inactive = if ins.zeroing_masking() { Ex::Num(0) }
+                        else { self.rd_reg(st, ins.op_register(i)) };
+                    tern(enabled, v, inactive)
+                } else if let Some(bits) = lane {
+                    let mask = self.rd_reg(st, ins.op_mask());
+                    if ins.zeroing_masking() {
+                        Ex::Call(Box::new(var(&format!("__x86_mask_zero{bits}"))), vec![mask, v])
+                    } else {
+                        let old = self.rd_reg(st, ins.op_register(i));
+                        Ex::Call(Box::new(var(&format!("__x86_mask_merge{bits}"))), vec![mask, old, v])
+                    }
+                } else { v };
+                let copied_stack_alias = if i == 0 && ins.op_count() == 2 && ins.op1_kind() == OpKind::Register
+                    && matches!(ins.mnemonic(), Mnemonic::Mov | Mnemonic::Movq)
+                    && ins.op0_register().size() == 8 && ins.op1_register().size() == 8
+                {
+                    reg_index(ins.op1_register()).and_then(|source|
+                        if source == RSP { Some(st.sp) } else { st.stack_aliases.get(&source).copied() })
+                } else { None };
+                let before = self.tmp;
+                self.wr_reg(st, ins.op_register(i), v, addr);
+                if let (Some(offset), Some(destination)) = (copied_stack_alias, reg_index(ins.op_register(i))) {
+                    st.stack_aliases.insert(destination, offset);
+                }
+                if self.tmp != before && ins.op_register(i).is_xmm() {
+                    let ty = match ins.mnemonic() {
+                        Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Addss | Mnemonic::Subss
+                        | Mnemonic::Mulss | Mnemonic::Divss | Mnemonic::Vaddss | Mnemonic::Vsubss
+                        | Mnemonic::Vmulss | Mnemonic::Vdivss | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss => Some("float"),
+                        Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Addsd | Mnemonic::Subsd
+                        | Mnemonic::Mulsd | Mnemonic::Divsd | Mnemonic::Vaddsd | Mnemonic::Vsubsd
+                        | Mnemonic::Vmulsd | Mnemonic::Vdivsd | Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd => Some("double"),
+                        _ => None,
+                    };
+                    if let Some(ty) = ty {
+                        self.aggregate_temp_types.insert(format!("t{}", self.tmp), ty.into());
+                    }
+                }
+                if i == 0 && ins.op0_register().is_xmm() && ins.op_kind(1) == OpKind::Memory
+                    && ins.memory_size().size() == 16 && ins.memory_index() == Register::None
+                    && !ins.is_ip_rel_memory_operand()
+                    && matches!(ins.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movupd
+                        | Mnemonic::Movapd | Mnemonic::Movdqu | Mnemonic::Movdqa)
+                {
+                    let disp = ins.memory_displacement64() as i64;
+                    let off = match reg_index(ins.memory_base()) {
+                        Some(RSP) => st.sp.checked_add(disp),
+                        Some(RBP) if self.fp => st.bp.and_then(|bp| bp.checked_add(disp)),
+                        Some(i) => st.stack_aliases.get(&i).and_then(|at| at.checked_add(disp)),
+                        _ => None,
+                    };
+                    if let Some(off) = off {
+                        let mut parts = Vec::new();
+                        let mut at = 0u8;
+                        while at < 16 {
+                            let position = off + i64::from(at);
+                            let field = st.frame_stores.iter().find(|(start, _, _)| *start == position)
+                                .map(|(_, width, slot)| (*width, slot.clone()))
+                                .or_else(|| self.x64_stack_fields.get(&position)
+                                    .map(|(width, path)| (*width, Ex::Raw(path.clone()))))
+                                .or_else(|| self.x64_stack_parameters.get(&position)
+                                    .map(|index| (8, Ex::Var(format!("a{index}")))));
+                            let Some((width, slot)) = field else { break };
+                            if !matches!(width, 1 | 2 | 4 | 8) || at + width > 16 { break; }
+                            parts.push((at, width, slot));
+                            at += width;
+                        }
+                        if at == 16 {
+                            if let Some(index) = reg_index(ins.op0_register()) { st.vector_stack_values.insert(index, (off, parts)); }
+                        }
+                    }
+                }
+            },
             OpKind::Memory => {
+                if i == 0 && ins.op_count() == 2 && ins.op1_register().is_xmm()
+                    && ins.memory_size().size() == 16 && ins.memory_index() == Register::None
+                    && !ins.is_ip_rel_memory_operand()
+                    && matches!(ins.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movupd
+                        | Mnemonic::Movapd | Mnemonic::Movdqu | Mnemonic::Movdqa)
+                {
+                    let disp = ins.memory_displacement64() as i64;
+                    let off = match reg_index(ins.memory_base()) {
+                        Some(RSP) => st.sp.checked_add(disp),
+                        Some(RBP) if self.fp => st.bp.and_then(|bp| bp.checked_add(disp)),
+                        Some(i) => st.stack_aliases.get(&i).and_then(|at| at.checked_add(disp)),
+                        _ => None,
+                    };
+                    let source = reg_index(ins.op1_register()).and_then(|r| st.vector_stack_values.get(&r)).cloned();
+                    // A proven vector copy from an incoming record to the
+                    // hidden result buffer can be expressed as scalar fields.
+                    if self.x86_sret.is_some() && off.is_none() {
+                        if let Some((_, parts)) = source.clone() {
+                            let (address, _) = self.mem_operand(st, ins, 16);
+                            if address == var("rdi") || address == var("rcx") {
+                                for (at, width, value) in parts {
+                                    let target = if at == 0 { address.clone() } else {
+                                        bin("+", address.clone(), Ex::Num(i64::from(at)))
+                                    };
+                                    self.store(st, addr, Ex::Deref(Box::new(target), width), value, width);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if let (Some(off), Some((source_off, parts))) = (off, source) {
+                        if off < 0 && off + 16 <= 0 && (off + 16 <= source_off || source_off + 16 <= off) {
+                            st.vector_stack_values.clear();
+                            st.frame_stores.retain(|(start, width, _)| *start >= off + 16 || *start + i64::from(*width) <= off);
+                            for (at, width, value) in parts {
+                                let start = off + i64::from(at);
+                                let slot = self.frame_slot(start, width, st.bp);
+                                self.store(st, addr, slot.clone(), value, width);
+                                st.frame_stores.push((start, width, slot));
+                            }
+                            return;
+                        }
+                    }
+                }
+                st.vector_stack_values.clear();
+                if i == 0 && ins.has_op_mask() {
+                    if let Some(bits) = x86_masked_scalar_lane(ins.mnemonic()) {
+                        self.freeze(st, addr, true, None);
+                        let (address, _) = self.mem_operand(st, ins, bits / 8);
+                        let mask = self.rd_reg(st, ins.op_mask());
+                        st.stmts.push((addr, Stmt::Expr(Ex::Call(
+                            Box::new(var(&format!("__x86_mask_scalar_store{bits}"))), vec![mask, address, v]))));
+                        return;
+                    }
+                }
                 let sz = ins.memory_size().size() as u8;
-                let (_, lv) = self.mem_operand(st, ins, sz.max(1));
-                self.store(st, addr, lv, v);
+                let (address, mut lv) = self.mem_operand(st, ins, sz.max(1));
+                if ins.memory_index() == Register::None && !ins.is_ip_rel_memory_operand() {
+                    let disp = ins.memory_displacement64() as i64;
+                    let off = match reg_index(ins.memory_base()) {
+                        Some(RSP) => st.sp.checked_add(disp),
+                        Some(RBP) if self.fp => st.bp.and_then(|bp| bp.checked_add(disp)),
+                        Some(i) => st.stack_aliases.get(&i).and_then(|at| at.checked_add(disp)),
+                        _ => None,
+                    };
+                    if let Some(off) = off {
+                        let end = off.saturating_add(i64::from(sz.max(1)));
+                        st.frame_stores.retain(|(start, width, _)| *start >= end || start.saturating_add(i64::from(*width)) <= off);
+                        if off < 0 && matches!(sz, 1 | 2 | 4 | 8) && matches!(&lv, Ex::Var(_))
+                            && !matches!(ins.mnemonic(), Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Movsd | Mnemonic::Vmovsd)
+                        {
+                            st.frame_stores.push((off, sz, lv.clone()));
+                        }
+                    }
+                }
+                let scalar = match ins.mnemonic() {
+                    Mnemonic::Movss | Mnemonic::Vmovss if sz == 4 => Some("float *"),
+                    Mnemonic::Movsd | Mnemonic::Vmovsd if sz == 8 => Some("double *"),
+                    _ => None,
+                };
+                if let (Some(ty), Ex::Var(name)) = (scalar, &lv) {
+                    if name.starts_with("var_") {
+                        let ty = if ty == "float *" { "float" } else { "double" };
+                        self.scalar_stack_types.entry(name.clone()).and_modify(|previous| {
+                            if *previous != Some(ty) { *previous = None; }
+                        }).or_insert(Some(ty));
+                    }
+                }
+                if let Some(ty) = scalar.filter(|_| matches!(lv, Ex::Deref(..))) {
+                    lv = Ex::Deref(Box::new(Ex::Cast(ty, Box::new(address))), sz);
+                }
+                self.store(st, addr, lv, v, sz);
             }
             _ => {}
         }
     }
 
+    fn format_address(&self, value: &Ex) -> Option<u64> {
+        match value {
+            Ex::Cast(_, inner) | Ex::CastOwned(_, inner) => self.format_address(inner),
+            Ex::Num(n) => u64::try_from(*n).ok(),
+            Ex::Bin("+", left, right) => match (left.as_ref(), right.as_ref()) {
+                (_, Ex::Num(offset)) => self.format_address(left)?.checked_add_signed(*offset),
+                (Ex::Num(offset), _) => self.format_address(right)?.checked_add_signed(*offset),
+                _ => None,
+            },
+            Ex::Bin("-", left, right) => match right.as_ref() {
+                Ex::Num(offset) => self.format_address(left)?.checked_add_signed(offset.checked_neg()?),
+                _ => None,
+            },
+            Ex::Un("&", inner) => {
+                let Ex::Var(name) = inner.as_ref() else { return None };
+                name.strip_prefix("unk_").and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .or_else(|| self.names.iter().find_map(|(address, (symbol, _))|
+                        (display_symbol(symbol) == *name).then_some(*address)))
+            }
+            _ => None,
+        }
+    }
+
+    fn wide_format_candidate(&self, address: u64) -> bool {
+        let width = if crate::consts::os_of(&self.bin.format) == crate::consts::Os::Windows { 2 } else { 4 };
+        let bytes = self.bin.read(address, width * 2);
+        bytes.len() == width * 2 && bytes.chunks_exact(width).all(|unit| {
+            let (character, padding) = if self.bin.big_endian {
+                (unit[width - 1], &unit[..width - 1])
+            } else { (unit[0], &unit[1..]) };
+            (0x20..=0x7e).contains(&character) && padding.iter().all(|byte| *byte == 0)
+        })
+    }
+
+    fn wide_format(&self, value: &Ex) -> Option<String> {
+        let address = self.format_address(value)?;
+        let width = if crate::consts::os_of(&self.bin.format) == crate::consts::Os::Windows { 2 } else { 4 };
+        let mut units = Vec::new();
+        for index in 0..1024u64 {
+            let at = address.checked_add(index.checked_mul(width)?)?;
+            let bytes = self.bin.read(at, width as usize);
+            if bytes.len() != width as usize { return None; }
+            let unit = match (width, self.bin.big_endian) {
+                (2, false) => u16::from_le_bytes(bytes.try_into().ok()?) as u32,
+                (2, true) => u16::from_be_bytes(bytes.try_into().ok()?) as u32,
+                (4, false) => u32::from_le_bytes(bytes.try_into().ok()?),
+                (4, true) => u32::from_be_bytes(bytes.try_into().ok()?),
+                _ => return None,
+            };
+            if unit == 0 {
+                return if width == 2 { String::from_utf16(&units.iter().map(|u| *u as u16).collect::<Vec<_>>()).ok() }
+                    else { units.into_iter().map(char::from_u32).collect::<Option<String>>() };
+            }
+            units.push(unit);
+        }
+        None
+    }
+
+    fn render_wide_formats(&self, proto: Option<&crate::protos::Proto>, args: &mut [Ex]) {
+        if let Some(p) = proto {
+            let wide_index = match p.name.as_str() {
+                "wprintf" | "wscanf" => Some(0),
+                "fwprintf" | "fwscanf" | "swscanf" => Some(1),
+                "swprintf" => Some(2),
+                _ => None,
+            };
+            if let Some(arg) = wide_index.and_then(|index| args.get_mut(index)) {
+                if let Some(format) = self.wide_format(arg) {
+                    *arg = Ex::Raw(format_c_literal(&format, true));
+                }
+            }
+        }
+    }
+
+    fn expand_format_proto(&self, proto: &mut crate::protos::Proto, st: &St) -> Option<usize> {
+        if self.word != 8 || !proto.variadic
+            || !matches!(self.conv, CallConv::SysV64 | CallConv::Win64) { return None; }
+        let (index, scanning) = format_spec(&proto.name)?;
+        let expanded = (|| {
+            // Format strings can themselves be stack arguments (notably
+            // snprintf_chk on Win64). Resolve only a proven full-width store
+            // in the outgoing argument slot.
+            let fixed_locations = x64_scalar_arguments(
+                self.conv, &crate::protos::Proto { variadic: false, ..proto.clone() }
+            )?;
+            let mut value = match *fixed_locations.get(index)? {
+                X64Argument::Register(register) => st.env.get(&register)?,
+                X64Argument::Stack(offset) => {
+                    let at = st.sp.checked_add(offset)?.checked_sub(8)?;
+                    let (_, _, slot) = st.frame_stores.iter().rev()
+                        .find(|(start, width, _)| *start == at && *width == 8)?;
+                    st.stmts.iter().rev().find_map(|(_, stmt)| match stmt {
+                        Stmt::Assign(destination, value) if destination == slot => Some(value),
+                        _ => None,
+                    })?
+                }
+            };
+            while let Ex::Cast(_, inner) | Ex::CastOwned(_, inner) = value { value = inner; }
+            let wide = matches!(proto.name.as_str(), "wprintf" | "fwprintf" | "swprintf" | "wscanf" | "fwscanf" | "swscanf");
+            let format = if wide {
+                self.wide_format(value)?
+            } else if let Ex::Raw(raw) = value {
+                raw.strip_prefix('"')?.strip_suffix('"')?.to_string()
+            } else {
+                let bytes = self.bin.read(self.format_address(value)?, 4096);
+                let end = bytes.iter().position(|byte| *byte == 0)?;
+                std::str::from_utf8(&bytes[..end]).ok()?.to_string()
+            };
+            if scanning { scanf_argument_types(&format) } else { printf_argument_types(&format) }
+        })();
+        if let Some(types) = expanded {
+            let fixed = proto.params.len();
+            for ty in types { proto.params.push((ty, String::new())); }
+            proto.variadic = false;
+            return Some(fixed);
+        }
+        None
+    }
+
     fn do_call(&mut self, st: &mut St, ins: &Instruction, info: &crate::analysis::Insn) {
+        st.x86_direction = None;
+        self.x86_last_return_width = None;
         let addr = ins.ip();
         let (callee, noret, skip): (Ex, bool, bool) = match info.flow {
             Flow::Call if info.target != 0 => {
@@ -3737,6 +8685,8 @@ impl<'a> Dc<'a> {
         if skip {
             return;
         }
+        let callee = self.callback_call_targets.get(&addr)
+            .map(|(origin, _)| Ex::Var(origin.clone())).unwrap_or(callee);
         let regs = self.conv.arg_regs();
         let idx = |r: &&str| GPR.iter().position(|g| g == r).unwrap() as u8;
         let mut n_regs = 0;
@@ -3746,8 +8696,19 @@ impl<'a> Dc<'a> {
             }
         }
         // a known prototype tells us exactly how many arguments the call takes
-        let proto = match &callee {
-            Ex::Var(n) => crate::protos::find(n),
+        let mut proto = self.callback_call_targets.get(&addr).map(|(_, proto)| proto.clone())
+            .or_else(|| if info.flow == Flow::Call && info.target != 0 {
+                crate::protos::for_function(self.bin, info.target, &self.callee_name(info.target))
+            } else { None }).or_else(|| match &callee {
+            Ex::Var(n) => crate::protos::find(n)
+                .or_else(|| (info.flow == Flow::Call).then(|| self.inferred_callee_proto(n)).flatten())
+                .or_else(|| {
+                if info.flow != Flow::Call {
+                    st.callback_slots.get(n).or_else(||
+                        st.callback_inputs_live.then(|| self.callback_inputs.get(n)).flatten())
+                        .or_else(|| self.callback_slot_types.get(n)).cloned()
+                } else { None }
+            }),
             Ex::Cast(ty, _) => function_pointer_proto(ty),
             Ex::CastOwned(ty, _) => function_pointer_proto(ty),
             Ex::Deref(inner, _) => match inner.as_ref() {
@@ -3756,27 +8717,250 @@ impl<'a> Dc<'a> {
                 _ => None,
             },
             _ => None,
+        });
+        let format_fixed = proto.as_mut().and_then(|p| self.expand_format_proto(p, st));
+        if self.word == 8 && (!self.callback_inputs.is_empty() || !st.callback_slots.is_empty()) {
+            let direct = if info.flow == Flow::Call && info.target != 0 {
+                crate::protos::for_function(self.bin, info.target, &self.callee_name(info.target))
+            } else { None };
+            let outgoing = proto.as_ref().or(direct.as_ref()).and_then(|p| outgoing_x64_bytes(self.conv, p, self.structs));
+            self.x86_call_frames.insert(addr, (st.sp, st.bp, outgoing));
+            st.callback_slots.retain(|slot, _| self.callback_safe_slots.contains(slot)
+                && callback_slot_survives(slot, self.fp, st.sp, st.bp, outgoing));
+        } else {
+            st.callback_slots.clear();
+        }
+        let callee = match &callee {
+            Ex::Var(name) if st.callback_inputs_live && info.flow != Flow::Call
+                && !self.callback_call_targets.contains_key(&addr) => {
+                self.callback_origins.get(name).map(|origin| Ex::Var(origin.clone()))
+                    .unwrap_or(callee)
+            }
+            _ => callee,
         };
+        let mut forwarded_widths = HashMap::new();
         if let Some(p) = &proto {
             let np = p.params.len().min(regs.len());
             n_regs = if p.variadic { n_regs.max(np) } else { np };
+        } else if matches!(self.conv, CallConv::SysV64 | CallConv::Win64) && info.target != 0 {
+            if let Some(function) = self.an.functions.get(&info.target) {
+                let (count, widths) = if let Some(arguments) = self.callee_arguments.get(&info.target) {
+                    arguments.clone()
+                } else {
+                    let arguments = x86_entry_arguments(self.bin, function, self.conv);
+                    self.callee_arguments.insert(info.target, arguments.clone());
+                    arguments
+                };
+                n_regs = n_regs.max(count);
+                forwarded_widths = widths;
+            }
         }
         let noret = noret || proto.as_ref().map(|p| p.noreturn).unwrap_or(false);
+        st.callback_inputs_live = false;
         let mut args: Vec<Ex> = vec![];
-        for r in regs.iter().take(n_regs) {
-            let i = idx(r);
-            args.push(match st.env.get(&i) {
-                Some(e) => e.clone(),
-                None => {
-                    st.uses.insert(i);
-                    Ex::Var(GPR[i as usize].to_string())
+        // A Win64 memory-class result uses RCX as a hidden first argument.
+        // Recover only buffers whose destination is proven to be a local
+        // frame slot or this function's own return buffer.
+        let mut sret_call = if matches!(self.conv, CallConv::Win64 | CallConv::SysV64) && self.word == 8 {
+            proto.as_ref().filter(|p| !p.variadic && !p.noreturn).and_then(|p| {
+                let ty = if self.conv == CallConv::Win64 { win64_memory_return(p, self.structs) }
+                    else { sysv_memory_return(p, self.structs) }?;
+                let buffer = if self.conv == CallConv::Win64 { "rcx" } else { "rdi" };
+                let buffer_reg = if self.conv == CallConv::Win64 { 1 } else { 7 };
+                let record = self.structs.iter().find(|r| format!("struct {}", r.name) == unqualified_type(&ty))?;
+                let mut fields = Vec::new();
+                sysv_stack_fields(record, self.structs, 0, "", 0, &mut fields)?;
+                let mut value = st.env.get(&buffer_reg).cloned().or_else(|| (!st.modified.contains(&buffer_reg)).then(|| var(buffer)))?;
+                for _ in 0..5 {
+                    match &value {
+                        Ex::Cast(_, inner) | Ex::CastOwned(_, inner) => value = *inner.clone(),
+                        Ex::Var(name) if name != buffer => {
+                            let name = name.clone();
+                            let source = st.stmts.iter().rev().find_map(|(_, stmt)| match stmt {
+                                Stmt::Assign(Ex::Var(dst), src) if dst == &name => Some(src.clone()),
+                                _ => None,
+                            })?;
+                            value = source;
+                        }
+                        _ => break,
+                    }
                 }
-            });
+                let destination = if value == var(buffer) && self.x86_sret.as_deref() == Some(ty.as_str()) {
+                    None
+                } else {
+                    let Ex::Un("&", inner) = &value else { return None };
+                    let Ex::Var(slot) = inner.as_ref() else { return None };
+                    let offset = if let Some(hex) = slot.strip_prefix("var_fp_") {
+                        st.bp?.checked_add(i64::from_str_radix(hex, 16).ok()?)?
+                    } else {
+                        let distance = i64::from_str_radix(slot.strip_prefix("var_")?, 16).ok()?;
+                        if self.fp { st.bp?.checked_sub(distance)? } else { distance.checked_neg()? }
+                    };
+                    if offset >= 0 || offset.checked_add(i64::from(record.size))? > 0 { return None; }
+                    Some(offset)
+                };
+                Some((ty, destination, fields))
+            })
+        } else { None };
+        let lowered_call = sret_call.as_ref().and_then(|(ty, _, _)|
+            proto.as_ref().map(|p| x64_lowered_return_proto(p, ty)));
+        let record_plan = if matches!(self.conv, CallConv::SysV64 | CallConv::Win64) && self.word == 8 {
+            lowered_call.as_ref().or(proto.as_ref()).and_then(|p| if self.conv == CallConv::Win64 {
+                win64_call_plan(p, self.structs)
+            } else { sysv_register_call_plan(p, self.structs) })
+                .map(|mut plan| {
+                    if lowered_call.is_some() && !plan.is_empty() { plan.remove(0); }
+                    plan
+                })
+                .and_then(|plan| {
+                    plan.into_iter().map(|arg| match arg {
+                        SysvCallArgument::IndirectRecord(ty, location, fields) => {
+                            let value = match location {
+                                X64Argument::Register(register) => st.env.get(&register)?,
+                                X64Argument::Stack(offset) => {
+                                    let at = st.sp.checked_add(offset)?.checked_sub(8)?;
+                                    let (_, _, slot) = st.frame_stores.iter().rev()
+                                        .find(|(start, size, _)| *start == at && *size == 8)?;
+                                    st.stmts.iter().rev().find_map(|(_, stmt)| match stmt {
+                                        Stmt::Assign(destination, value) if destination == slot => Some(value),
+                                        _ => None,
+                                    })?
+                                }
+                            };
+                            let mut value = value;
+                            while let Ex::Cast(_, inner) | Ex::CastOwned(_, inner) = value { value = inner; }
+                            let Ex::Un("&", inner) = value else { return None };
+                            let Ex::Var(slot) = inner.as_ref() else { return None };
+                            let offset = if let Some(hex) = slot.strip_prefix("var_fp_") {
+                                st.bp?.checked_add(i64::from_str_radix(hex, 16).ok()?)?
+                            } else {
+                                let hex = slot.strip_prefix("var_")?;
+                                let distance = i64::from_str_radix(hex, 16).ok()?;
+                                if self.fp { st.bp?.checked_sub(distance)? } else { distance.checked_neg()? }
+                            };
+                            Some(SysvCallArgument::StackRecord(ty, offset.checked_sub(st.sp)?, fields))
+                        }
+                        other => Some(other),
+                    }).collect::<Option<Vec<_>>>()
+                })
+                .filter(|plan| sret_call.is_some() || plan.iter().any(|arg| matches!(arg, SysvCallArgument::Record(..) | SysvCallArgument::StackRecord(..))))
+                .filter(|plan| plan.iter().all(|arg| match arg {
+                    SysvCallArgument::StackRecord(_, offset, fields) => fields.iter().all(|(at, width, _, _)|
+                        self.frame_field_pieces(st, st.sp + offset + i64::from(*at), *width).is_some()),
+                    _ => true,
+                }))
+        } else { None };
+        if record_plan.is_none() { sret_call = None; }
+        let locations = record_plan.unwrap_or_else(|| {
+            proto.as_ref().and_then(|p| x64_scalar_arguments(self.conv, p))
+                .unwrap_or_else(|| regs.iter().take(n_regs).map(|r| X64Argument::Register(idx(r))).collect())
+                .into_iter().map(SysvCallArgument::Scalar).collect()
+        });
+        for location in locations {
+            let location = match location {
+                SysvCallArgument::StackRecord(ty, offset, fields) => {
+                    let mut values = Vec::new();
+                    for (at, width, path, field_ty) in fields {
+                        let at = st.sp + offset + i64::from(at);
+                        let single = st.frame_stores.iter().find(|(start, size, _)|
+                            *start <= at && at + i64::from(width) <= *start + i64::from(*size));
+                        if single.is_none() {
+                            let value = self.packed_frame_field(st, at, width, &field_ty).unwrap();
+                            values.push((path.trim_start_matches('.').to_string(), value));
+                            continue;
+                        }
+                        let (start, _, slot) = single.unwrap();
+                        let value = if *start == at { slot.clone() } else {
+                            bin(">>", Ex::Cast("uint64_t", Box::new(slot.clone())), Ex::Num((at - start) * 8))
+                        };
+                        let value = if generic::float_abi_type_width(&field_ty).is_some() {
+                            let address = Ex::Un("&", Box::new(slot.clone()));
+                            let address = Ex::Cast("uintptr_t", Box::new(address));
+                            let address = if at == *start { address } else { bin("+", address, Ex::Num(at - start)) };
+                            Ex::Deref(Box::new(Ex::CastOwned(format!("{field_ty} *"), Box::new(address))), width)
+                        } else { Ex::CastOwned(field_ty, Box::new(value)) };
+                        values.push((path.trim_start_matches('.').to_string(), value));
+                    }
+                    args.push(Ex::Aggregate(ty, values));
+                    continue;
+                }
+                SysvCallArgument::Record(ty, fields) => {
+                    let mut values = Vec::new();
+                    let mut registers = HashMap::<u8, Ex>::new();
+                    for (path, field_ty, register, shift) in fields {
+                        let value = if let Some(value) = registers.get(&register) { value.clone() } else {
+                            let mut value = st.env.get(&register).cloned().unwrap_or_else(|| {
+                                st.uses.insert(register);
+                                if !st.modified.contains(&register) {
+                                    if let Some(lanes) = self.x64_packed_float_inputs.get(&register) {
+                                        return Ex::Call(Box::new(var("__x86_pack_f32x2")),
+                                            lanes.iter().map(|lane| Ex::Raw(lane.clone())).collect());
+                                    }
+                                }
+                                Ex::Var(reg_name(register))
+                            });
+                            if !side_effect_free(&value) && register < 16 {
+                                self.tmp += 1;
+                                let temp = format!("t{}", self.tmp);
+                                self.aggregate_temp_types.insert(temp.clone(), "uint64_t".into());
+                                st.stmts.push((addr, Stmt::Assign(var(&temp), value)));
+                                value = var(&temp);
+                            }
+                            registers.insert(register, value.clone());
+                            value
+                        };
+                        let value = if let Some(bits) = generic::float_abi_type_width(&field_ty) {
+                            if register < 16 {
+                                let bits_value = if shift == 0 { value } else {
+                                    bin(">>", Ex::Cast("uint64_t", Box::new(value)), Ex::Num(i64::from(shift)))
+                                };
+                                let unsigned = if bits == 32 { "uint32_t" } else { "uint64_t" };
+                                let float_ty = if bits == 32 { "float" } else { "double" };
+                                Ex::Call(Box::new(var("__builtin_bit_cast")), vec![
+                                    Ex::Raw(float_ty.into()), Ex::Cast(unsigned, Box::new(bits_value))])
+                            } else {
+                            let value = if bits == 32
+                            { x86_return_float_lane(value, shift / 32) } else { value };
+                            let mut value = value;
+                            float_argument_literal(self.bin, &field_ty, &mut value);
+                            value
+                            }
+                        } else {
+                            let bits = generic::integer_abi_type_width(&field_ty, 8).unwrap_or(64);
+                            let unsigned = match bits { 8 => "uint8_t", 16 => "uint16_t", 32 => "uint32_t", _ => "uint64_t" };
+                            let value = Ex::Cast("uint64_t", Box::new(value));
+                            let value = if shift == 0 { value } else { bin(">>", value, Ex::Num(i64::from(shift))) };
+                            Ex::CastOwned(field_ty, Box::new(Ex::Cast(unsigned, Box::new(value))))
+                        };
+                        values.push((path, value));
+                    }
+                    args.push(Ex::Aggregate(ty, values));
+                    continue;
+                }
+                SysvCallArgument::IndirectRecord(..) => unreachable!("indirect arguments are resolved before lifting"),
+                SysvCallArgument::Scalar(location) => location,
+            };
+            let value = match location {
+                X64Argument::Register(i) => match st.env.get(&i) {
+                    Some(e) => e.clone(),
+                    None => {
+                        st.uses.insert(i);
+                        if let Some(width) = forwarded_widths.get(&i) {
+                            self.x86_input_widths.borrow_mut().entry(i)
+                                .and_modify(|previous| *previous = (*previous).max(*width)).or_insert(*width);
+                        }
+                        Ex::Var(reg_name(i))
+                    }
+                },
+                X64Argument::Stack(offset) => self.frame_slot(st.sp + offset - 8, 8, st.bp),
+            };
+            args.push(value);
         }
+        self.render_wide_formats(proto.as_ref(), &mut args);
         // short strings ("r", "w+") are below the string-detection length, but a char* parameter tells us what they are
         if let Some(p) = &proto {
             for (k, a) in args.iter_mut().enumerate() {
-                let is_cstr = p.params.get(k).map(|(t, _)| t.contains("char") && t.contains('*')).unwrap_or(false);
+                let is_cstr = p.params.get(k).map(|(t, _)| t.contains("char") && !t.contains("wchar_t") && t.contains('*')).unwrap_or(false);
                 if !is_cstr { continue; }
                 let addr = match a {
                     Ex::Un("&", inner) => match &**inner {
@@ -3837,6 +9021,12 @@ impl<'a> Dc<'a> {
         if let Some(p) = &proto {
             for (k, a) in args.iter_mut().enumerate() {
                 let Some(ty) = p.params.get(k).map(|(t, _)| t.as_str()) else { continue };
+                float_argument_literal(self.bin, ty, a);
+                if format_fixed.is_some_and(|fixed| k >= fixed)
+                    && !ty.contains('*') && !scalar_float(ty)
+                {
+                    *a = Ex::CastOwned(ty.to_string(), Box::new(std::mem::replace(a, Ex::Num(0))));
+                }
                 let pointer_like = ty.ends_with('*') || ty.contains("(*") || ty.starts_with("fn(") || ty.contains('[');
                 if pointer_like && !matches!(a, Ex::Cast(_, _) | Ex::CastOwned(_, _)) {
                     let old = std::mem::replace(a, Ex::Num(0));
@@ -3847,6 +9037,9 @@ impl<'a> Dc<'a> {
         let mut pend = std::mem::take(&mut st.pending);
         pend.reverse();
         args.extend(pend);
+        // A callee may modify memory reachable through an argument.
+        st.frame_stores.clear();
+        st.vector_stack_values.clear();
         // caller-saved registers die with the call
         let dead: Vec<u8> = match self.conv {
             CallConv::Win64 => vec![0, 1, 2, 8, 9, 10, 11],
@@ -3854,6 +9047,13 @@ impl<'a> Dc<'a> {
         };
         for d in &dead {
             st.env.remove(d);
+            st.x86_zero_upper.remove(d);
+            st.stack_aliases.remove(d);
+        }
+        let vector_end = if self.conv == CallConv::Win64 { 22 } else { 32 };
+        for register in (16..vector_end).chain(128..152) {
+            st.env.remove(&register);
+            st.modified.insert(register);
         }
         // everything else that reads memory must be read before the callee can change it
         self.freeze(st, addr, true, None);
@@ -3866,34 +9066,361 @@ impl<'a> Dc<'a> {
             st.out_args_used = true;
             return;
         }
+        if let Some((ty, destination, fields)) = sret_call {
+            self.tmp += 1;
+            let result = if let Some(offset) = destination {
+                let name = format!("v{}", self.tmp);
+                self.aggregate_temp_types.insert(name.clone(), ty.clone());
+                st.stmts.push((addr, Stmt::Assign(var(&name), call)));
+                for (at, width, path, field_ty) in fields {
+                    let slot = self.frame_slot(offset + i64::from(at), width, st.bp);
+                    if let Ex::Var(slot_name) = &slot { self.sret_spill_slots.insert(slot_name.clone()); }
+                    let value = Ex::Member(Box::new(var(&name)), path.trim_start_matches('.').to_string());
+                    if let (Some(bits), Ex::Var(slot_name)) = (generic::float_abi_type_width(&field_ty), &slot) {
+                        let ty = if bits == 32 { "float" } else { "double" };
+                        self.scalar_stack_types.insert(slot_name.clone(), Some(ty));
+                    }
+                    st.stmts.push((addr, Stmt::Assign(slot, value)));
+                }
+                var(&name)
+            } else {
+                st.stmts.push((addr, Stmt::Assign(var("__lens_result"), call)));
+                var("__lens_result")
+            };
+            st.env.insert(RAX, Ex::Un("&", Box::new(result)));
+            st.modified.insert(RAX);
+            st.dirty.clear();
+            st.dirty.insert(RAX);
+            st.flags = Flags::None;
+            return;
+        }
+        // The Win64 integer return register contains the record's bits.
+        // Keep the source-level call typed, then expose its integer view to
+        // subsequent spills and shifts.
+        let small_win64_result = if self.conv == CallConv::Win64 && self.word == 8 {
+            proto.as_ref().and_then(|p| {
+                let name = unqualified_type(&p.ret).strip_prefix("struct ").filter(|n| !n.contains('*'))?;
+                let record = self.structs.iter().find(|r| r.name == name)?;
+                win64_record_fields(record, self.structs)?;
+                let bits = match record.size { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", 8 => "uint64_t", _ => return None };
+                Some((p.ret.clone(), bits))
+            })
+        } else { None };
+        if let Some((ty, bits)) = small_win64_result {
+            self.tmp += 1;
+            let name = format!("v{}", self.tmp);
+            self.aggregate_temp_types.insert(name.clone(), ty);
+            st.stmts.push((addr, Stmt::Assign(var(&name), call)));
+            st.env.insert(RAX, Ex::Call(Box::new(var("__builtin_bit_cast")), vec![Ex::Raw(bits.into()), var(&name)]));
+            st.modified.insert(RAX);
+            st.dirty.clear();
+            st.dirty.insert(RAX);
+            st.flags = Flags::None;
+            return;
+        }
         self.tmp += 1;
         let t = format!("v{}", self.tmp);
+        let inferred_float_return = match &call {
+            Ex::Call(callee, _) => match callee.as_ref() {
+                Ex::Var(name) => {
+                    let name = name.trim_start_matches("__imp_").trim_start_matches('_');
+                    self.callee_summaries.get(&function_return_summary_key(name))
+                        .is_some_and(|ty| scalar_float(ty))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
         let call_value = typed_call_value(proto.as_ref(), call);
         st.stmts.push((addr, Stmt::Assign(var(&t), call_value)));
-        st.env.insert(RAX, var(&t));
-        st.modified.insert(RAX);
+        let result_register = if self.word == 8 && (proto.as_ref().is_some_and(|p| scalar_float(&p.ret))
+            || (proto.is_none() && inferred_float_return)) { 16 } else { RAX };
+        st.env.insert(result_register, var(&t));
+        st.modified.insert(result_register);
         st.modified.extend(dead.iter().copied());
         st.dirty.clear();
-        st.dirty.insert(RAX);
+        st.dirty.insert(result_register);
         st.flags = Flags::None;
     }
 
-    fn exec(&mut self, f: &Function, bi: usize, sp_in: i64, bp_in: Option<i64>, is_entry: bool) -> BlockOut {
+    fn x87_slot(&mut self, depth: u8, index: u8) -> Option<Ex> {
+        let slot = depth.checked_sub(index.checked_add(1)?)?;
+        let name = format!("x87_{slot}");
+        self.aggregate_temp_types.insert(name.clone(), "long double".into());
+        Some(var(&name))
+    }
+
+    /// Fold a two-way indexed read from a read-only floating constant table.
+    fn x87_constant_table(&self, address: &Ex, size: u8) -> Option<Ex> {
+        fn condition(e: &Ex) -> Option<Ex> {
+            match e {
+                Ex::Bin("==" | "!=" | "<" | "<=" | ">" | ">=", _, _) => Some(e.clone()),
+                Ex::Bin(_, a, b) => condition(a).or_else(|| condition(b)),
+                Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Un(_, a) => condition(a),
+                _ => None,
+            }
+        }
+        fn evaluate(e: &Ex, test: &Ex, value: u64) -> Option<u64> {
+            if e == test { return Some(value); }
+            match e {
+                Ex::Num(n) => Some(*n as u64),
+                Ex::Un("&", a) => {
+                    let Ex::Var(name) = &**a else { return None };
+                    let hex = ["unk_", "dword_", "qword_", "word_", "byte_"].iter()
+                        .find_map(|prefix| name.strip_prefix(prefix))?;
+                    u64::from_str_radix(hex, 16).ok()
+                }
+                Ex::Cast(ty, a) => {
+                    let n = evaluate(a, test, value)?;
+                    Some(match *ty {
+                        "uint64_t" => n, "uint32_t" => n as u32 as u64, "int32_t" => n as i32 as i64 as u64,
+                        "uint16_t" => n as u16 as u64, "int16_t" => n as i16 as i64 as u64,
+                        _ => return None,
+                    })
+                }
+                Ex::Bin(op, a, b) => {
+                    let a = evaluate(a, test, value)?;
+                    let b = evaluate(b, test, value)?;
+                    Some(match *op {
+                        "+" => a.wrapping_add(b), "-" => a.wrapping_sub(b), "*" => a.wrapping_mul(b),
+                        "<<" => a.checked_shl(u32::try_from(b).ok()?)?, "&" => a & b,
+                        "|" => a | b, "^" => a ^ b, _ => return None,
+                    })
+                }
+                _ => None,
+            }
+        }
+        let test = condition(address)?;
+        let read = |choice| -> Option<Ex> {
+            let at = evaluate(address, &test, choice)?;
+            let segment = self.bin.segment_of(at)?;
+            if segment.write || segment.exec || !segment.contains(at.checked_add(u64::from(size - 1))?) { return None; }
+            let bytes = self.bin.read(at, usize::from(size));
+            let literal = match size {
+                4 => {
+                    let value = f32::from_le_bytes(bytes.try_into().ok()?);
+                    if !value.is_finite() { return None; }
+                    format!("{value:?}f")
+                }
+                8 => {
+                    let value = f64::from_le_bytes(bytes.try_into().ok()?);
+                    if !value.is_finite() { return None; }
+                    format!("{value:?}")
+                }
+                10 => {
+                    let mantissa = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
+                    let sign_exp = u16::from_le_bytes(bytes.get(8..10)?.try_into().ok()?);
+                    let exponent = sign_exp & 0x7fff;
+                    if exponent == 0x7fff || (exponent != 0 && mantissa >> 63 == 0) { return None; }
+                    let power = i32::from(exponent.max(1)) - 16383 - 63;
+                    let sign = if sign_exp & 0x8000 != 0 { "-" } else { "" };
+                    format!("{sign}0x{mantissa:x}p{power:+}L")
+                }
+                _ => return None,
+            };
+            Some(Ex::Raw(literal))
+        };
+        Some(tern(test.clone(), read(1)?, read(0)?))
+    }
+
+    fn x87_memory(&mut self, st: &mut St, ins: &Instruction, integer: bool) -> Option<(Ex, &'static str)> {
+        let size = u8::try_from(ins.memory_size().size()).ok()?;
+        let (ty, pointer) = match (integer, size) {
+            (false, 4) => ("float", "float *"), (false, 8) => ("double", "double *"),
+            (false, 10) => ("long double", "long double *"),
+            (true, 2) => ("int16_t", "int16_t *"), (true, 4) => ("int32_t", "int32_t *"),
+            (true, 8) => ("int64_t", "int64_t *"), _ => return None,
+        };
+        if !integer && ins.is_ip_rel_memory_operand() && matches!(size, 4 | 8) {
+            let address = ins.ip_rel_memory_address();
+            if self.bin.segment_of(address).is_some_and(|segment| !segment.write && !segment.exec
+                && segment.contains(address.saturating_add(u64::from(size - 1)))) {
+                let bytes = self.bin.read(address, usize::from(size));
+                let literal = if size == 4 {
+                    <[u8; 4]>::try_from(bytes).ok().map(f32::from_le_bytes).filter(|v| v.is_finite())
+                        .map(|v| format!("{v:?}f"))
+                } else {
+                    <[u8; 8]>::try_from(bytes).ok().map(f64::from_le_bytes).filter(|v| v.is_finite())
+                        .map(|v| format!("{v:?}"))
+                };
+                if let Some(literal) = literal { return Some((Ex::Cast(ty, Box::new(Ex::Raw(literal))), ty)); }
+            }
+        }
+        let (address, lvalue) = self.mem_operand(st, ins, size);
+        if !integer && !matches!(ins.mnemonic(), Mnemonic::Fst | Mnemonic::Fstp) {
+            if let Some(value) = self.x87_constant_table(&address, size) { return Some((value, ty)); }
+        }
+        if let Ex::Var(name) = &lvalue {
+            if name.strip_prefix('a').and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| self.x87_float_params.get(&n).copied() == Some(ty)) {
+                return Some((lvalue, ty));
+            }
+            if name.starts_with("var_") && !integer {
+                self.scalar_stack_types.entry(name.clone()).and_modify(|previous| {
+                    if *previous != Some(ty) { *previous = None; }
+                }).or_insert(Some(ty));
+                return Some((lvalue, ty));
+            }
+        }
+        let value = Ex::Deref(Box::new(Ex::Cast(pointer, Box::new(address))), size);
+        Some((value, ty))
+    }
+
+    fn lift_x87(&mut self, st: &mut St, ins: &Instruction) -> bool {
+        let Some(depth) = st.x87_depth else { return false };
+        if !x87_supported(ins.mnemonic()) { return false; }
+        let m = ins.mnemonic();
+        let addr = ins.ip();
+        let operand = |dc: &mut Self, st: &mut St, i: u32, integer: bool| -> Option<Ex> {
+            match ins.op_kind(i) {
+                OpKind::Register => dc.x87_slot(depth, x87_register_index(ins.op_register(i))?),
+                OpKind::Memory => dc.x87_memory(st, ins, integer).map(|(value, _)| value),
+                _ => None,
+            }
+        };
+        let assign = |st: &mut St, dst: Ex, value: Ex| st.stmts.push((addr, Stmt::Assign(dst, value)));
+        match m {
+            Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
+                let index = (0..ins.op_count()).filter_map(|i| x87_register_index(ins.op_register(i)))
+                    .max().unwrap_or(1);
+                let (Some(left), Some(right)) = (self.x87_slot(depth, 0), self.x87_slot(depth, index)) else { return false };
+                // The flags describe the values at this instruction, even if a
+                // later x87 instruction reuses either stack slot.
+                let mut saved = Vec::new();
+                for (side, value) in [("left", left), ("right", right)] {
+                    let name = format!("cmp_{addr:X}_{side}");
+                    self.aggregate_temp_types.insert(name.clone(), "long double".into());
+                    assign(st, var(&name), value);
+                    saved.push(var(&name));
+                }
+                st.flags = Flags::X86FloatCmp { left: saved[0].clone(), right: saved[1].clone() };
+                if matches!(m, Mnemonic::Fcomip | Mnemonic::Fucomip) { st.x87_depth = depth.checked_sub(1); }
+            }
+            Mnemonic::Fld | Mnemonic::Fild | Mnemonic::Fld1 | Mnemonic::Fldz => {
+                if depth >= 8 { return false; }
+                let value = match m {
+                    Mnemonic::Fld1 => Ex::Raw("1.0L".into()),
+                    Mnemonic::Fldz => Ex::Raw("0.0L".into()),
+                    _ => match operand(self, st, 0, m == Mnemonic::Fild) { Some(v) => v, None => return false },
+                };
+                let dst = self.x87_slot(depth + 1, 0).unwrap();
+                assign(st, dst, value);
+                st.x87_depth = Some(depth + 1);
+            }
+            Mnemonic::Fst | Mnemonic::Fstp | Mnemonic::Fisttp => {
+                let Some(value) = self.x87_slot(depth, 0) else { return false };
+                let dst = match ins.op_kind(0) {
+                    OpKind::Register => x87_register_index(ins.op0_register()).and_then(|i| self.x87_slot(depth, i)),
+                    OpKind::Memory => self.x87_memory(st, ins, m == Mnemonic::Fisttp).map(|(dst, ty)|
+                        (dst, Ex::Cast(ty, Box::new(value.clone())))).map(|(dst, value)| {
+                            self.store(st, addr, dst.clone(), value, ins.memory_size().size() as u8);
+                            dst
+                        }),
+                    _ => None,
+                };
+                let Some(dst) = dst else { return false };
+                if ins.op_kind(0) == OpKind::Register { assign(st, dst, value); }
+                if m != Mnemonic::Fst { st.x87_depth = depth.checked_sub(1); }
+            }
+            Mnemonic::Fxch => {
+                let Some(top) = self.x87_slot(depth, 0) else { return false };
+                let index = (0..ins.op_count()).filter_map(|i| x87_register_index(ins.op_register(i)))
+                    .max().unwrap_or(1);
+                let Some(other) = self.x87_slot(depth, index) else { return false };
+                if top != other {
+                    self.tmp += 1;
+                    let temp = format!("t{}", self.tmp);
+                    self.aggregate_temp_types.insert(temp.clone(), "long double".into());
+                    assign(st, var(&temp), top.clone());
+                    assign(st, top, other.clone());
+                    assign(st, other, var(&temp));
+                }
+            }
+            Mnemonic::Fchs | Mnemonic::Fabs | Mnemonic::Fsqrt => {
+                let Some(top) = self.x87_slot(depth, 0) else { return false };
+                let value = match m {
+                    Mnemonic::Fchs => un("-", top.clone()),
+                    Mnemonic::Fabs => Ex::Call(Box::new(var("fabsl")), vec![top.clone()]),
+                    _ => Ex::Call(Box::new(var("sqrtl")), vec![top.clone()]),
+                };
+                assign(st, top, value);
+            }
+            _ => {
+                let pop = matches!(m, Mnemonic::Faddp | Mnemonic::Fsubp | Mnemonic::Fsubrp |
+                    Mnemonic::Fmulp | Mnemonic::Fdivp | Mnemonic::Fdivrp);
+                let Some(top) = self.x87_slot(depth, 0) else { return false };
+                let integer = matches!(m, Mnemonic::Fiadd | Mnemonic::Fisub | Mnemonic::Fisubr |
+                    Mnemonic::Fimul | Mnemonic::Fidiv | Mnemonic::Fidivr);
+                let (dst, a, b) = if ins.op_count() >= 2 {
+                    let Some(dst) = operand(self, st, 0, false) else { return false };
+                    let Some(src) = operand(self, st, 1, false) else { return false };
+                    (dst.clone(), dst, src)
+                } else if pop {
+                    let Some(dst) = self.x87_slot(depth, 1) else { return false };
+                    (dst.clone(), dst, top)
+                } else {
+                    let Some(src) = operand(self, st, 0, integer) else { return false };
+                    (top.clone(), top, src)
+                };
+                let op = match m {
+                    Mnemonic::Fadd | Mnemonic::Faddp | Mnemonic::Fiadd => "+",
+                    Mnemonic::Fsub | Mnemonic::Fsubp | Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fisub | Mnemonic::Fisubr => "-",
+                    Mnemonic::Fmul | Mnemonic::Fmulp | Mnemonic::Fimul => "*",
+                    Mnemonic::Fdiv | Mnemonic::Fdivp | Mnemonic::Fdivr | Mnemonic::Fdivrp | Mnemonic::Fidiv | Mnemonic::Fidivr => "/",
+                    _ => return false,
+                };
+                let reverse = matches!(m, Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fdivr | Mnemonic::Fdivrp |
+                    Mnemonic::Fisubr | Mnemonic::Fidivr);
+                assign(st, dst, if reverse { bin(op, b, a) } else { bin(op, a, b) });
+                if pop { st.x87_depth = depth.checked_sub(1); }
+            }
+        }
+        true
+    }
+
+    fn exec(&mut self, f: &Function, bi: usize, sp_in: i64, bp_in: Option<i64>, is_entry: bool, direction: Option<bool>, incoming_cmp: Option<&Instruction>, callbacks_live: bool,
+        callback_slots: HashMap<String, crate::protos::Proto>, zero_upper_in: u32, full_width_out: u32, x87_depth: Option<u8>) -> BlockOut {
         let blk = &f.blocks[bi];
+        self.x86_last_return_width = None;
         let mut st = St {
+            callback_inputs_live: callbacks_live,
+            callback_slots,
             env: HashMap::new(),
+            a64_scalar_simd: HashMap::new(),
+            a64_exclusive: None,
+            a64_exclusive_cleared: false,
+            a64_zero_upper: BTreeSet::new(),
+            x86_zero_upper: (0..16).filter(|i| zero_upper_in & (1 << i) != 0).collect(),
             flags: Flags::None,
+            x86_direction: direction,
+            x87_depth,
             sparc_fcc: std::array::from_fn(|_| None),
             sp: sp_in,
             bp: bp_in,
+            stack_aliases: HashMap::new(),
             pending: vec![],
             dirty: BTreeSet::new(),
             uses: BTreeSet::new(),
             modified: BTreeSet::new(),
             stack_writes: HashMap::new(),
+            stack_write_sizes: HashMap::new(),
+            frame_stores: Vec::new(),
+            vector_stack_values: HashMap::new(),
             stmts: vec![],
             out_args_used: false,
         };
+        if let Some(ins) = incoming_cmp {
+            let left = var(&format!("cmp_{:X}_left", ins.ip()));
+            let right = var(&format!("cmp_{:X}_right", ins.ip()));
+            let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() } else { ins.memory_size().size() };
+            st.flags = if x87_flag_compare(ins.mnemonic()) {
+                Flags::X86FloatCmp { left, right }
+            } else if ins.mnemonic() == Mnemonic::Cmp {
+                Flags::IntegerCmp { left, right, width }
+            } else {
+                Flags::X86Logic { result: if left == right { left } else { bin("&", left, right) }, width }
+            };
+        }
         let decoded: Vec<(u64, Instruction, crate::analysis::Insn)> =
             blk.insns.iter().filter_map(|a| decode_at(self.bin, *a).map(|(i, info)| (*a, i, info))).collect();
         // epilogue = trailing pops / leave / add rsp before ret
@@ -3913,12 +9440,28 @@ impl<'a> Dc<'a> {
             }
             epi_from = k;
         }
+        let x87_instructions: Vec<_> = decoded.iter().map(|(_, ins, _)| *ins).collect();
+        let x87_truncations = x87_truncation_sequences(&x87_instructions);
+        let x87_legacy = x87_legacy_sequences(&x87_instructions);
+        let mut legacy_flags: Option<Flags> = None;
+        let mut x87_skip = HashSet::new();
         let mut in_prologue = is_entry;
         let mut term = Term::Fall(blk.end);
         let mut term_addr = blk.end;
         let mut ret_val_known = false;
+        let mut u64_sequence_end = 0;
         for (k, (addr, ins, info)) in decoded.iter().enumerate() {
             let addr = *addr;
+            if k < u64_sequence_end { continue; }
+            if self.word == 8 {
+                if let Some(dst) = x86_u64_double_sequence(&x87_instructions, k, self.bin) {
+                    let input = self.read_op(&mut st, ins, 1);
+                    let value = Ex::Cast("double", Box::new(Ex::Cast("uint64_t", Box::new(input))));
+                    self.wr_reg(&mut st, dst, value, addr);
+                    u64_sequence_end = k + 6;
+                    continue;
+                }
+            }
             let m = ins.mnemonic();
             let in_epi = k >= epi_from;
             // prologue: push regs, mov rbp,rsp, sub rsp
@@ -3928,13 +9471,254 @@ impl<'a> Dc<'a> {
                     Mnemonic::Mov => ins.op_kind(0) == OpKind::Register && ins.op0_register() == Register::RBP && ins.op_kind(1) == OpKind::Register && ins.op1_register() == Register::RSP
                         || ins.op_kind(0) == OpKind::Register && ins.op0_register() == Register::EBP && ins.op_kind(1) == OpKind::Register && ins.op1_register() == Register::ESP,
                     Mnemonic::Sub | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Nop => true,
+                    Mnemonic::Lea => ins.op_kind(0) == OpKind::Register
+                        && ins.op0_register().full_register() == Register::RBP
+                        && ins.memory_base().full_register() == Register::RSP
+                        && ins.memory_index() == Register::None && self.fp,
                     _ => false,
                 };
                 if !pro {
                     in_prologue = false;
                 }
             }
+            if x87_skip.contains(&addr) { continue; }
+            if let Some(&(status, sahf)) = x87_legacy.get(&addr) {
+                if let Some(depth) = st.x87_depth {
+                    let left = self.x87_slot(depth, 0);
+                    let right = if ins.op_count() > 0 && ins.op_kind(0) == OpKind::Memory {
+                        self.x87_memory(&mut st, ins, false).map(|(value, _)| value)
+                    } else {
+                        let index = (0..ins.op_count()).filter_map(|i| x87_register_index(ins.op_register(i)))
+                            .max().unwrap_or(1);
+                        self.x87_slot(depth, index)
+                    };
+                    if let (Some(left), Some(right)) = (left, right) {
+                        let mut saved = Vec::new();
+                        for (side, value) in [("left", left), ("right", right)] {
+                            let name = format!("cmp_{addr:X}_{side}");
+                            self.aggregate_temp_types.insert(name.clone(), "long double".into());
+                            st.stmts.push((addr, Stmt::Assign(var(&name), value)));
+                            saved.push(var(&name));
+                        }
+                        legacy_flags = Some(Flags::X86FloatCmp { left: saved[0].clone(), right: saved[1].clone() });
+                        st.x87_depth = depth.checked_sub(ins.fpu_stack_increment_info().increment() as u8);
+                        x87_skip.insert(status);
+                        // SAHF restores CF/PF/ZF after the optional integer zeroing.
+                        continue;
+                    }
+                }
+                let _ = sahf;
+            }
+            if m == Mnemonic::Sahf {
+                if let Some(flags) = legacy_flags.take() { st.flags = flags; continue; }
+            }
+            if let Some(&convert_index) = x87_truncations.get(&addr) {
+                if let Some(depth) = st.x87_depth.filter(|&d| d > 0) {
+                    let convert = &x87_instructions[convert_index];
+                    if let (Some(value), Some((dst, ty))) = (self.x87_slot(depth, 0), self.x87_memory(&mut st, convert, true)) {
+                        self.store(&mut st, convert.ip(), dst, Ex::Cast(ty, Box::new(value)), convert.memory_size().size() as u8);
+                        st.x87_depth = Some(depth - 1);
+                        let start = k;
+                        for skipped in &x87_instructions[start + 1..=start + 6] { x87_skip.insert(skipped.ip()); }
+                        continue;
+                    }
+                }
+            }
+            if self.lift_x87(&mut st, ins) { continue; }
+            if x87_instruction(ins) { st.x87_depth = None; }
+            if m == Mnemonic::Call && st.x87_depth.is_some_and(|depth| depth != 0) { st.x87_depth = None; }
             match m {
+                Mnemonic::Cld => st.x86_direction = Some(false),
+                Mnemonic::Std => st.x86_direction = Some(true),
+                Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq => st.x86_direction = None,
+                Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq
+                | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq
+                    if ins.is_string_instruction() && (ins.has_rep_prefix() || ins.has_repne_prefix()) =>
+                {
+                    let width: u8 = match m {
+                        Mnemonic::Cmpsb | Mnemonic::Scasb => 1,
+                        Mnemonic::Cmpsw | Mnemonic::Scasw => 2,
+                        Mnemonic::Cmpsd | Mnemonic::Scasd => 4, _ => 8,
+                    };
+                    let (src_reg, dst_reg, count_reg) = match ins.op_kind(1) {
+                        OpKind::MemorySegSI | OpKind::MemoryESDI => (Register::SI, Register::DI, Register::CX),
+                        OpKind::MemorySegESI | OpKind::MemoryESEDI => (Register::ESI, Register::EDI, Register::ECX),
+                        _ => (Register::RSI, Register::RDI, Register::RCX),
+                    };
+                    let compare_memory = matches!(m, Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq);
+                    self.freeze(&mut st, addr, true, None);
+                    let dst = self.rd_reg(&mut st, dst_reg);
+                    let src = if compare_memory { self.rd_reg(&mut st, src_reg) } else {
+                        self.rd_reg(&mut st, match width { 1 => Register::AL, 2 => Register::AX, 4 => Register::EAX, _ => Register::RAX })
+                    };
+                    let count = self.rd_reg(&mut st, count_reg);
+                    let direction = st.x86_direction.map(|v| Ex::Num(v as i64)).unwrap_or_else(|| Ex::Raw("DF".into()));
+                    let repeat = if ins.has_repne_prefix() { "repne" } else { "repe" };
+                    let operation = if compare_memory { "cmps" } else { "scas" };
+                    let helper = format!("__x86_{repeat}_{operation}{}", width * 8);
+                    let call = Ex::Call(Box::new(var(&helper)), vec![src.clone(), dst.clone(), count.clone(), direction.clone()]);
+                    self.tmp += 1;
+                    let temp = format!("v{}", self.tmp);
+                    self.aggregate_temp_types.insert(temp.clone(), "struct __x86_compare_result".into());
+                    st.stmts.push((addr, Stmt::Assign(var(&temp), call)));
+                    let member = |name: &str| Ex::Member(Box::new(var(&temp)), name.to_string());
+                    let remaining = member("remaining");
+                    let previous = std::mem::replace(&mut st.flags, Flags::None);
+                    st.flags = Flags::ConditionalFlags {
+                        condition: bin("!=", count.clone(), Ex::Num(0)),
+                        current: Box::new(Flags::IntegerCmp { left: member("left"), right: member("right"), width: usize::from(width) }),
+                        previous: Box::new(previous),
+                    };
+                    let step = match st.x86_direction {
+                        Some(false) => Ex::Num(i64::from(width)), Some(true) => Ex::Num(-i64::from(width)),
+                        None => tern(direction, Ex::Num(-i64::from(width)), Ex::Num(i64::from(width))),
+                    };
+                    let delta = bin("*", bin("-", count, remaining.clone()), step);
+                    self.wr_reg(&mut st, dst_reg, bin("+", dst, delta.clone()), addr);
+                    if compare_memory { self.wr_reg(&mut st, src_reg, bin("+", src, delta), addr); }
+                    self.wr_reg(&mut st, count_reg, remaining, addr);
+                }
+                Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq
+                | Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq
+                    if ins.is_string_instruction() && !ins.has_rep_prefix() && !ins.has_repne_prefix() =>
+                {
+                    let width = match m {
+                        Mnemonic::Cmpsb | Mnemonic::Scasb => 1,
+                        Mnemonic::Cmpsw | Mnemonic::Scasw => 2,
+                        Mnemonic::Cmpsd | Mnemonic::Scasd => 4,
+                        _ => 8,
+                    };
+                    let registers = |kind| match kind {
+                        OpKind::MemorySegSI | OpKind::MemoryESDI => (Register::SI, Register::DI),
+                        OpKind::MemorySegESI | OpKind::MemoryESEDI => (Register::ESI, Register::EDI),
+                        _ => (Register::RSI, Register::RDI),
+                    };
+                    let (src_reg, dst_reg) = registers(ins.op_kind(1));
+                    let compare_memory = matches!(m, Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq);
+                    self.freeze(&mut st, addr, true, None);
+                    let dst = self.rd_reg(&mut st, dst_reg);
+                    let src = if compare_memory { self.rd_reg(&mut st, src_reg) } else {
+                        self.rd_reg(&mut st, match width { 1 => Register::AL, 2 => Register::AX, 4 => Register::EAX, _ => Register::RAX })
+                    };
+                    let mut capture = |value| {
+                        self.tmp += 1;
+                        let name = format!("v{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&name), value)));
+                        var(&name)
+                    };
+                    let left = if compare_memory { capture(Ex::Deref(Box::new(src.clone()), width)) } else { src.clone() };
+                    let right = capture(Ex::Deref(Box::new(dst.clone()), width));
+                    st.flags = Flags::IntegerCmp { left, right, width: usize::from(width) };
+                    let step = match st.x86_direction {
+                        Some(false) => Ex::Num(i64::from(width)),
+                        Some(true) => Ex::Num(-i64::from(width)),
+                        None => tern(Ex::Raw("DF".into()), Ex::Num(-i64::from(width)), Ex::Num(i64::from(width))),
+                    };
+                    self.wr_reg(&mut st, dst_reg, bin("+", dst, step.clone()), addr);
+                    if compare_memory { self.wr_reg(&mut st, src_reg, bin("+", src, step), addr); }
+                }
+                Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq
+                    if ins.is_string_instruction() =>
+                {
+                    let (width, accumulator) = match m {
+                        Mnemonic::Lodsb => (1, Register::AL),
+                        Mnemonic::Lodsw => (2, Register::AX),
+                        Mnemonic::Lodsd => (4, Register::EAX),
+                        _ => (8, Register::RAX),
+                    };
+                    let (src_reg, count_reg) = match ins.op_kind(1) {
+                        OpKind::MemorySegSI => (Register::SI, Register::CX),
+                        OpKind::MemorySegESI => (Register::ESI, Register::ECX),
+                        _ => (Register::RSI, Register::RCX),
+                    };
+                    let repeated = ins.has_rep_prefix() || ins.has_repne_prefix();
+                    self.freeze(&mut st, addr, true, None);
+                    let source = self.rd_reg(&mut st, src_reg);
+                    let count = if repeated { self.rd_reg(&mut st, count_reg) } else { Ex::Num(1) };
+                    let direction = st.x86_direction.map(|v| Ex::Num(v as i64))
+                        .unwrap_or_else(|| Ex::Raw("DF".into()));
+                    let value = if repeated {
+                        // A zero-count LODSD does not perform the usual EAX
+                        // zero extension. Preserve the full register in that case.
+                        let old = self.rd_reg(&mut st, if width == 4 && self.word == 8 { Register::RAX } else { accumulator });
+                        let name = format!("__x86_rep_lods{}", width * 8);
+                        let call = Ex::Call(Box::new(var(&name)),
+                            vec![source.clone(), count.clone(), direction.clone(), old]);
+                        // Capture the load before subsequent memory writes.
+                        self.tmp += 1;
+                        let temp = format!("v{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&temp), call)));
+                        var(&temp)
+                    } else {
+                        let load = Ex::Deref(Box::new(source.clone()), width);
+                        self.tmp += 1;
+                        let temp = format!("v{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&temp), load)));
+                        var(&temp)
+                    };
+                    let result_reg = if repeated && width == 4 && self.word == 8 { Register::RAX } else { accumulator };
+                    self.wr_reg(&mut st, result_reg, value, addr);
+                    let step = match st.x86_direction {
+                        Some(false) => Ex::Num(i64::from(width)),
+                        Some(true) => Ex::Num(-i64::from(width)),
+                        None => tern(direction, Ex::Num(-i64::from(width)), Ex::Num(i64::from(width))),
+                    };
+                    self.wr_reg(&mut st, src_reg, bin("+", source, bin("*", count, step)), addr);
+                    if repeated { self.wr_reg(&mut st, count_reg, Ex::Num(0), addr); }
+                }
+                Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq
+                | Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
+                    if ins.is_string_instruction() =>
+                {
+                    let width = match m {
+                        Mnemonic::Movsb | Mnemonic::Stosb => 1,
+                        Mnemonic::Movsw | Mnemonic::Stosw => 2,
+                        Mnemonic::Movsd | Mnemonic::Stosd => 4,
+                        _ => 8,
+                    };
+                    let (dst_reg, src_reg, count_reg) = match ins.op_kind(0) {
+                        OpKind::MemoryESDI => (Register::DI, Register::SI, Register::CX),
+                        OpKind::MemoryESEDI => (Register::EDI, Register::ESI, Register::ECX),
+                        _ => (Register::RDI, Register::RSI, Register::RCX),
+                    };
+                    let repeated = ins.has_rep_prefix() || ins.has_repne_prefix();
+                    let move_data = matches!(m, Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsd | Mnemonic::Movsq);
+                    // The operation may overwrite memory referenced by earlier
+                    // expressions. Materialize those expressions first.
+                    self.freeze(&mut st, addr, true, None);
+                    let dst = self.rd_reg(&mut st, dst_reg);
+                    let source = if move_data {
+                        self.rd_reg(&mut st, src_reg)
+                    } else {
+                        let accumulator = match width {
+                            1 => Register::AL, 2 => Register::AX, 4 => Register::EAX, _ => Register::RAX,
+                        };
+                        self.rd_reg(&mut st, accumulator)
+                    };
+                    let count = if repeated { self.rd_reg(&mut st, count_reg) } else { Ex::Num(1) };
+                    let direction = st.x86_direction.map(|v| Ex::Num(v as i64))
+                        .unwrap_or_else(|| Ex::Raw("DF".into()));
+                    if repeated {
+                        let operation = if move_data { "movs" } else { "stos" };
+                        let intrinsic = format!("__x86_rep_{operation}{}", width * 8);
+                        // REP copies sequentially, including for overlapping
+                        // ranges. Preserve that behavior in the intrinsic.
+                        st.stmts.push((addr, Stmt::Expr(Ex::Call(Box::new(var(&intrinsic)),
+                            vec![dst.clone(), source.clone(), count.clone(), direction.clone()]))));
+                    } else {
+                        let value = if move_data { Ex::Deref(Box::new(source.clone()), width) } else { source.clone() };
+                        self.store(&mut st, addr, Ex::Deref(Box::new(dst.clone()), width), value, width);
+                    }
+                    let step = match st.x86_direction {
+                        Some(false) => Ex::Num(i64::from(width)),
+                        Some(true) => Ex::Num(-i64::from(width)),
+                        None => tern(direction, Ex::Num(-i64::from(width)), Ex::Num(i64::from(width))),
+                    };
+                    let delta = bin("*", count, step);
+                    self.wr_reg(&mut st, dst_reg, bin("+", dst, delta.clone()), addr);
+                    if move_data { self.wr_reg(&mut st, src_reg, bin("+", source, delta), addr); }
+                    if repeated { self.wr_reg(&mut st, count_reg, Ex::Num(0), addr); }
+                }
                 Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Int3 | Mnemonic::Ud2 | Mnemonic::Hlt if m != Mnemonic::Ud2 && m != Mnemonic::Hlt => {}
                 Mnemonic::Ud2 | Mnemonic::Hlt => {
                     st.stmts.push((addr, Stmt::Comment(format!("{}", format!("{m:?}").to_lowercase()))));
@@ -3942,22 +9726,43 @@ impl<'a> Dc<'a> {
                 }
                 Mnemonic::Push => {
                     st.sp -= self.word;
-                    if in_prologue && ins.op_kind(0) == OpKind::Register {
+                    // Optimizers can establish a frame on only one branch.
+                    // Recognize the paired frame setup even outside entry.
+                    let frame_setup = ins.op_kind(0) == OpKind::Register
+                        && ins.op0_register().full_register() == Register::RBP
+                        && decoded.get(k + 1).is_some_and(|(_, next, _)| next.mnemonic() == Mnemonic::Mov
+                            && next.op0_register().full_register() == Register::RBP
+                            && next.op1_register().full_register() == Register::RSP);
+                    if frame_setup {
+                        // A shrink-wrapped frame can begin after a branch.
+                        // Subsequent register saves belong to this prologue too.
+                        in_prologue = true;
+                    }
+                    if (in_prologue && ins.op_kind(0) == OpKind::Register) || frame_setup {
                         continue;
                     }
                     let v = self.read_op(&mut st, ins, 0);
                     if self.word == 4 {
                         st.pending.push(v);
+                    } else if st.sp < 0 && st.sp + self.word <= 0 {
+                        let slot = self.frame_slot(st.sp, self.word as u8, st.bp);
+                        st.frame_stores.retain(|(start, width, _)| *start >= st.sp + self.word
+                            || *start + i64::from(*width) <= st.sp);
+                        self.store(&mut st, addr, slot.clone(), v, self.word as u8);
+                        st.frame_stores.push((st.sp, self.word as u8, slot));
                     } else {
                         st.stmts.push((addr, Stmt::Expr(Ex::Call(Box::new(var("push")), vec![v]))));
                     }
                 }
                 Mnemonic::Pop => {
+                    let stored = st.frame_stores.iter().rev().find(|(start, width, _)| *start == st.sp && i64::from(*width) == self.word)
+                        .map(|(_, _, slot)| slot.clone());
+                    st.frame_stores.retain(|(start, _, _)| *start != st.sp);
                     st.sp += self.word;
-                    if in_epi {
-                        continue;
-                    }
-                    let v = if self.word == 4 && !st.pending.is_empty() { st.pending.pop().unwrap() } else { Ex::Call(Box::new(var("pop")), vec![]) };
+                    if in_epi { continue; }
+                    let v = if self.word == 4 && !st.pending.is_empty() { st.pending.pop().unwrap() }
+                        else if let Some(value) = stored { value }
+                        else { Ex::Call(Box::new(var("pop")), vec![]) };
                     self.write_op(&mut st, ins, 0, v);
                 }
                 Mnemonic::Leave => {
@@ -3976,6 +9781,14 @@ impl<'a> Dc<'a> {
                 }
                 Mnemonic::Mov if ins.op_kind(0) == OpKind::Register && ins.op0_register().full_register() == Register::RBP && ins.op_kind(1) == OpKind::Register && ins.op1_register().full_register() == Register::RSP && self.fp => {
                     st.bp = Some(st.sp);
+                }
+                Mnemonic::Lea if ins.op_kind(0) == OpKind::Register
+                    && ins.op0_register().full_register() == Register::RBP
+                    && ins.memory_base().full_register() == Register::RSP
+                    && ins.memory_index() == Register::None && self.fp => {
+                    let displacement = if self.word == 4 { ins.memory_displacement64() as u32 as i32 as i64 }
+                        else { ins.memory_displacement64() as i64 };
+                    st.bp = st.sp.checked_add(displacement);
                 }
                 Mnemonic::Sub | Mnemonic::Add if ins.op_kind(0) == OpKind::Register && ins.op0_register().full_register() == Register::RSP => {
                     if ins.op_kind(1) != OpKind::Register {
@@ -4012,13 +9825,85 @@ impl<'a> Dc<'a> {
                     };
                     self.write_op(&mut st, ins, 0, r);
                 }
+                Mnemonic::Vmovaps | Mnemonic::Vmovups | Mnemonic::Vmovapd | Mnemonic::Vmovupd
+                | Mnemonic::Vmovdqa32 | Mnemonic::Vmovdqa64 | Mnemonic::Vmovdqu8
+                | Mnemonic::Vmovdqu16 | Mnemonic::Vmovdqu32 | Mnemonic::Vmovdqu64
+                if ins.has_op_mask() && ins.op_count() == 2 => {
+                    let bits = x86_masked_packed_lane(m).unwrap();
+                    if ins.op_kind(0) == OpKind::Memory {
+                        // Freeze earlier reads before the conditional store.
+                        self.freeze(&mut st, addr, true, None);
+                        let (address, _) = self.mem_operand(&mut st, ins, (ins.memory_size().size() as u8).max(1));
+                        let mask = self.rd_reg(&mut st, ins.op_mask());
+                        let value = self.read_op(&mut st, ins, 1);
+                        st.stmts.push((addr, Stmt::Expr(Ex::Call(
+                            Box::new(var(&format!("__x86_mask_store{bits}"))), vec![mask, address, value]))));
+                    } else {
+                        let value = self.read_op(&mut st, ins, 1);
+                        self.write_op(&mut st, ins, 0, value);
+                    }
+                }
+                Mnemonic::Vmovdqa32 | Mnemonic::Vmovdqa64 | Mnemonic::Vmovdqu8
+                | Mnemonic::Vmovdqu16 | Mnemonic::Vmovdqu32 | Mnemonic::Vmovdqu64
+                if ins.op_count() == 2 => {
+                    let value = self.read_op(&mut st, ins, 1);
+                    self.write_op(&mut st, ins, 0, value);
+                }
+                Mnemonic::Unpcklps if ins.op_count() == 2 => {
+                    let left = self.read_op(&mut st, ins, 0);
+                    let right = self.read_op(&mut st, ins, 1);
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("__x86_unpacklo_ps")), vec![left, right]));
+                }
+                Mnemonic::Movshdup if ins.op_count() == 2 => {
+                    let value = self.read_op(&mut st, ins, 1);
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("__x86_shufps")),
+                        vec![value.clone(), value, Ex::Num(0xf5)]));
+                }
+                Mnemonic::Movlpd | Mnemonic::Movlps if ins.op_count() == 2 => {
+                    let value = self.read_op(&mut st, ins, 1);
+                    let value = if ins.op_kind(0) == OpKind::Register {
+                        Ex::Call(Box::new(var("__x86_zero_extend_u64")), vec![value])
+                    } else { value };
+                    self.write_op(&mut st, ins, 0, value);
+                }
+                Mnemonic::Shufps if ins.op_count() == 3 => {
+                    let left = self.read_op(&mut st, ins, 0);
+                    let right = self.read_op(&mut st, ins, 1);
+                    let control = Ex::Num(i64::from(ins.immediate(2) as u8));
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("__x86_shufps")), vec![left, right, control]));
+                }
+                Mnemonic::Pinsrd if ins.op_count() == 3 => {
+                    let destination = self.read_op(&mut st, ins, 0);
+                    let source = self.read_op(&mut st, ins, 1);
+                    let lane = ins.immediate(2) as u8 & 3;
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("__x86_insert_u32")),
+                        vec![destination, source, Ex::Num(i64::from(lane))]));
+                }
+                Mnemonic::Insertps if ins.op_count() == 3 => {
+                    let destination = self.read_op(&mut st, ins, 0);
+                    let source = self.read_op(&mut st, ins, 1);
+                    let mut control = ins.immediate(2) as u8;
+                    if ins.op_kind(1) == OpKind::Memory { control &= 0x3f; }
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("__x86_insertps")),
+                        vec![destination, source, Ex::Num(i64::from(control))]));
+                }
                 Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movapd | Mnemonic::Movupd | Mnemonic::Movdqa
                 | Mnemonic::Movdqu | Mnemonic::Movq | Mnemonic::Movd | Mnemonic::Movss | Mnemonic::Movsd | Mnemonic::Vmovss | Mnemonic::Vmovsd
                 | Mnemonic::Vmovaps | Mnemonic::Vmovups | Mnemonic::Vmovapd | Mnemonic::Vmovupd | Mnemonic::Vmovdqa | Mnemonic::Vmovdqu => {
                     if m == Mnemonic::Movsd && ins.op_count() == 0 {
                         continue;
                     }
-                    let v = self.read_op(&mut st, ins, 1);
+                    let mut v = self.read_op(&mut st, ins, 1);
+                    if matches!(m, Mnemonic::Movd | Mnemonic::Movq) {
+                        let dst_vector = ins.op_kind(0) == OpKind::Register && ins.op0_register().is_xmm();
+                        let src_vector = ins.op_kind(1) == OpKind::Register && ins.op1_register().is_xmm();
+                        let bits = if m == Mnemonic::Movd { 32 } else { 64 };
+                        if src_vector && !dst_vector {
+                            v = Ex::Call(Box::new(var(&format!("__x86_extract_u{bits}"))), vec![v]);
+                        } else if dst_vector {
+                            v = Ex::Call(Box::new(var(&format!("__x86_zero_extend_u{bits}"))), vec![v]);
+                        }
+                    }
                     self.write_op(&mut st, ins, 0, v);
                 }
                 Mnemonic::Movsx | Mnemonic::Movsxd => {
@@ -4035,13 +9920,78 @@ impl<'a> Dc<'a> {
                     };
                     self.write_op(&mut st, ins, 0, Ex::Cast(t, Box::new(v)));
                 }
+                Mnemonic::Cpuid => {
+                    // CPUID reads EAX and ECX and writes four 32-bit outputs.
+                    // Capture the query once before changing any of its inputs.
+                    let leaf = Ex::Cast("uint32_t", Box::new(self.rd_reg(&mut st, Register::EAX)));
+                    let subleaf = Ex::Cast("uint32_t", Box::new(self.rd_reg(&mut st, Register::ECX)));
+                    self.tmp += 1;
+                    let temp = format!("v{}", self.tmp);
+                    self.aggregate_temp_types.insert(temp.clone(), "struct __x86_cpuid_result".into());
+                    st.stmts.push((addr, Stmt::Assign(var(&temp),
+                        Ex::Call(Box::new(var("__x86_cpuid")), vec![leaf, subleaf]))));
+                    for (register, field) in [(Register::EAX, "eax"), (Register::EBX, "ebx"),
+                        (Register::ECX, "ecx"), (Register::EDX, "edx")] {
+                        let value = Ex::Cast("uint32_t", Box::new(Ex::Member(Box::new(var(&temp)), field.into())));
+                        self.wr_reg(&mut st, register, value, addr);
+                    }
+                }
+                Mnemonic::Rdtsc | Mnemonic::Rdtscp => {
+                    // The timestamp is sampled once. RDTSCP additionally writes
+                    // IA32_TSC_AUX to ECX.
+                    self.tmp += 1;
+                    let temp = format!("v{}", self.tmp);
+                    self.aggregate_temp_types.insert(temp.clone(), "struct __x86_timestamp_result".into());
+                    let helper = if m == Mnemonic::Rdtscp { "__x86_rdtscp" } else { "__x86_rdtsc" };
+                    st.stmts.push((addr, Stmt::Assign(var(&temp),
+                        Ex::Call(Box::new(var(helper)), vec![]))));
+                    let mut outputs = vec![(Register::EAX, "lo"), (Register::EDX, "hi")];
+                    if m == Mnemonic::Rdtscp {
+                        outputs.push((Register::ECX, "aux"));
+                    }
+                    for (register, field) in outputs {
+                        let value = Ex::Cast("uint32_t", Box::new(Ex::Member(Box::new(var(&temp)), field.into())));
+                        self.wr_reg(&mut st, register, value, addr);
+                    }
+                }
+                Mnemonic::Cbw => {
+                    let v = self.rd_reg(&mut st, Register::AL);
+                    let signed = Ex::Cast("int16_t", Box::new(Ex::Cast("int8_t", Box::new(v))));
+                    self.wr_reg(&mut st, Register::AX, signed, addr);
+                }
+                Mnemonic::Cwde => {
+                    let v = self.rd_reg(&mut st, Register::AX);
+                    let signed = Ex::Cast("int32_t", Box::new(Ex::Cast("int16_t", Box::new(v))));
+                    self.wr_reg(&mut st, Register::EAX, Ex::Cast("uint32_t", Box::new(signed)), addr);
+                }
                 Mnemonic::Cdqe => {
                     let v = self.rd_reg(&mut st, Register::EAX);
                     self.wr_reg(&mut st, Register::RAX, Ex::Cast("int32_t", Box::new(v)), addr);
                 }
                 Mnemonic::Cdq | Mnemonic::Cqo | Mnemonic::Cwd => {
-                    let value = self.rd_reg(&mut st, Register::RAX);
-                    self.wr_reg(&mut st, Register::RDX, Ex::Call(Box::new(var("__sign_extend_high")), vec![value]), addr);
+                    let (low, high) = match m {
+                        Mnemonic::Cdq => (Register::EAX, Register::EDX),
+                        Mnemonic::Cwd => (Register::AX, Register::DX),
+                        _ => (Register::RAX, Register::RDX),
+                    };
+                    let value = self.rd_reg(&mut st, low);
+                    self.wr_reg(&mut st, high, Ex::Call(Box::new(var("__sign_extend_high")), vec![value]), addr);
+                }
+                _ if x86_scalar_fma(m).is_some() && ins.op_count() >= 3
+                    && ins.rounding_control() == iced_x86::RoundingControl::None => {
+                    let (order, negative_product, subtract, ty) = x86_scalar_fma(m).unwrap();
+                    let dst = self.read_op(&mut st, ins, 0);
+                    let src = self.read_op(&mut st, ins, 1);
+                    let last = self.read_op(&mut st, ins, 2);
+                    let (a, b, c) = match order {
+                        132 => (dst, last, src),
+                        213 => (src, dst, last),
+                        _ => (src, last, dst),
+                    };
+                    let a = if negative_product { un("-", a) } else { a };
+                    let c = if subtract { un("-", c) } else { c };
+                    let name = if ty == "float" { "fmaf" } else { "fma" };
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(name)), vec![a, b, c]));
                 }
                 Mnemonic::Vfmadd132ps | Mnemonic::Vfmadd132pd | Mnemonic::Vfmadd132ss | Mnemonic::Vfmadd132sd
                 | Mnemonic::Vfmadd213ps | Mnemonic::Vfmadd213pd | Mnemonic::Vfmadd213ss | Mnemonic::Vfmadd213sd
@@ -4056,7 +10006,10 @@ impl<'a> Dc<'a> {
                 | Mnemonic::Vfnmsub213ps | Mnemonic::Vfnmsub213pd | Mnemonic::Vfnmsub213ss | Mnemonic::Vfnmsub213sd
                 | Mnemonic::Vfnmsub231ps | Mnemonic::Vfnmsub231pd | Mnemonic::Vfnmsub231ss | Mnemonic::Vfnmsub231sd
                 if ins.op_count() >= 3 => {
-                    let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
+                    // FMA3 also reads the destination. Preserve it in the
+                    // opaque vector or masked form.
+                    let args = (0..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
+                    self.opaque_operations.insert(addr, format!("{m:?}").to_lowercase());
                     self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(&format!("__{:?}", m))), args));
                 }
                 Mnemonic::Vblendvps | Mnemonic::Vblendvpd | Mnemonic::Vpermilps | Mnemonic::Vpermilpd
@@ -4074,7 +10027,10 @@ impl<'a> Dc<'a> {
                 | Mnemonic::Vpor | Mnemonic::Vpord | Mnemonic::Vporq | Mnemonic::Vpxor | Mnemonic::Vpxord | Mnemonic::Vpxorq
                 | Mnemonic::Vpmulld | Mnemonic::Vpmullq
                 if ins.op_count() >= 2 => {
-                    let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
+                    // Legacy packed arithmetic reads its destination as the
+                    // first source. VEX forms have explicit source operands.
+                    let first = if ins.op_count() == 2 { 0 } else { 1 };
+                    let args = (first..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
                     self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(&format!("__{:?}", m))), args));
                 }
                 Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd | Mnemonic::Pcmpeqq
@@ -4083,7 +10039,8 @@ impl<'a> Dc<'a> {
                 | Mnemonic::Vpcmpgtb | Mnemonic::Vpcmpgtw | Mnemonic::Vpcmpgtd | Mnemonic::Vpcmpgtq
                 | Mnemonic::Vcmpps | Mnemonic::Vcmppd | Mnemonic::Vcmpss | Mnemonic::Vcmpsd
                 if ins.op_count() >= 2 => {
-                    let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
+                    let first = if ins.op_count() == 2 { 0 } else { 1 };
+                    let args = (first..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
                     self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(&format!("__{:?}", m))), args));
                 }
                 Mnemonic::Vpermd | Mnemonic::Vpermq | Mnemonic::Vpermps | Mnemonic::Vpermpd
@@ -4125,8 +10082,14 @@ impl<'a> Dc<'a> {
                     let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
                     self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(&format!("__{:?}", m))), args));
                 }
+                Mnemonic::Kmovb | Mnemonic::Kmovw | Mnemonic::Kmovd | Mnemonic::Kmovq
+                if ins.op_count() == 2 => {
+                    let ty = match m { Mnemonic::Kmovb => "uint8_t", Mnemonic::Kmovw => "uint16_t",
+                        Mnemonic::Kmovd => "uint32_t", _ => "uint64_t" };
+                    let value = self.read_op(&mut st, ins, 1);
+                    self.write_op(&mut st, ins, 0, Ex::Cast(ty, Box::new(value)));
+                }
                 Mnemonic::Kandb | Mnemonic::Kandd | Mnemonic::Kandnb | Mnemonic::Kandnd | Mnemonic::Kandnq | Mnemonic::Kandnw | Mnemonic::Kandq | Mnemonic::Kandw
-                | Mnemonic::Kmovb | Mnemonic::Kmovd | Mnemonic::Kmovq | Mnemonic::Kmovw
                 | Mnemonic::Knotb | Mnemonic::Knotd | Mnemonic::Knotq | Mnemonic::Knotw
                 | Mnemonic::Korb | Mnemonic::Kord | Mnemonic::Korq | Mnemonic::Korw
                 | Mnemonic::Kshiftlb | Mnemonic::Kshiftld | Mnemonic::Kshiftlq | Mnemonic::Kshiftlw
@@ -4172,11 +10135,12 @@ impl<'a> Dc<'a> {
                         Mnemonic::Vaddss | Mnemonic::Vaddsd | Mnemonic::Vaddps | Mnemonic::Vaddpd => bin("+", a, b),
                         Mnemonic::Vsubss | Mnemonic::Vsubsd | Mnemonic::Vsubps | Mnemonic::Vsubpd => bin("-", a, b),
                         Mnemonic::Vmulss | Mnemonic::Vmulsd | Mnemonic::Vmulps | Mnemonic::Vmulpd => bin("*", a, b),
-                        Mnemonic::Vminss | Mnemonic::Vminsd | Mnemonic::Vminps | Mnemonic::Vminpd => Ex::Call(Box::new(var("fmin")), vec![a, b]),
-                        Mnemonic::Vmaxss | Mnemonic::Vmaxsd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd => Ex::Call(Box::new(var("fmax")), vec![a, b]),
+                        Mnemonic::Vminss | Mnemonic::Vminsd => tern(bin("<", a.clone(), b.clone()), a, b),
+                        Mnemonic::Vmaxss | Mnemonic::Vmaxsd => tern(bin(">", a.clone(), b.clone()), a, b),
+                        Mnemonic::Vminps | Mnemonic::Vminpd => Ex::Call(Box::new(var(&format!("__{:?}", m))), vec![a, b]),
+                        Mnemonic::Vmaxps | Mnemonic::Vmaxpd => Ex::Call(Box::new(var(&format!("__{:?}", m))), vec![a, b]),
                         _ => bin("/", a, b),
                     };
-                    st.flags = Flags::Op(r.clone());
                     self.write_op(&mut st, ins, 0, r);
                 }
                 Mnemonic::Xchg => {
@@ -4184,6 +10148,91 @@ impl<'a> Dc<'a> {
                     let b = self.read_op(&mut st, ins, 1);
                     self.write_op(&mut st, ins, 0, b);
                     self.write_op(&mut st, ins, 1, a);
+                }
+                Mnemonic::Xadd if ins.op_count() >= 2 => {
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    let ty = match width { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                    let pointer_ty = match width { 1 => "uint8_t *", 2 => "uint16_t *", 4 => "uint32_t *", _ => "uint64_t *" };
+                    let source = self.read_op(&mut st, ins, 1);
+                    self.tmp += 1;
+                    let source_name = format!("t{}", self.tmp);
+                    st.stmts.push((addr, Stmt::Assign(var(&source_name), source)));
+                    let source = var(&source_name);
+                    let old = if ins.op_kind(0) == OpKind::Memory && ins.has_lock_prefix() {
+                        let (address, _) = self.mem_operand(&mut st, ins, width as u8);
+                        Ex::Call(Box::new(var("__atomic_fetch_add")), vec![
+                            Ex::Cast(pointer_ty, Box::new(address)), source.clone(), Ex::Num(5)])
+                    } else { self.read_op(&mut st, ins, 0) };
+                    self.tmp += 1;
+                    let old_name = format!("t{}", self.tmp);
+                    st.stmts.push((addr, Stmt::Assign(var(&old_name), old)));
+                    let old = var(&old_name);
+                    let sum = Ex::Cast(ty, Box::new(bin("+", old.clone(), source.clone())));
+                    if ins.op_kind(0) == OpKind::Memory {
+                        if !ins.has_lock_prefix() { self.write_op(&mut st, ins, 0, sum.clone()); }
+                        self.write_op(&mut st, ins, 1, old.clone());
+                    } else {
+                        // The destination wins when both register operands alias.
+                        self.write_op(&mut st, ins, 1, old.clone());
+                        self.write_op(&mut st, ins, 0, sum.clone());
+                    }
+                    st.flags = Flags::X86Arithmetic { left: old, right: source, result: sum,
+                        carry: None, width, subtract: false };
+                }
+                Mnemonic::Cmpxchg if ins.op_count() >= 2 => {
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    let (accumulator, ty, pointer_ty) = match width {
+                        1 => (Register::AL, "uint8_t", "uint8_t *"),
+                        2 => (Register::AX, "uint16_t", "uint16_t *"),
+                        4 => (Register::EAX, "uint32_t", "uint32_t *"),
+                        _ => (Register::RAX, "uint64_t", "uint64_t *"),
+                    };
+                    let original = self.rd_reg(&mut st, accumulator);
+                    self.tmp += 1;
+                    let original_name = format!("t{}", self.tmp);
+                    st.stmts.push((addr, Stmt::Assign(var(&original_name), original)));
+                    let original = var(&original_name);
+                    let source = self.read_op(&mut st, ins, 1);
+                    self.tmp += 1;
+                    let source_name = format!("t{}", self.tmp);
+                    st.stmts.push((addr, Stmt::Assign(var(&source_name), source)));
+                    let source = var(&source_name);
+                    let observed = if ins.op_kind(0) == OpKind::Memory && ins.has_lock_prefix() {
+                        // The expected argument is updated with the observed
+                        // value on failure and remains unchanged on success.
+                        self.tmp += 1;
+                        let expected_name = format!("t{}", self.tmp);
+                        let expected = var(&expected_name);
+                        st.stmts.push((addr, Stmt::Assign(expected.clone(), Ex::Cast(ty, Box::new(original.clone())))));
+                        let (address, _) = self.mem_operand(&mut st, ins, width as u8);
+                        let exchange = Ex::Call(Box::new(var("__atomic_compare_exchange_n")), vec![
+                            Ex::Cast(pointer_ty, Box::new(address)),
+                            Ex::Un("&", Box::new(expected.clone())), source,
+                            Ex::Num(0), Ex::Num(5), Ex::Num(5)]);
+                        st.stmts.push((addr, Stmt::Expr(exchange)));
+                        self.wr_reg(&mut st, accumulator, expected.clone(), addr);
+                        expected
+                    } else {
+                        let destination = self.read_op(&mut st, ins, 0);
+                        self.tmp += 1;
+                        let dest_name = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&dest_name), destination)));
+                        let destination = var(&dest_name);
+                        let equal = bin("==", original.clone(), destination.clone());
+                        if ins.op_kind(0) == OpKind::Memory {
+                            // Resolve the destination before changing the
+                            // accumulator, which may be part of its address.
+                            self.write_op(&mut st, ins, 0, tern(equal.clone(), source, destination.clone()));
+                            self.wr_reg(&mut st, accumulator, tern(equal, original.clone(), destination.clone()), addr);
+                        } else {
+                        self.wr_reg(&mut st, accumulator, tern(equal.clone(), original.clone(), destination.clone()), addr);
+                        self.write_op(&mut st, ins, 0, tern(equal, source, destination.clone()));
+                        }
+                        destination
+                    };
+                    st.flags = Flags::IntegerSub { left: original, right: observed, width };
                 }
                 Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr
                 | Mnemonic::Sar | Mnemonic::Addss | Mnemonic::Addsd | Mnemonic::Subss | Mnemonic::Subsd | Mnemonic::Mulss | Mnemonic::Mulsd
@@ -4194,34 +10243,136 @@ impl<'a> Dc<'a> {
                 | Mnemonic::Vminss | Mnemonic::Vminsd | Mnemonic::Vminps | Mnemonic::Vminpd | Mnemonic::Vmaxss | Mnemonic::Vmaxsd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd
                 | Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Andps | Mnemonic::Andpd
                 | Mnemonic::Orps | Mnemonic::Paddd | Mnemonic::Paddq | Mnemonic::Psubd | Mnemonic::Adc | Mnemonic::Sbb if ins.op_count() >= 2 => {
-                    let a = self.read_op(&mut st, ins, 0);
+                    let mut a = self.read_op(&mut st, ins, 0);
+                    if ins.op_kind(0) == OpKind::Memory && matches!(m, Mnemonic::Add | Mnemonic::Adc | Mnemonic::Sbb
+                        | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Shl | Mnemonic::Sal
+                        | Mnemonic::Shr | Mnemonic::Sar) {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), a)));
+                        a = var(&saved);
+                    }
                     let b = self.read_op(&mut st, ins, 1);
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    let carry = if matches!(m, Mnemonic::Adc | Mnemonic::Sbb) {
+                        let input = if matches!(st.flags, Flags::None) { Ex::Raw("CF".into()) }
+                            else { cc_expr(ConditionCode::b, &st.flags) };
+                        if ex_size(&input) > 16 {
+                            self.tmp += 1;
+                            let saved = format!("t{}", self.tmp);
+                            st.stmts.push((addr, Stmt::Assign(var(&saved), input)));
+                            Some(var(&saved))
+                        } else { Some(input) }
+                    } else { None };
+                    let flag_left = a.clone();
+                    let flag_right = b.clone();
+                    let unsigned = match width { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                    let arithmetic = |op, left: Ex, right: Ex| {
+                        let left = Ex::Cast(unsigned, Box::new(left));
+                        let right = Ex::Cast(unsigned, Box::new(right));
+                        let result = bin(op, bin(op, left, right), carry.clone().unwrap_or(Ex::Num(0)));
+                        Ex::Cast(unsigned, Box::new(result))
+                    };
                     let same = ins.op_kind(0) == OpKind::Register && ins.op_kind(1) == OpKind::Register && ins.op0_register() == ins.op1_register();
                     let r = match m {
                         Mnemonic::Xor | Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd if same => Ex::Num(0),
                         Mnemonic::Add | Mnemonic::Addss | Mnemonic::Addsd | Mnemonic::Addps | Mnemonic::Addpd | Mnemonic::Vaddps | Mnemonic::Vaddpd | Mnemonic::Paddd | Mnemonic::Paddq => bin("+", a.clone(), b),
-                        Mnemonic::Adc => bin("+", bin("+", a.clone(), b), Ex::Raw("CF".into())),
+                        Mnemonic::Adc => arithmetic("+", a.clone(), b),
                         Mnemonic::Sub | Mnemonic::Subss | Mnemonic::Subsd | Mnemonic::Subps | Mnemonic::Subpd | Mnemonic::Vsubps | Mnemonic::Vsubpd | Mnemonic::Psubd => bin("-", a.clone(), b),
-                        Mnemonic::Sbb => bin("-", bin("-", a.clone(), b), Ex::Raw("CF".into())),
+                        Mnemonic::Sbb => arithmetic("-", a.clone(), b),
                         Mnemonic::And | Mnemonic::Andps | Mnemonic::Andpd => bin("&", a.clone(), b),
                         Mnemonic::Or | Mnemonic::Orps => bin("|", a.clone(), b),
                         Mnemonic::Xor | Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd => bin("^", a.clone(), b),
-                        Mnemonic::Shl | Mnemonic::Sal => bin("<<", a.clone(), b),
-                        Mnemonic::Shr => bin(">>>", a.clone(), b),
-                        Mnemonic::Sar => bin(">>", a.clone(), b),
+                        Mnemonic::Shl | Mnemonic::Sal => {
+                            let width = if ins.op_kind(0) == OpKind::Register {
+                                ins.op0_register().size()
+                            } else { ins.memory_size().size() };
+                            x86_left_shift(a.clone(), b, width)
+                        }
+                        Mnemonic::Shr | Mnemonic::Sar => {
+                            let width = if ins.op_kind(0) == OpKind::Register {
+                                ins.op0_register().size()
+                            } else {
+                                ins.memory_size().size()
+                            };
+                            x86_right_shift(a.clone(), b, width, m == Mnemonic::Sar)
+                        }
                         Mnemonic::Mulss | Mnemonic::Mulsd | Mnemonic::Mulps | Mnemonic::Mulpd | Mnemonic::Vmulps | Mnemonic::Vmulpd => bin("*", a.clone(), b),
-                        Mnemonic::Minss | Mnemonic::Minsd | Mnemonic::Minps | Mnemonic::Minpd | Mnemonic::Vminss | Mnemonic::Vminsd | Mnemonic::Vminps | Mnemonic::Vminpd => Ex::Call(Box::new(var("fmin")), vec![a.clone(), b]),
-                        Mnemonic::Maxss | Mnemonic::Maxsd | Mnemonic::Maxps | Mnemonic::Maxpd | Mnemonic::Vmaxss | Mnemonic::Vmaxsd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd => Ex::Call(Box::new(var("fmax")), vec![a.clone(), b]),
+                        Mnemonic::Minss | Mnemonic::Minsd | Mnemonic::Vminss | Mnemonic::Vminsd => tern(bin("<", a.clone(), b.clone()), a.clone(), b),
+                        Mnemonic::Maxss | Mnemonic::Maxsd | Mnemonic::Vmaxss | Mnemonic::Vmaxsd => tern(bin(">", a.clone(), b.clone()), a.clone(), b),
+                        Mnemonic::Minps | Mnemonic::Minpd | Mnemonic::Vminps | Mnemonic::Vminpd => Ex::Call(Box::new(var(&format!("__{:?}", m))), vec![a.clone(), b]),
+                        Mnemonic::Maxps | Mnemonic::Maxpd | Mnemonic::Vmaxps | Mnemonic::Vmaxpd => Ex::Call(Box::new(var(&format!("__{:?}", m))), vec![a.clone(), b]),
                         _ => bin("/", a.clone(), b),
                     };
-                    st.flags = match m {
-                        Mnemonic::Sub => Flags::Cmp(a, self.read_op(&mut st, ins, 1)),
-                        _ => Flags::Op(r.clone()),
-                    };
+                    // Scalar and packed SIMD arithmetic leaves RFLAGS intact.
+                    if matches!(m, Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or
+                        | Mnemonic::Xor | Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr
+                        | Mnemonic::Sar | Mnemonic::Adc | Mnemonic::Sbb)
+                    {
+                        st.flags = match m {
+                            Mnemonic::Sub => Flags::IntegerSub {
+                                left: a,
+                                right: self.read_op(&mut st, ins, 1),
+                                width: if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() } else { ins.memory_size().size() },
+                            },
+                            Mnemonic::Add | Mnemonic::Adc | Mnemonic::Sbb => Flags::X86Arithmetic {
+                                left: flag_left, right: flag_right, result: r.clone(), carry,
+                                width, subtract: m == Mnemonic::Sbb,
+                            },
+                            Mnemonic::And | Mnemonic::Or | Mnemonic::Xor => Flags::X86Logic { result: r.clone(), width },
+                            Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {
+                                let bits = (width * 8) as i64;
+                                let count = bin("&", flag_right, Ex::Num(if width == 8 { 63 } else { 31 }));
+                                let left = matches!(m, Mnemonic::Shl | Mnemonic::Sal);
+                                let signed = m == Mnemonic::Sar;
+                                let ty = match width { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                                let original = Ex::Cast(ty, Box::new(a));
+                                let offset = if left { bin("-", Ex::Num(bits), count.clone()) }
+                                    else { bin("-", count.clone(), Ex::Num(1)) };
+                                // Guard the shift for narrow operands when the
+                                // masked count exceeds their width.
+                                let shifted = if signed {
+                                    x86_right_shift(original.clone(), offset, width, true)
+                                } else {
+                                    bin(">>", Ex::Cast(if width == 8 { "uint64_t" } else { "uint32_t" },
+                                        Box::new(original.clone())), offset)
+                                };
+                                let carry = if signed { bin("&", shifted, Ex::Num(1)) } else {
+                                    tern(bin("<=", count.clone(), Ex::Num(bits)),
+                                        bin("&", shifted, Ex::Num(1)), Ex::Num(0))
+                                };
+                                let msb = |v| bin("&", bin(">>", v, Ex::Num(bits - 1)), Ex::Num(1));
+                                let of = if left { bin("^", msb(Ex::Cast(ty, Box::new(r.clone()))), carry.clone()) }
+                                    else if signed { Ex::Num(0) } else { msb(original) };
+                                let overflow = match &count {
+                                    Ex::Num(1) => Some(of),
+                                    Ex::Num(_) => None,
+                                    _ => Some(tern(bin("==", count.clone(), Ex::Num(1)), of,
+                                        Ex::Raw("/* undefined OF */ 0".into()))),
+                                };
+                                let shifted_flags = Flags::X86RotateCarry { carry, overflow,
+                                    previous: Box::new(Flags::X86Logic { result: r.clone(), width }) };
+                                // A zero count leaves every flag unchanged.
+                                Flags::ConditionalFlags { condition: bin("==", count, Ex::Num(0)),
+                                    current: Box::new(st.flags.clone()), previous: Box::new(shifted_flags) }
+                            }
+                            _ => Flags::Op(r.clone()),
+                        };
+                    }
                     self.write_op(&mut st, ins, 0, r);
                 }
                 Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Neg | Mnemonic::Not => {
-                    let a = self.read_op(&mut st, ins, 0);
+                    let mut a = self.read_op(&mut st, ins, 0);
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    if ins.op_kind(0) == OpKind::Memory && matches!(m, Mnemonic::Inc | Mnemonic::Dec) {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), a)));
+                        a = var(&saved);
+                    }
+                    let left = a.clone();
                     let r = match m {
                         Mnemonic::Inc => bin("+", a, Ex::Num(1)),
                         Mnemonic::Dec => bin("-", a, Ex::Num(1)),
@@ -4231,8 +10382,22 @@ impl<'a> Dc<'a> {
                         }
                         _ => un("~", a),
                     };
-                    if m != Mnemonic::Neg && m != Mnemonic::Not {
-                        st.flags = Flags::Op(r.clone());
+                    if matches!(m, Mnemonic::Inc | Mnemonic::Dec) {
+                        let carry = if matches!(st.flags, Flags::None) { Ex::Raw("CF".into()) }
+                            else { cc_expr(ConditionCode::b, &st.flags) };
+                        let carry = if ex_size(&carry) > 16 {
+                            self.tmp += 1;
+                            let saved = format!("t{}", self.tmp);
+                            st.stmts.push((addr, Stmt::Assign(var(&saved), carry)));
+                            var(&saved)
+                        } else { carry };
+                        st.flags = Flags::X86IncDec {
+                            arithmetic: Box::new(Flags::X86Arithmetic {
+                                left, right: Ex::Num(1), result: r.clone(), carry: None,
+                                width, subtract: m == Mnemonic::Dec,
+                            }),
+                            carry,
+                        };
                     }
                     self.write_op(&mut st, ins, 0, r);
                 }
@@ -4242,142 +10407,527 @@ impl<'a> Dc<'a> {
                     } else {
                         (self.read_op(&mut st, ins, 0), self.read_op(&mut st, ins, 1))
                     };
-                    let r = bin("*", a, b);
-                    st.flags = Flags::Op(r.clone());
+                    let width = ins.op0_register().size();
+                    let (signed_word, unsigned_word, wide) = match width {
+                        2 => ("int16_t", "uint16_t", "int32_t"),
+                        4 => ("int32_t", "uint32_t", "int64_t"),
+                        _ => ("int64_t", "uint64_t", "__int128"),
+                    };
+                    let extend = |v| Ex::Cast(wide, Box::new(Ex::Cast(signed_word, Box::new(v))));
+                    let product = bin("*", extend(a), extend(b));
+                    let truncated = Ex::Cast(wide, Box::new(Ex::Cast(signed_word, Box::new(product.clone()))));
+                    st.flags = Flags::X86Multiply { overflow: bin("!=", product.clone(), truncated) };
+                    let r = Ex::Cast(unsigned_word, Box::new(product));
                     self.write_op(&mut st, ins, 0, r);
                 }
                 Mnemonic::Imul | Mnemonic::Mul => {
-                    let a = self.rd_reg(&mut st, Register::RAX);
+                    let width = if ins.op_kind(0) == OpKind::Register {
+                        ins.op0_register().size()
+                    } else { ins.memory_size().size() };
+                    let (low, high, signed_word, unsigned_word, signed_wide, unsigned_wide) = match width {
+                        1 => (Register::AL, Register::AH, "int8_t", "uint8_t", "int16_t", "uint16_t"),
+                        2 => (Register::AX, Register::DX, "int16_t", "uint16_t", "int32_t", "uint32_t"),
+                        4 => (Register::EAX, Register::EDX, "int32_t", "uint32_t", "int64_t", "uint64_t"),
+                        _ => (Register::RAX, Register::RDX, "int64_t", "uint64_t", "__int128", "unsigned __int128"),
+                    };
+                    let signed = m == Mnemonic::Imul;
+                    let word = if signed { signed_word } else { unsigned_word };
+                    let wide = if signed { signed_wide } else { unsigned_wide };
+                    let a = self.rd_reg(&mut st, low);
                     let b = self.read_op(&mut st, ins, 0);
-                    self.wr_reg(&mut st, Register::RDX, Ex::Call(Box::new(var("__mulhi")), vec![a.clone(), b.clone()]), addr);
-                    self.wr_reg(&mut st, Register::RAX, bin("*", a, b), addr);
+                    let extend = |v| Ex::Cast(wide, Box::new(Ex::Cast(word, Box::new(v))));
+                    let product = bin("*", extend(a), extend(b));
+                    let overflow = if signed {
+                        let truncated = Ex::Cast(wide, Box::new(Ex::Cast(signed_word, Box::new(product.clone()))));
+                        bin("!=", product.clone(), truncated)
+                    } else {
+                        let high_part = bin(">>", product.clone(), Ex::Num((width * 8) as i64));
+                        bin("!=", high_part, Ex::Num(0))
+                    };
+                    st.flags = Flags::X86Multiply { overflow };
+                    if width == 1 {
+                        self.wr_reg(&mut st, Register::AX, Ex::Cast("uint16_t", Box::new(product)), addr);
+                    } else {
+                        let bits = Ex::Cast(unsigned_wide, Box::new(product.clone()));
+                        let high_part = Ex::Cast(unsigned_word, Box::new(bin(">>", bits, Ex::Num((width * 8) as i64))));
+                        self.wr_reg(&mut st, high, high_part, addr);
+                        self.wr_reg(&mut st, low, Ex::Cast(unsigned_word, Box::new(product)), addr);
+                    }
+                }
+                Mnemonic::Rcl | Mnemonic::Rcr if ins.op_count() >= 2 => {
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    let mut value = self.read_op(&mut st, ins, 0);
+                    if ins.op_kind(0) == OpKind::Memory {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), value)));
+                        value = var(&saved);
+                    }
+                    let amount = self.read_op(&mut st, ins, 1);
+                    let carry = if matches!(st.flags, Flags::None) { Ex::Raw("CF".into()) }
+                        else { cc_expr(ConditionCode::b, &st.flags) };
+                    let carry = if ex_size(&carry) > 16 {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), carry)));
+                        var(&saved)
+                    } else { carry };
+                    let bits = (width as u32 * 8).clamp(8, 64);
+                    let (result, next_carry) = rotate_carry(value, amount, carry, bits, m == Mnemonic::Rcl);
+                    let overflow = if ins.op_kind(1) == OpKind::Immediate8 && ins.immediate8() == 1 {
+                        let sign = bin("&", bin(">>", result.clone(), Ex::Num(bits as i64 - 1)), Ex::Num(1));
+                        let other = if m == Mnemonic::Rcl { next_carry.clone() }
+                            else { bin("&", bin(">>", result.clone(), Ex::Num(bits as i64 - 2)), Ex::Num(1)) };
+                        Some(bin("^", sign, other))
+                    } else { None };
+                    let previous = std::mem::replace(&mut st.flags, Flags::None);
+                    st.flags = Flags::X86RotateCarry { carry: next_carry, overflow, previous: Box::new(previous) };
+                    self.write_op(&mut st, ins, 0, result);
                 }
                 Mnemonic::Rol | Mnemonic::Ror if ins.op_count() >= 2 && matches!(ins.op_kind(1), OpKind::Immediate8 | OpKind::Register) => {
                     let value = self.read_op(&mut st, ins, 0);
-                    let bits = (ins.op0_register().size() as u32 * 8).clamp(8, 64);
-                    let shift = if ins.op_kind(1) == OpKind::Immediate8 { Ex::Num((ins.immediate8() as u32 % bits) as i64) } else { self.read_op(&mut st, ins, 1) };
-                    let zero = matches!(shift, Ex::Num(0));
-                    let opposite = if let Ex::Num(n) = &shift { Ex::Num((bits as i64 - *n).rem_euclid(bits as i64)) } else { bin("-", Ex::Num(bits as i64), shift.clone()) };
-                    let r = if zero {
-                        value
-                    } else if m == Mnemonic::Rol {
-                        bin("|", bin("<<", value.clone(), shift), bin(">>>", value, opposite))
+                    let width = if ins.op_kind(0) == OpKind::Register {
+                        ins.op0_register().size()
                     } else {
-                        bin("|", bin(">>>", value.clone(), shift), bin("<<", value, opposite))
+                        ins.memory_size().size()
                     };
+                    let bits = (width as u32 * 8).clamp(8, 64);
+                    let shift = if ins.op_kind(1) == OpKind::Immediate8 { Ex::Num((ins.immediate8() as u32 % bits) as i64) } else { self.read_op(&mut st, ins, 1) };
+                    let r = if matches!(shift, Ex::Num(0)) { value }
+                        else { rotate_bits(value, shift, bits, m == Mnemonic::Rol) };
                     self.write_op(&mut st, ins, 0, r);
                 }
-                Mnemonic::Shld | Mnemonic::Shrd if ins.op_count() >= 3 && matches!(ins.op_kind(2), OpKind::Immediate8 | OpKind::Register) => {
-                    let dst = self.read_op(&mut st, ins, 0);
-                    let src = self.read_op(&mut st, ins, 1);
-                    let bits = (ins.op0_register().size() as u32 * 8).clamp(8, 64);
-                    let shift = if ins.op_kind(2) == OpKind::Immediate8 { Ex::Num((ins.immediate8() as u32 % bits) as i64) } else { self.read_op(&mut st, ins, 2) };
-                    let opposite = if let Ex::Num(n) = &shift { Ex::Num((bits as i64 - *n).rem_euclid(bits as i64)) } else { bin("-", Ex::Num(bits as i64), shift.clone()) };
-                    let r = if ins.mnemonic() == Mnemonic::Shld {
-                        bin("|", bin("<<", dst, shift), bin(">>>", src, opposite))
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+                    if ins.op_count() >= 2 && (ins.op_kind(0) == OpKind::Register
+                        || (ins.op_kind(0) == OpKind::Memory
+                            && matches!(ins.op_kind(1), OpKind::Immediate8 | OpKind::Register))) =>
+                {
+                    let width = if ins.op_kind(0) == OpKind::Register {
+                        ins.op0_register().size()
                     } else {
-                        bin("|", bin(">>>", dst, shift), bin("<<", src, opposite))
+                        ins.memory_size().size()
                     };
+                    let bits = (width * 8).clamp(16, 64);
+                    let (work, result_ty) = match bits {
+                        16 => ("uint32_t", "uint16_t"),
+                        32 => ("uint32_t", "uint32_t"),
+                        _ => ("uint64_t", "uint64_t"),
+                    };
+                    let mut memory_lvalue = None;
+                    let mut value = if ins.op_kind(0) == OpKind::Memory && ins.op_kind(1) == OpKind::Register {
+                        // A register bit index addresses a signed bit string.
+                        // Its high bits select the word, and its low bits select the bit.
+                        let (base, _) = self.mem_operand(&mut st, ins, width as u8);
+                        let index = self.read_op(&mut st, ins, 1);
+                        let signed = match width { 2 => "int16_t", 4 => "int32_t", _ => "int64_t" };
+                        let word_index = bin(">>", Ex::Cast(signed, Box::new(index)),
+                            Ex::Num(bits.trailing_zeros() as i64));
+                        let offset = bin("*", word_index, Ex::Num(width as i64));
+                        let address = bin("+", Ex::Cast("uintptr_t", Box::new(base)), offset);
+                        let lv = Ex::Deref(Box::new(address), width as u8);
+                        memory_lvalue = Some(lv.clone());
+                        lv
+                    } else {
+                        self.read_op(&mut st, ins, 0)
+                    };
+                    if ins.op_kind(0) == OpKind::Memory && m != Mnemonic::Bt {
+                        // CF refers to the value before the memory update.
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), value)));
+                        value = var(&saved);
+                    }
+                    let index = self.read_op(&mut st, ins, 1);
+                    let index = bin("&", index, Ex::Num((bits - 1) as i64));
+                    let unsigned = Ex::Cast(work, Box::new(value));
+                    let bit = bin("&", bin(">>", unsigned.clone(), index.clone()), Ex::Num(1));
+                    let carry = bin("!=", bit, Ex::Num(0));
+                    let mut previous = std::mem::replace(&mut st.flags, Flags::None);
+                    if ins.op_kind(0) == OpKind::Memory && m != Mnemonic::Bt
+                        && !matches!(previous, Flags::None)
+                    {
+                        let zero = cc_expr(ConditionCode::e, &previous);
+                        if has_deref(&zero) {
+                            self.tmp += 1;
+                            let saved = format!("t{}", self.tmp);
+                            st.stmts.push((addr, Stmt::Assign(var(&saved), zero)));
+                            previous = Flags::Cmp(var(&saved), Ex::Num(1));
+                        }
+                    }
+                    st.flags = Flags::X86BitTest { carry, previous: Box::new(previous) };
+                    if m != Mnemonic::Bt {
+                        let one = Ex::Raw(if bits == 64 { "1ULL" } else { "1U" }.into());
+                        let mask = bin("<<", one, index);
+                        let result = match m {
+                            Mnemonic::Bts => bin("|", unsigned, mask),
+                            Mnemonic::Btr => bin("&", unsigned, Ex::Un("~", Box::new(mask))),
+                            _ => bin("^", unsigned, mask),
+                        };
+                        let result = Ex::Cast(result_ty, Box::new(result));
+                        if let Some(lv) = memory_lvalue {
+                            self.store(&mut st, addr, lv, result, ins.memory_size().size() as u8);
+                        } else {
+                            self.write_op(&mut st, ins, 0, result);
+                        }
+                    }
+                }
+                Mnemonic::Shld | Mnemonic::Shrd if ins.op_count() >= 3 && matches!(ins.op_kind(2), OpKind::Immediate8 | OpKind::Register) => {
+                    let mut dst = self.read_op(&mut st, ins, 0);
+                    if ins.op_kind(0) == OpKind::Memory {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), dst)));
+                        dst = var(&saved);
+                    }
+                    let src = self.read_op(&mut st, ins, 1);
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    let bits = (width as u32 * 8).clamp(16, 64);
+                    let shift = self.read_op(&mut st, ins, 2);
+                    let count = bin("&", shift.clone(), Ex::Num(if bits == 64 { 63 } else { 31 }));
+                    let left = m == Mnemonic::Shld;
+                    let r = funnel_shift(dst.clone(), src, shift, bits, left);
+                    let ty = match bits { 16 => "uint16_t", 32 => "uint32_t", _ => "uint64_t" };
+                    let original = Ex::Cast(ty, Box::new(dst));
+                    let offset = if left { bin("-", Ex::Num(bits as i64), count.clone()) }
+                        else { bin("-", count.clone(), Ex::Num(1)) };
+                    let carry = tern(bin("<=", count.clone(), Ex::Num(bits as i64)),
+                        bin("&", bin(">>", Ex::Cast(if bits == 64 { "uint64_t" } else { "uint32_t" },
+                            Box::new(original.clone())), offset), Ex::Num(1)),
+                        Ex::Raw("/* undefined CF */ 0".into()));
+                    let msb = |v| bin("&", bin(">>", Ex::Cast(ty, Box::new(v)),
+                        Ex::Num(bits as i64 - 1)), Ex::Num(1));
+                    let of = bin("^", msb(original), msb(r.clone()));
+                    let overflow = Some(tern(bin("==", count.clone(), Ex::Num(1)), of,
+                        Ex::Raw("/* undefined OF */ 0".into())));
+                    let updated = Flags::X86RotateCarry { carry, overflow,
+                        previous: Box::new(Flags::X86Logic { result: r.clone(), width }) };
+                    st.flags = Flags::ConditionalFlags { condition: bin("==", count, Ex::Num(0)),
+                        current: Box::new(st.flags.clone()), previous: Box::new(updated) };
                     self.write_op(&mut st, ins, 0, r);
                 }
                 Mnemonic::Popcnt | Mnemonic::Tzcnt | Mnemonic::Lzcnt | Mnemonic::Bsf | Mnemonic::Bsr if ins.op_count() >= 2 => {
-                    let value = self.read_op(&mut st, ins, 1);
-                    let name = match m {
-                        Mnemonic::Popcnt => "popcount",
-                        Mnemonic::Tzcnt | Mnemonic::Bsf => "ctz",
-                        Mnemonic::Lzcnt => "clz",
-                        Mnemonic::Bsr => "msb_index",
-                        _ => "bitop",
+                    let width = if ins.op_kind(1) == OpKind::Register { ins.op1_register().size() }
+                        else { ins.memory_size().size() };
+                    let bits = width * 8;
+                    let ty = match width { 2 => "uint16_t", 4 => "uint32_t", _ => "uint64_t" };
+                    let mut input = self.read_op(&mut st, ins, 1);
+                    if has_deref(&input) {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), input)));
+                        input = var(&saved);
+                    }
+                    let input = Ex::Cast(ty, Box::new(input));
+                    let zero = bin("==", input.clone(), Ex::Num(0));
+                    let builtin = match (m, width == 8) {
+                        (Mnemonic::Popcnt, true) => "__builtin_popcountll",
+                        (Mnemonic::Popcnt, false) => "__builtin_popcount",
+                        (Mnemonic::Tzcnt | Mnemonic::Bsf, true) => "__builtin_ctzll",
+                        (Mnemonic::Tzcnt | Mnemonic::Bsf, false) => "__builtin_ctz",
+                        (_, true) => "__builtin_clzll",
+                        _ => "__builtin_clz",
                     };
-                    let value = if m == Mnemonic::Bsr {
-                        bin("-", Ex::Num((ins.op0_register().size() as i64 * 8) - 1), Ex::Call(Box::new(var("clz")), vec![value]))
-                    } else {
-                        Ex::Call(Box::new(var(name)), vec![value])
+                    let count = Ex::Call(Box::new(var(builtin)), vec![input.clone()]);
+                    let result = match m {
+                        Mnemonic::Lzcnt if width == 2 => bin("-", count, Ex::Num(16)),
+                        Mnemonic::Bsr => bin("-", Ex::Num(if width == 8 { 63 } else { 31 }), count),
+                        _ => count,
                     };
-                    self.write_op(&mut st, ins, 0, value);
+                    let result = if m == Mnemonic::Popcnt { result } else {
+                        // BSF/BSR leave the destination undefined for zero.
+                        // Choose zero there without calling an undefined builtin.
+                        let on_zero = if matches!(m, Mnemonic::Tzcnt | Mnemonic::Lzcnt) { bits as i64 } else { 0 };
+                        tern(zero.clone(), Ex::Num(on_zero), result)
+                    };
+                    let count_zero = if matches!(m, Mnemonic::Bsf | Mnemonic::Bsr) {
+                        zero.clone()
+                    } else { bin("==", result.clone(), Ex::Num(0)) };
+                    st.flags = Flags::X86BitCount {
+                        zero: count_zero,
+                        carry: match m {
+                            Mnemonic::Popcnt => Some(Ex::Num(0)),
+                            Mnemonic::Tzcnt | Mnemonic::Lzcnt => Some(zero),
+                            _ => None,
+                        },
+                        clear_others: m == Mnemonic::Popcnt,
+                    };
+                    self.write_op(&mut st, ins, 0, result);
                 }
-                Mnemonic::Pext | Mnemonic::Pdep | Mnemonic::Bzhi if ins.op_count() >= 3 => {
-                    let name = match m { Mnemonic::Pext => "pext", Mnemonic::Pdep => "pdep", _ => "bzhi" };
-                    let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(name)), args));
+                Mnemonic::Pext | Mnemonic::Pdep if ins.op_count() >= 3 => {
+                    let name = if m == Mnemonic::Pext { "__x86_pext_u64" } else { "__x86_pdep_u64" };
+                    self.x86_bit_permutations.insert(name);
+                    let ty = if ins.op0_register().size() == 4 { "uint32_t" } else { "uint64_t" };
+                    let args = (1..ins.op_count()).map(|i|
+                        Ex::Cast(ty, Box::new(self.read_op(&mut st, ins, i)))).collect();
+                    let result = Ex::Cast(ty, Box::new(Ex::Call(Box::new(var(name)), args)));
+                    self.write_op(&mut st, ins, 0, result);
+                }
+                Mnemonic::Movbe if ins.op_count() >= 2 => {
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    let value = self.read_op(&mut st, ins, 1);
+                    self.write_op(&mut st, ins, 0, x86_byte_swap(value, width));
                 }
                 Mnemonic::Bswap if ins.op_count() >= 1 => {
                     let value = self.read_op(&mut st, ins, 0);
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("byteswap")), vec![value]));
+                    self.write_op(&mut st, ins, 0, x86_byte_swap(value, ins.op0_register().size()));
                 }
                 Mnemonic::Blsi | Mnemonic::Blsr | Mnemonic::Blsmsk if ins.op_count() >= 2 => {
-                    let value = self.read_op(&mut st, ins, 1);
-                    let helper = match m { Mnemonic::Blsi => "blsi", Mnemonic::Blsr => "blsr", _ => "blsmsk" };
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(helper)), vec![value]));
+                    let width = ins.op0_register().size();
+                    let ty = if width == 4 { "uint32_t" } else { "uint64_t" };
+                    let mut value = self.read_op(&mut st, ins, 1);
+                    if has_deref(&value) {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), value)));
+                        value = var(&saved);
+                    }
+                    let value = Ex::Cast(ty, Box::new(value));
+                    let carry = bin(if m == Mnemonic::Blsi { "!=" } else { "==" },
+                        value.clone(), Ex::Num(0));
+                    let result = if m == Mnemonic::Blsi {
+                        bin("&", value.clone(), bin("-", Ex::Num(0), value))
+                    } else {
+                        let minus_one = bin("-", value.clone(), Ex::Num(1));
+                        bin(if m == Mnemonic::Blsr { "&" } else { "^" }, value, minus_one)
+                    };
+                    let result = Ex::Cast(ty, Box::new(result));
+                    st.flags = Flags::X86Bmi { result: result.clone(), width, carry, sign_defined: true };
+                    self.write_op(&mut st, ins, 0, result);
                 }
-                Mnemonic::Bextr if ins.op_count() >= 3 => {
-                    let value = self.read_op(&mut st, ins, 1);
+                Mnemonic::Bzhi | Mnemonic::Bextr if ins.op_count() >= 3 => {
+                    let width = ins.op0_register().size();
+                    let bits = (width * 8) as i64;
+                    let ty = if width == 4 { "uint32_t" } else { "uint64_t" };
+                    let mut value = self.read_op(&mut st, ins, 1);
+                    if has_deref(&value) {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), value)));
+                        value = var(&saved);
+                    }
+                    let value = Ex::Cast(ty, Box::new(value));
                     let control = self.read_op(&mut st, ins, 2);
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("bextr")), vec![value, control]));
+                    let low = bin("&", control.clone(), Ex::Num(255));
+                    // A cast of a numeric literal can be folded away during
+                    // rendering. Keep the unsigned literal width for C shifts.
+                    let one = Ex::Raw(if width == 4 { "1U" } else { "1ULL" }.into());
+                    let mask = |count: Ex| bin("-", bin("<<", one.clone(), count), Ex::Num(1));
+                    let (result, carry, sign_defined) = if m == Mnemonic::Bzhi {
+                        let outside = bin(">=", low.clone(), Ex::Num(bits));
+                        let masked = bin("&", value.clone(), mask(low));
+                        (tern(outside.clone(), value, masked), outside, true)
+                    } else {
+                        let length = bin("&", bin(">>", control, Ex::Num(8)), Ex::Num(255));
+                        let shifted = bin(">>", value, low.clone());
+                        let remaining = bin("-", Ex::Num(bits), low.clone());
+                        let extracted = tern(bin(">=", length.clone(), remaining), shifted.clone(),
+                            bin("&", shifted, mask(length)));
+                        (tern(bin(">=", low, Ex::Num(bits)), Ex::Num(0), extracted), Ex::Num(0), false)
+                    };
+                    let result = Ex::Cast(ty, Box::new(result));
+                    st.flags = Flags::X86Bmi { result: result.clone(), width, carry, sign_defined };
+                    self.write_op(&mut st, ins, 0, result);
                 }
                 Mnemonic::Mulx if ins.op_count() >= 3 => {
-                    let a = self.rd_reg(&mut st, Register::RDX);
+                    let width = ins.op0_register().size();
+                    let (implicit, word, wide) = if width == 4 {
+                        (Register::EDX, "uint32_t", "uint64_t")
+                    } else {
+                        (Register::RDX, "uint64_t", "unsigned __int128")
+                    };
+                    let a = self.rd_reg(&mut st, implicit);
                     let b = self.read_op(&mut st, ins, 2);
-                    let wide = Ex::Call(Box::new(var("mulx")), vec![a, b]);
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("mulx_low")), vec![wide.clone()]));
-                    self.write_op(&mut st, ins, 1, Ex::Call(Box::new(var("mulx_high")), vec![wide]));
+                    let extend = |value| Ex::Cast(wide, Box::new(Ex::Cast(word, Box::new(value))));
+                    let product = bin("*", extend(a), extend(b));
+                    let high = Ex::Cast(word, Box::new(bin(">>", product.clone(), Ex::Num((width * 8) as i64))));
+                    let low = Ex::Cast(word, Box::new(product));
+                    // MULX encodes the high destination first and leaves flags unchanged.
+                    self.write_op(&mut st, ins, 0, high);
+                    self.write_op(&mut st, ins, 1, low);
                 }
                 Mnemonic::Rorx if ins.op_count() >= 3 => {
-                    let value = self.read_op(&mut st, ins, 1);
+                    let width = ins.op0_register().size();
+                    let mut value = self.read_op(&mut st, ins, 1);
+                    // Rotation uses the input twice. Read memory only once.
+                    if has_deref(&value) {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), value)));
+                        value = var(&saved);
+                    }
                     let amount = self.read_op(&mut st, ins, 2);
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("rorx")), vec![value, amount]));
+                    self.write_op(&mut st, ins, 0, rotate_bits(value, amount, (width * 8) as u32, false));
                 }
                 Mnemonic::Adcx | Mnemonic::Adox if ins.op_count() >= 2 => {
                     let acc = self.read_op(&mut st, ins, 0);
                     let value = self.read_op(&mut st, ins, 1);
-                    let helper = if m == Mnemonic::Adcx { "adcx" } else { "adox" };
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(helper)), vec![acc, value]));
+                    let width = ins.op0_register().size();
+                    let ty = if width == 4 { "uint32_t" } else { "uint64_t" };
+                    let cast = |value| Ex::Cast(ty, Box::new(value));
+                    let previous = st.flags.clone();
+                    let input = if matches!(previous, Flags::None) {
+                        Ex::Raw(if m == Mnemonic::Adcx { "CF" } else { "OF" }.into())
+                    } else {
+                        cc_expr(if m == Mnemonic::Adcx { ConditionCode::b } else { ConditionCode::o }, &previous)
+                    };
+                    let acc = cast(acc);
+                    let sum = cast(bin("+", acc.clone(), cast(value)));
+                    let result = cast(bin("+", sum.clone(), cast(input)));
+                    let mut output = bin("||", bin("<", sum.clone(), acc), bin("<", result.clone(), sum));
+                    if ex_size(&output) > 24 {
+                        self.tmp += 1;
+                        let saved = format!("t{}", self.tmp);
+                        st.stmts.push((addr, Stmt::Assign(var(&saved), output)));
+                        output = var(&saved);
+                    }
+                    let carry = if m == Mnemonic::Adcx { output.clone() } else { cc_expr(ConditionCode::b, &previous) };
+                    let overflow = if m == Mnemonic::Adox { output } else { cc_expr(ConditionCode::o, &previous) };
+                    st.flags = Flags::X86Adx { carry, overflow, previous: Box::new(previous) };
+                    self.write_op(&mut st, ins, 0, result);
                 }
                 Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx if ins.op_count() >= 3 => {
+                    let width = ins.op0_register().size();
                     let value = self.read_op(&mut st, ins, 1);
                     let amount = self.read_op(&mut st, ins, 2);
-                    let helper = match m { Mnemonic::Shlx => "shlx", Mnemonic::Shrx => "shrx", _ => "sarx" };
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(helper)), vec![value, amount]));
+                    let result = if m == Mnemonic::Shlx { x86_left_shift(value, amount, width) }
+                        else { x86_right_shift(value, amount, width, m == Mnemonic::Sarx) };
+                    // BMI2 shifts leave the arithmetic flags unchanged.
+                    self.write_op(&mut st, ins, 0, result);
                 }
                 Mnemonic::Idiv | Mnemonic::Div => {
-                    let a = Ex::Call(Box::new(var("__wide_dividend")), vec![
-                        self.rd_reg(&mut st, Register::RDX),
-                        self.rd_reg(&mut st, Register::RAX),
-                    ]);
+                    let size = if ins.op_kind(0) == OpKind::Register {
+                        ins.op_register(0).size()
+                    } else { ins.memory_size().size() };
+                    if size == 1 {
+                        // Byte division uses AX and returns AL and AH.
+                        let signed = m == Mnemonic::Idiv;
+                        let dividend = Ex::Cast(if signed { "int16_t" } else { "uint16_t" },
+                            Box::new(self.rd_reg(&mut st, Register::AX)));
+                        let divisor = Ex::Cast(if signed { "int8_t" } else { "uint8_t" },
+                            Box::new(self.read_op(&mut st, ins, 0)));
+                        let quotient = bin("&", bin("/", dividend.clone(), divisor.clone()), Ex::Num(255));
+                        let remainder = bin("&", bin("%", dividend, divisor), Ex::Num(255));
+                        let result = bin("|", quotient, bin("<<", remainder, Ex::Num(8)));
+                        self.wr_reg(&mut st, Register::AX, result, addr);
+                        continue;
+                    }
+                    let (low, high, signed_ty, unsigned_ty) = match size {
+                        2 => (Register::AX, Register::DX, "int16_t", "uint16_t"),
+                        4 => (Register::EAX, Register::EDX, "int32_t", "uint32_t"),
+                        _ => (Register::RAX, Register::RDX, "int64_t", "uint64_t"),
+                    };
+                    let upper = self.rd_reg(&mut st, high);
+                    let lower = self.rd_reg(&mut st, low);
+                    let sign_extended = matches!(&upper, Ex::Call(callee, args)
+                        if **callee == var("__sign_extend_high") && args.len() == 1 && args[0] == lower);
+                    let ordinary = (m == Mnemonic::Idiv && sign_extended)
+                        || (m == Mnemonic::Div && upper == Ex::Num(0));
+                    let a = if ordinary && matches!(size, 2 | 4 | 8) {
+                        Ex::Cast(if m == Mnemonic::Idiv { signed_ty } else { unsigned_ty }, Box::new(lower))
+                    } else {
+                        let (wide_unsigned, wide_signed) = match size {
+                            2 => ("uint32_t", "int32_t"),
+                            4 => ("uint64_t", "int64_t"),
+                            _ => ("unsigned __int128", "__int128"),
+                        };
+                        let widen = |value| Ex::Cast(wide_unsigned, Box::new(
+                            Ex::Cast(unsigned_ty, Box::new(value))));
+                        let joined = bin("|", bin("<<", widen(upper), Ex::Num((size * 8) as i64)), widen(lower));
+                        if m == Mnemonic::Idiv { Ex::Cast(wide_signed, Box::new(joined)) } else { joined }
+                    };
                     let b = self.read_op(&mut st, ins, 0);
-                    self.wr_reg(&mut st, Register::RDX, Ex::Bin("%", Box::new(a.clone()), Box::new(b.clone())), addr);
-                    self.wr_reg(&mut st, Register::RAX, Ex::Bin("/", Box::new(a), Box::new(b)), addr);
+                    let b = Ex::Cast(if m == Mnemonic::Idiv { signed_ty } else { unsigned_ty }, Box::new(b));
+                    self.wr_reg(&mut st, high, Ex::Bin("%", Box::new(a.clone()), Box::new(b.clone())), addr);
+                    self.wr_reg(&mut st, low, Ex::Bin("/", Box::new(a), Box::new(b)), addr);
                 }
                 Mnemonic::Cmp | Mnemonic::Ucomiss | Mnemonic::Ucomisd | Mnemonic::Comiss | Mnemonic::Comisd
                 | Mnemonic::Vucomiss | Mnemonic::Vucomisd | Mnemonic::Vcomiss | Mnemonic::Vcomisd => {
-                    let a = self.read_op(&mut st, ins, 0);
-                    let b = self.read_op(&mut st, ins, 1);
-                    st.flags = Flags::Cmp(a, b);
+                    let mut a = self.read_op(&mut st, ins, 0);
+                    let mut b = self.read_op(&mut st, ins, 1);
+                    if m == Mnemonic::Cmp && self.x86_saved_comparisons.contains(&addr) {
+                        let left = format!("cmp_{addr:X}_left");
+                        let right = format!("cmp_{addr:X}_right");
+                        st.stmts.push((addr, Stmt::Assign(var(&left), a)));
+                        st.stmts.push((addr, Stmt::Assign(var(&right), b)));
+                        a = var(&left); b = var(&right);
+                    }
+                    st.flags = if m == Mnemonic::Cmp {
+                        Flags::IntegerCmp {
+                            left: a, right: b,
+                            width: if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() } else { ins.memory_size().size() },
+                        }
+                    } else { Flags::X86FloatCmp { left: a, right: b } };
                 }
                 Mnemonic::Test => {
-                    let a = self.read_op(&mut st, ins, 0);
-                    let b = self.read_op(&mut st, ins, 1);
-                    st.flags = if a == b { Flags::Op(a) } else { Flags::Op(bin("&", a, b)) };
+                    let mut a = self.read_op(&mut st, ins, 0);
+                    let mut b = self.read_op(&mut st, ins, 1);
+                    if self.x86_saved_comparisons.contains(&addr) {
+                        let left = format!("cmp_{addr:X}_left");
+                        let right = format!("cmp_{addr:X}_right");
+                        st.stmts.push((addr, Stmt::Assign(var(&left), a)));
+                        st.stmts.push((addr, Stmt::Assign(var(&right), b)));
+                        a = var(&left); b = var(&right);
+                    }
+                    let width = if ins.op_kind(0) == OpKind::Register { ins.op0_register().size() }
+                        else { ins.memory_size().size() };
+                    st.flags = Flags::X86Logic { result: if a == b { a } else { bin("&", a, b) }, width };
                 }
-                Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtss2sd | Mnemonic::Vcvtsd2ss
-                if ins.op_count() >= 3 => {
-                    let args = (1..ins.op_count()).map(|i| self.read_op(&mut st, ins, i)).collect();
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(&format!("__{:?}", m))), args));
+                Mnemonic::Cvtsi2sd | Mnemonic::Cvtsi2ss | Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtsi2ss => {
+                    let source = ins.op_count() - 1;
+                    let width = if ins.op_kind(source) == OpKind::Register {
+                        ins.op_register(source).size()
+                    } else { ins.memory_size().size() };
+                    let integer = if width == 4 { "int32_t" } else { "int64_t" };
+                    let float = if matches!(m, Mnemonic::Cvtsi2ss | Mnemonic::Vcvtsi2ss) { "float" } else { "double" };
+                    let value = self.read_op(&mut st, ins, source);
+                    self.write_op(&mut st, ins, 0, Ex::Cast(float, Box::new(Ex::Cast(integer, Box::new(value)))));
                 }
-                Mnemonic::Cvtsi2sd | Mnemonic::Cvtsi2ss | Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss | Mnemonic::Cvttsd2si | Mnemonic::Cvttss2si
+                Mnemonic::Vcvtss2sd | Mnemonic::Vcvtsd2ss if ins.op_count() >= 3 => {
+                    let value = self.read_op(&mut st, ins, ins.op_count() - 1);
+                    let ty = if m == Mnemonic::Vcvtss2sd { "double" } else { "float" };
+                    self.write_op(&mut st, ins, 0, Ex::Cast(ty, Box::new(value)));
+                }
+                Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss | Mnemonic::Cvttsd2si | Mnemonic::Cvttss2si
                 | Mnemonic::Cvtsd2si | Mnemonic::Cvtss2si | Mnemonic::Vcvttsd2si | Mnemonic::Vcvttss2si
                 | Mnemonic::Vcvtsd2si | Mnemonic::Vcvtss2si => {
+                    let to_integer = matches!(m, Mnemonic::Cvttsd2si | Mnemonic::Cvttss2si
+                        | Mnemonic::Cvtsd2si | Mnemonic::Cvtss2si | Mnemonic::Vcvttsd2si
+                        | Mnemonic::Vcvttss2si | Mnemonic::Vcvtsd2si | Mnemonic::Vcvtss2si);
+                    if to_integer {
+                        let ty = if ins.op0_register().size() == 4 { "int32_t" } else { "int64_t" };
+                        let mut v = self.read_op(&mut st, ins, 1);
+                        if matches!(m, Mnemonic::Cvttss2si | Mnemonic::Cvtss2si
+                            | Mnemonic::Vcvttss2si | Mnemonic::Vcvtss2si)
+                        {
+                            v = x86_return_float_lane(v, 0);
+                        }
+                        // CVT follows the current rounding mode. CVTT truncates.
+                        if matches!(m, Mnemonic::Cvtsd2si | Mnemonic::Cvtss2si | Mnemonic::Vcvtsd2si | Mnemonic::Vcvtss2si) {
+                            v = Ex::Call(Box::new(var("nearbyint")), vec![v]);
+                        }
+                        self.write_op(&mut st, ins, 0, Ex::Cast(ty, Box::new(v)));
+                        continue;
+                    }
                     let t = match m {
-                        Mnemonic::Cvtsi2sd | Mnemonic::Cvtss2sd | Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtss2sd => "double",
-                        Mnemonic::Cvtsi2ss | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtsd2ss => "float",
+                        Mnemonic::Cvtss2sd => "double",
+                        Mnemonic::Cvtsd2ss => "float",
                         _ => "int64_t",
                     };
                     let v = self.read_op(&mut st, ins, 1);
                     self.write_op(&mut st, ins, 0, Ex::Cast(t, Box::new(v)));
                 }
                 Mnemonic::Sqrtss | Mnemonic::Sqrtsd | Mnemonic::Vsqrtss | Mnemonic::Vsqrtsd => {
-                    let v = self.read_op(&mut st, ins, 1);
-                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var("sqrt")), vec![v]));
+                    // VEX scalar sqrt copies the upper lanes from operand 1
+                    // and takes the scalar value from operand 2.
+                    let source = if matches!(m, Mnemonic::Vsqrtss | Mnemonic::Vsqrtsd) {
+                        ins.op_count() - 1
+                    } else { 1 };
+                    let v = self.read_op(&mut st, ins, source);
+                    let name = if matches!(m, Mnemonic::Sqrtss | Mnemonic::Vsqrtss) { "sqrtf" } else { "sqrt" };
+                    self.write_op(&mut st, ins, 0, Ex::Call(Box::new(var(name)), vec![v]));
                 }
                 Mnemonic::Call => {
                     self.do_call(&mut st, ins, info);
@@ -4388,12 +10938,63 @@ impl<'a> Dc<'a> {
                     }
                 }
                 Mnemonic::Ret | Mnemonic::Retf => {
+                    if self.x86_sret.is_some() {
+                        term = Term::Ret(Some(var("__lens_result")));
+                        term_addr = addr;
+                        continue;
+                    }
+                    if let Some((ty, fields)) = self.x86_return_scalars.clone() {
+                        let values = fields.into_iter().map(|(path, reg, shift, field_type, floating)| {
+                            let register = self.rd_reg(&mut st, reg);
+                            let value = if floating {
+                                if matches!(reg, Register::RAX | Register::RDX) {
+                                    let bits = generic::float_abi_type_width(&field_type).unwrap_or(32);
+                                    let value = if shift == 0 { register } else {
+                                        bin(">>", Ex::Cast("uint64_t", Box::new(register)), Ex::Num(i64::from(shift)))
+                                    };
+                                    Ex::Call(Box::new(var("__builtin_bit_cast")), vec![
+                                        Ex::Raw(if bits == 32 { "float".into() } else { "double".into() }),
+                                        Ex::Cast(if bits == 32 { "uint32_t" } else { "uint64_t" }, Box::new(value))])
+                                } else if generic::float_abi_type_width(&field_type) == Some(32) {
+                                    x86_return_float_lane(register, shift / 32)
+                                } else { register }
+                            } else {
+                                let value = if shift == 0 { register } else {
+                                    bin(">>", Ex::Cast("uint64_t", Box::new(register)), Ex::Num(i64::from(shift)))
+                                };
+                                Ex::CastOwned(field_type, Box::new(value))
+                            };
+                            (path, value)
+                        }).collect();
+                        term = Term::Ret(Some(Ex::Aggregate(ty, values)));
+                        term_addr = addr;
+                        continue;
+                    }
+                    if let Some((ty, fields)) = self.x86_return_words.clone() {
+                        let values = fields.into_iter().map(|(path, index, shift, field_type)| {
+                            let register = self.rd_reg(&mut st, if index == 0 { Register::RAX } else { Register::RDX });
+                            let value = if shift == 0 { register } else {
+                                bin(">>", Ex::Cast("uint64_t", Box::new(register)), Ex::Num(i64::from(shift)))
+                            };
+                            (path, Ex::CastOwned(field_type, Box::new(value)))
+                        }).collect();
+                        term = Term::Ret(Some(Ex::Aggregate(ty, values)));
+                        term_addr = addr;
+                        continue;
+                    }
                     let rax_set = st.modified.contains(&RAX) || st.env.contains_key(&RAX);
-                    let v = if rax_set || ret_val_known {
+                    let v = if self.x87_return && st.x87_depth.is_some_and(|depth| depth > 0) {
+                        self.x87_slot(st.x87_depth.unwrap(), 0)
+                    } else if self.x86_float_return {
+                        Some(self.rd_reg(&mut st, Register::XMM0))
+                    } else if rax_set || ret_val_known {
                         Some(self.rd_reg(&mut st, Register::RAX))
                     } else {
                         None
                     };
+                    if self.word == 8 && v.is_some() {
+                        self.x86_return_widths.push(self.x86_last_return_width.unwrap_or(0));
+                    }
                     term = Term::Ret(v);
                     term_addr = addr;
                 }
@@ -4410,18 +11011,96 @@ impl<'a> Dc<'a> {
                         term_addr = addr;
                     } else if info.flow == Flow::IndirectJump {
                         let v = self.read_op(&mut st, ins, 0);
-                        term = Term::Indirect(v);
+                        let target = self.callback_call_targets.get(&addr).filter(|_| st.sp == 0);
+                        let v = target.map(|(origin, _)| Ex::Var(origin.clone())).unwrap_or(v);
+                        // A register jump to an incoming function argument after
+                        // restoring the stack can be a callback tail call.
+                        let typed_tail = if let Some((_, proto)) = target {
+                            x64_scalar_arguments(self.conv, proto)
+                        } else if self.word == 8 && st.sp == 0 {
+                            if let Ex::Var(name) = &v {
+                                st.callback_slots.get(name).or_else(||
+                                    st.callback_inputs_live.then(|| self.callback_inputs.get(name)).flatten())
+                                    .or_else(|| self.callback_slot_types.get(name))
+                                    .and_then(|proto| x64_scalar_arguments(self.conv, proto))
+                            } else { None }
+                        } else { None };
+                        let tail = typed_tail.map(|locations| locations.into_iter().map(|location| match location {
+                            X64Argument::Register(register) => st.env.get(&register).cloned().unwrap_or_else(|| {
+                                st.uses.insert(register);
+                                Ex::Var(reg_name(register))
+                            }),
+                            X64Argument::Stack(offset) => self.frame_slot(st.sp + offset, 8, st.bp),
+                        }).collect::<Vec<_>>()).or_else(|| if self.word == 8 && st.sp == 0 && ins.op0_kind() == OpKind::Register {
+                            if let Ex::Var(name) = &v {
+                                let regs = self.conv.arg_regs();
+                                let source_is_arg = regs.iter().any(|reg| *reg == name);
+                                let target_reg = reg_index(ins.op0_register());
+                                let last = regs.iter().enumerate().filter_map(|(index, reg)| {
+                                    let i = GPR.iter().position(|g| g == reg)? as u8;
+                                    (Some(i) != target_reg && st.dirty.contains(&i)).then_some(index + 1)
+                                }).max();
+                                if source_is_arg {
+                                    last.map(|count| regs.iter().take(count).filter_map(|reg| {
+                                        let i = GPR.iter().position(|g| g == reg)? as u8;
+                                        Some(st.env.get(&i).cloned().unwrap_or_else(|| var(reg)))
+                                    }).collect::<Vec<_>>())
+                                } else { None }
+                            } else { None }
+                        } else { None });
+                        term = match tail {
+                            Some(args) => Term::Ret(Some(Ex::Call(Box::new(v), args))),
+                            None => Term::Indirect(v),
+                        };
                         term_addr = addr;
                     } else if ms.starts_with("Set") && ins.op_count() == 1 {
-                        let cond = cc_expr(ins.condition_code(), &st.flags);
+                        let mut cond = cc_expr(ins.condition_code(), &st.flags);
+                        if has_deref(&cond) {
+                            // SETcc captures the flags at this instruction.
+                            // Keeping a memory comparison inside a partial
+                            // register expression duplicates the load and
+                            // obscures the overwritten low bits.
+                            self.tmp += 1;
+                            let saved = format!("t{}", self.tmp);
+                            st.stmts.push((addr, Stmt::Assign(var(&saved), cond)));
+                            cond = var(&saved);
+                        }
                         self.write_op(&mut st, ins, 0, cond);
                     } else if ms.starts_with("Cmov") && ins.op_count() == 2 {
-                        let cond = cc_expr(ins.condition_code(), &st.flags);
-                        let a = self.read_op(&mut st, ins, 1);
+                        let mut cond = cc_expr(ins.condition_code(), &st.flags);
+                        if ins.op_kind(1) == OpKind::Memory && observable_eval(&cond) {
+                            self.tmp += 1;
+                            let saved = format!("t{}", self.tmp);
+                            st.stmts.push((addr, Stmt::Assign(var(&saved), cond)));
+                            cond = var(&saved);
+                        }
+                        let mut a = self.read_op(&mut st, ins, 1);
+                        if ins.op_kind(1) == OpKind::Memory {
+                            // CMOV reads its memory source even when the
+                            // condition is false. Use a volatile access in
+                            // recovered C to retain the machine read.
+                            if let Ex::Deref(address, size) = a {
+                                let ty = match size {
+                                    1 => "volatile uint8_t *", 2 => "volatile uint16_t *",
+                                    4 => "volatile uint32_t *", _ => "volatile uint64_t *",
+                                };
+                                a = Ex::Deref(Box::new(Ex::Cast(ty, address)), size);
+                            }
+                            self.tmp += 1;
+                            let saved = format!("t{}", self.tmp);
+                            st.stmts.push((addr, Stmt::Assign(var(&saved), a)));
+                            a = var(&saved);
+                        }
                         let old = self.read_op(&mut st, ins, 0);
-                        self.write_op(&mut st, ins, 0, tern(cond, a, old));
+                        let value = tern(cond, a, old);
+                        let value = if self.word == 8 && ins.op0_register().size() == 4 {
+                            Ex::Cast("uint64_t", Box::new(Ex::Cast("uint32_t", Box::new(value))))
+                        } else { value };
+                        self.write_op(&mut st, ins, 0, value);
                     } else {
-                        // anything else becomes an intrinsic so nothing is silently dropped
+                        // Preserve the instruction identity for review when its
+                        // semantics are represented by an opaque intrinsic.
+                        self.opaque_operations.insert(addr, ms.to_lowercase());
                         let name = format!("__{}", ms.to_lowercase());
                         let n = ins.op_count();
                         if n == 0 {
@@ -4460,20 +11139,63 @@ impl<'a> Dc<'a> {
         if let Term::Jmp(t) = &term {
             if !f.blocks.iter().any(|b| b.start == *t) && self.an.functions.contains_key(t) {
                 // tail call: call then return
-                let fake = Ex::Call(Box::new(Ex::Var(self.callee_name(*t))), vec![]);
+                let callee = self.callee_name(*t);
+                // Local functions can share a name across compilation units.
+                // Resolve their debug signatures by address for tail calls too.
+                let mut proto = crate::protos::for_function(self.bin, *t, &callee)
+                    .or_else(|| self.inferred_callee_proto(&callee));
+                let format_fixed = proto.as_mut().and_then(|p| self.expand_format_proto(p, &st));
+                let fake = Ex::Call(Box::new(Ex::Var(callee)), vec![]);
                 let regs = self.conv.arg_regs();
                 let mut args = vec![];
-                for r in regs {
-                    let i = GPR.iter().position(|g| g == r).unwrap() as u8;
-                    if st.dirty.contains(&i) {
-                        args.push(st.env.get(&i).cloned().unwrap_or(var(r)));
+                let typed = proto.as_ref().and_then(|p| x64_scalar_arguments(self.conv, p));
+                if let Some(locations) = typed {
+                    for (position, location) in locations.into_iter().enumerate() {
+                        let mut value = match location {
+                            X64Argument::Register(i) => st.env.get(&i).cloned().unwrap_or_else(|| {
+                                st.uses.insert(i);
+                                Ex::Var(reg_name(i))
+                            }),
+                            X64Argument::Stack(offset) => self.frame_slot(st.sp + offset, 8, st.bp),
+                        };
+                        if let Some((ty, _)) = proto.as_ref().and_then(|p| p.params.get(position)) {
+                            float_argument_literal(self.bin, ty, &mut value);
+                            if format_fixed.is_some_and(|fixed| position >= fixed)
+                                && !ty.contains('*') && !scalar_float(ty)
+                            { value = Ex::CastOwned(ty.clone(), Box::new(value)); }
+                        }
+                        args.push(value);
+                    }
+                } else {
+                    for (position, r) in regs.iter().enumerate() {
+                        let ty = proto.as_ref().and_then(|p| p.params.get(position)).map(|(ty, _)| ty.as_str());
+                        let i = if self.conv == CallConv::Win64 && ty.is_some_and(scalar_float) {
+                            16 + position as u8
+                        } else { GPR.iter().position(|g| g == r).unwrap() as u8 };
+                        if ty.is_some() || st.dirty.contains(&i) {
+                            let mut value = st.env.get(&i).cloned().unwrap_or_else(|| {
+                                st.uses.insert(i);
+                                Ex::Var(reg_name(i))
+                            });
+                            if let Some(ty) = ty { float_argument_literal(self.bin, ty, &mut value); }
+                            args.push(value);
+                        }
                     }
                 }
+                self.render_wide_formats(proto.as_ref(), &mut args);
+                let mut stack_args = st.pending.clone();
+                stack_args.reverse();
+                args.extend(stack_args);
                 let call = if let Ex::Call(f, _) = fake { Ex::Call(f, args) } else { fake };
                 term = Term::Ret(Some(call));
             }
         }
-        let defs: BTreeMap<u8, Ex> = st.modified.iter().filter_map(|r| st.env.get(r).map(|e| (*r, e.clone()))).filter(|(r, e)| *e != Ex::Var(reg_name(*r))).collect();
+        let defs: BTreeMap<u8, Ex> = st.modified.iter().filter_map(|r| st.env.get(r).map(|e| {
+            let value = if st.x86_zero_upper.contains(r) && *r < 16 && full_width_out & (1 << r) != 0 {
+                Ex::Cast("uint64_t", Box::new(Ex::Cast("uint32_t", Box::new(e.clone()))))
+            } else { e.clone() };
+            (*r, value)
+        })).filter(|(r, e)| *e != Ex::Var(reg_name(*r))).collect();
         // ret uses rax (resolved later)
         BlockOut { stmts: st.stmts, defs, uses: st.uses, term, term_addr }
     }
@@ -4614,7 +11336,7 @@ struct Emit<'a> {
     loops: HashMap<usize, Vec<usize>>,
     done: HashSet<usize>,
     switches: &'a HashMap<u64, Vec<u64>>,
-    switch_case_indices: &'a HashMap<u64, Vec<i64>>,
+    switch_bases: &'a HashMap<u64, i64>,
     enum_constants: &'a HashMap<String, HashMap<i64, String>>,
     enum_return: Option<String>,
     enum_vars: HashMap<String, String>,
@@ -4626,6 +11348,10 @@ impl Emit<'_> {
     }
 
     fn block_stmts(&mut self, b: usize, ind: usize) {
+        self.block_stmts_with_test(b, ind, None);
+    }
+
+    fn block_stmts_with_test(&mut self, b: usize, ind: usize, test: Option<(&str, &Ex)>) {
         let blk_start = self.f.blocks[b].start;
         if self.labels.contains(&blk_start) {
             // labels are printed at indent-1 so they stand out
@@ -4638,18 +11364,47 @@ impl Emit<'_> {
                 continue;
             }
             let t = match s {
-                Stmt::Assign(l, r) => format!("{} = {};", self.fmt.show(l), self.fmt.show(r)),
+                Stmt::Assign(l, r) => {
+                    self.fmt.pointer_step(l, r).or_else(|| self.fmt.bitfield_assignment(l, r))
+                        .unwrap_or_else(|| format!("{} = {};", self.fmt.show(l), self.fmt.assignment_value(l, r)))
+                }
                 Stmt::Expr(e) => format!("{};", self.fmt.show(e)),
                 Stmt::Comment(c) => format!("// {c}"),
             };
             self.line(ind, *addr, t);
         }
-        for (r, e) in self.mat[b].clone() {
-            if self.suppressed_mat.contains(&(b, r)) {
+        if let Some((name, condition)) = test {
+            self.line(ind, o.term_addr, format!("{name} = {};", self.fmt.show(condition)));
+        }
+        // Register definitions describe simultaneous end-of-block values.
+        // Emit reads of an old register before overwriting that register.
+        let mut pending: Vec<_> = self.mat[b].iter()
+            .filter(|(r, _)| !self.suppressed_mat.contains(&(b, *r)))
+            .cloned().collect();
+        while !pending.is_empty() {
+            let ready = pending.iter().position(|(r, _)| {
+                let old = var(&reg_name(*r));
+                !pending.iter().any(|(other, value)| other != r && mentions(value, &old))
+            });
+            let Some(index) = ready else {
+                // A register cycle needs a snapshot of one old value.
+                let r = pending[0].0;
+                let old = var(&reg_name(r));
+                let saved_name = format!("old_{blk_start:X}_{r}");
+                let saved = var(&saved_name);
+                let shown = self.fmt.show(&old);
+                self.line(ind, o.term_addr, format!("__typeof__({shown}) {saved_name} = {shown};"));
+                for (_, value) in &mut pending { *value = subst(value, &old, &saved); }
+                continue;
+            };
+            let (r, e) = pending.remove(index);
+            let n = self.fmt.show(&var(&reg_name(r)));
+            let target = var(&reg_name(r));
+            if let Some(step) = self.fmt.pointer_step(&target, &e) {
+                self.line(ind, o.term_addr, step);
                 continue;
             }
-            let n = self.fmt.show(&var(&reg_name(r)));
-            let v = self.fmt.show(&e);
+            let v = self.fmt.assignment_value(&target, &e);
             if n != v {
                 self.line(ind, o.term_addr, format!("{n} = {v};"));
             }
@@ -4794,11 +11549,13 @@ impl Emit<'_> {
             Ex::Var(name) => self.fmt.show(&var(name)) == target,
             Ex::Bin(_, left, right) => self.expression_mentions_formatted_variable(left, target)
                 || self.expression_mentions_formatted_variable(right, target),
-            Ex::Un(_, inner) | Ex::Cast(_, inner) | Ex::CastOwned(_, inner) | Ex::Deref(inner, _) => {
+            Ex::Un(_, inner) | Ex::Cast(_, inner) | Ex::CastOwned(_, inner) | Ex::Deref(inner, _) | Ex::Member(inner, _) => {
                 self.expression_mentions_formatted_variable(inner, target)
             }
             Ex::Call(function, args) => self.expression_mentions_formatted_variable(function, target)
                 || args.iter().any(|argument| self.expression_mentions_formatted_variable(argument, target)),
+            Ex::Aggregate(_, fields) => fields.iter().any(|(_, value)|
+                self.expression_mentions_formatted_variable(value, target)),
             Ex::Tern(condition, yes, no) => self.expression_mentions_formatted_variable(condition, target)
                 || self.expression_mentions_formatted_variable(yes, target)
                 || self.expression_mentions_formatted_variable(no, target),
@@ -4810,10 +11567,21 @@ impl Emit<'_> {
         let o = &self.outs[b];
         if let Term::Cond { cond, .. } = &o.term {
             let mut c = cond.clone();
+            let mut replacements = Vec::new();
             for (r, e) in &self.mat[b] {
-                if *e != Ex::Var(reg_name(*r)) {
-                    c = subst(&c, e, &Ex::Var(reg_name(*r)));
+                // A literal in a condition is independent of a register
+                // containing that literal. Replacing it changes comparisons
+                // such as `x == 0` into `x == result`.
+                if !matches!(e, Ex::Num(_) | Ex::Raw(_)) && *e != Ex::Var(reg_name(*r)) {
+                    let placeholder = Ex::Var(format!("\u{1f}condition_{r}"));
+                    c = subst(&c, e, &placeholder);
+                    replacements.push((placeholder, Ex::Var(reg_name(*r))));
                 }
+            }
+            // Register definitions are simultaneous. Avoid rewriting the
+            // replacement of one register through another definition.
+            for (placeholder, register) in replacements {
+                c = subst(&c, &placeholder, &register);
             }
             return Some(self.enumize(c));
         }
@@ -4854,8 +11622,13 @@ impl Emit<'_> {
                         None
                     }
                 };
-                if let Some(value) = named(&left, &right) { return Ex::Bin(op, Box::new(left), Box::new(value)); }
-                if let Some(value) = named(&right, &left) { return Ex::Bin(op, Box::new(value), Box::new(right)); }
+                // Shift counts and arithmetic operands are ordinary integers.
+                // Enum names describe values and masks in comparisons and
+                // bitwise operations only.
+                if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=" | "|" | "&" | "^") {
+                    if let Some(value) = named(&left, &right) { return Ex::Bin(op, Box::new(left), Box::new(value)); }
+                    if let Some(value) = named(&right, &left) { return Ex::Bin(op, Box::new(value), Box::new(right)); }
+                }
                 Ex::Bin(op, Box::new(left), Box::new(right))
             }
             Ex::Un(op, value) => Ex::Un(op, Box::new(self.enumize(*value))),
@@ -4879,8 +11652,8 @@ impl Emit<'_> {
                 let yes_ty = self.enum_type(yes)?;
                 (self.enum_type(no).as_deref() == Some(yes_ty.as_str())).then_some(yes_ty)
             }
-            Ex::Un("+" | "-" | "~", inner) => self.enum_type(inner),
-            Ex::Bin(op, left, right) if matches!(*op, "+" | "-" | "|" | "&" | "^" | "<<" | ">>") => {
+            Ex::Un("+", inner) => self.enum_type(inner),
+            Ex::Bin(op, left, right) if matches!(*op, "|" | "&" | "^") => {
                 if self.enum_type(left).is_some() && (enum_const_int(right).is_some() || self.enum_type(right).is_some()) {
                     self.enum_type(left)
                 } else if self.enum_type(right).is_some() && (enum_const_int(left).is_some() || self.enum_type(left).is_some()) {
@@ -4971,10 +11744,22 @@ impl Emit<'_> {
             }
             self.done.insert(k);
         } else if let Some(c) = latch_condition {
+            // The branch reads the pre-materialization expression. If the
+            // latch also updates one of its inputs, snapshot the test before
+            // the simultaneous register assignments are emitted.
+            let raw = match &latch_term {
+                Term::Cond { cond, .. } => Some(if latch_repeats == Some(true) { cond.clone() } else { negate(cond.clone()) }),
+                _ => None,
+            };
+            let snapshot = raw.filter(|condition| self.mat[k].iter().any(|(reg, _)|
+                mentions(condition, &var(&reg_name(*reg)))));
+            let test_name = format!("loop_test_{ba:X}");
+            if snapshot.is_some() { self.line(ind, ba, format!("int {test_name};")); }
             self.line(ind, ba, "do {".into());
             self.emit(h, k, ind + 1, lp);
-            self.block_stmts(k, ind + 1);
-            self.line(ind, ba, format!("}} while ({});", self.fmt.show(&c)));
+            self.block_stmts_with_test(k, ind + 1, snapshot.as_ref().map(|test| (test_name.as_str(), test)));
+            let shown = if snapshot.is_some() { test_name } else { self.fmt.show(&c) };
+            self.line(ind, ba, format!("}} while ({shown});"));
             self.done.insert(k);
         } else {
             // header-tested or plain infinite loop
@@ -5049,19 +11834,18 @@ impl Emit<'_> {
     /// return, exit to one shared continuation, or fall through to the next
     /// case. Cases can also conditionally break to a shared exit or return from
     /// a single-entry return block; other branching keeps the goto fallback.
-    fn emit_flat_switch(&mut self, dispatch: usize, addr: u64, expression: &Ex, targets: &[u64], ind: usize) -> Option<usize> {
+    fn emit_flat_switch(&mut self, dispatch: usize, addr: u64, expression: &Ex, targets: &[u64], base: i64, ind: usize) -> Option<usize> {
         enum GuardedExit {
             Break { when_taken: bool },
             Return { when_taken: bool, block: usize, value: Option<Ex> },
         }
         if targets.is_empty() { return None; }
         let enum_ty = self.enum_type(expression);
-        let indices = self.switch_case_indices.get(&addr);
         let mut cases: Vec<(usize, Vec<i64>)> = Vec::new();
         for (ordinal, target) in targets.iter().enumerate() {
             let Some(&block) = self.idx.get(target) else { return None };
             if block <= dispatch || self.done.contains(&block) || self.labels.contains(target) { return None; }
-            let case_value = indices.and_then(|values| values.get(ordinal).copied()).unwrap_or(ordinal as i64);
+            let case_value = base.checked_add(ordinal as i64)?;
             if let Some((_, values)) = cases.iter_mut().find(|(known, _)| *known == block) {
                 values.push(case_value);
             } else {
@@ -5264,13 +12048,25 @@ impl Emit<'_> {
         let ta = o.term_addr;
         let next_start = self.f.blocks.get(i + 1).map(|b| b.start);
         match term {
+            Term::CondRet { cond, value, fall } => {
+                self.line(ind, ta, format!("if ({}) {{", self.fmt.show(&cond)));
+                let result = value.map(|v| format!("return {};", self.fmt.show(&self.enumize(v))))
+                    .unwrap_or_else(|| "return;".into());
+                self.line(ind + 1, ta, result);
+                self.line(ind, ta, "}".into());
+                if Some(fall) != next_start { self.goto(ind, ta, fall, lp, None); }
+                i + 1
+            }
             Term::Ret(v) => {
                 let t = match v {
                     Some(Ex::Num(value)) => {
                         let rendered = self.enum_return.as_ref().and_then(|ty| self.enum_constants.get(ty).and_then(|values| values.get(&value)).map(|member| format!("{ty}::{member}"))).unwrap_or_else(|| self.fmt.show(&Ex::Num(value)));
                         format!("return {rendered};")
                     }
-                    Some(e) => format!("return {};", self.fmt.show(&e)),
+                    Some(e) => {
+                        let value = self.enumize(e);
+                        format!("return {};", self.fmt.show(&value))
+                    }
                     None => "return;".into(),
                 };
                 self.line(ind, ta, t);
@@ -5279,15 +12075,27 @@ impl Emit<'_> {
             Term::Stop => i + 1,
             Term::Indirect(e) => {
                 if let Some(ts) = self.switches.get(&ta).cloned() {
-                    if let Some(next) = self.emit_flat_switch(i, ta, &e, &ts, ind) {
+                    let selector = switch_table_selector(&e);
+                    let Some(expression) = selector.as_ref() else {
+                        self.line(ind, ta, format!("goto *{}; // unresolved switch selector", self.fmt.at(&e, 3)));
+                        for (index, target) in ts.iter().enumerate() {
+                            self.labels.insert(*target);
+                            self.line(ind, ta, format!("// table[{index}] -> L_{target:X}"));
+                        }
+                        return i + 1;
+                    };
+                    let base = self.switch_bases.get(&ta).copied().unwrap_or(0);
+                    let adjusted = (base != 0).then(|| Ex::Bin("+",
+                        Box::new(Ex::Cast("int64_t", Box::new(expression.clone()))), Box::new(Ex::Num(base))));
+                    let expression = adjusted.as_ref().unwrap_or(expression);
+                    if let Some(next) = self.emit_flat_switch(i, ta, expression, &ts, base, ind) {
                         return next;
                     }
-                    let enum_ty = self.enum_type(&e);
-                    self.line(ind, ta, format!("switch ({}) {{ // jump table, {} targets", self.fmt.at(&e, 3), ts.len()));
-                    let indices = self.switch_case_indices.get(&ta);
+                    let enum_ty = self.enum_type(expression);
+                    self.line(ind, ta, format!("switch ({}) {{ // jump table, {} targets", self.fmt.at(expression, 3), ts.len()));
                     for (k, t) in ts.iter().enumerate() {
                         self.labels.insert(*t);
-                        let case_value = indices.and_then(|values| values.get(k).copied()).unwrap_or(k as i64);
+                        let case_value = base + k as i64;
                         let label = enum_ty.as_ref().and_then(|ty| self.enum_constants.get(ty).and_then(|values| values.get(&case_value).map(|member| format!("{ty}::{member}")))).unwrap_or_else(|| case_value.to_string());
                         self.line(ind + 1, ta, format!("case {label}: goto L_{t:X};"));
                     }
@@ -5314,6 +12122,46 @@ impl Emit<'_> {
                 let c = self.cond_for(i).unwrap();
                 let ti = self.idx.get(&taken).copied();
                 let fi = self.idx.get(&fall).copied();
+                // Preserve loop exits before attempting to fold a forward
+                // branch into an if. A jump-only block can represent the
+                // same exit even when it lies inside the loop's address span.
+                if let Some((head, exit)) = lp {
+                    let is_exit = |block: Option<usize>| block.is_some_and(|b| {
+                        b == exit || (b > head && b < exit && self.outs[b].stmts.is_empty()
+                            && self.mat[b].is_empty()
+                            && matches!(&self.outs[b].term, Term::Jmp(t) | Term::Fall(t)
+                                if self.idx.get(t) == Some(&exit)))
+                    });
+                    let taken_exit = is_exit(ti);
+                    let fall_exit = is_exit(fi);
+                    if taken_exit || fall_exit {
+                        if taken_exit && fall_exit {
+                            self.line(ind, ta, "break;".into());
+                        } else {
+                            let condition = if taken_exit { c.clone() } else { negate(c.clone()) };
+                            self.line(ind, ta, format!("if ({}) break;", self.fmt.show(&condition)));
+                            let other = if taken_exit { fall } else { taken };
+                            // A single-entry trampoline immediately after the
+                            // branch has been accounted for by the break.
+                            // Skip it in the linear walk as well.
+                            let trampoline = if taken_exit { ti } else { fi };
+                            let skip = trampoline.filter(|b| *b == i + 1 && *b < exit)
+                                .filter(|b| {
+                                    let address = self.f.blocks[*b].start;
+                                    self.f.blocks.iter().enumerate().all(|(p, block)|
+                                        p == i || !block.succs.iter().any(|(target, _)| *target == address))
+                                });
+                            if let Some(b) = skip {
+                                self.done.insert(b);
+                            }
+                            let sequential = skip.and_then(|b| self.f.blocks.get(b + 1).map(|v| v.start));
+                            if Some(other) != next_start && Some(other) != sequential {
+                                self.goto(ind, ta, other, lp, None);
+                            }
+                        }
+                        return i + 1;
+                    }
+                }
                 // forward skip inside this region: if (!c) { fallthrough part }
                 if let (Some(t), Some(fi)) = (ti, fi) {
                     if fi == i + 1 && t > i + 1 && t <= hi && !self.has_back_target(i + 1, t) {
@@ -5327,8 +12175,25 @@ impl Emit<'_> {
                             self.suppress.insert(last);
                             self.emit(i + 1, t, ind + 1, lp);
                             self.line(ind, ta, "} else {".into());
+                            let start = self.lines.len();
                             self.emit(t, e, ind + 1, lp);
-                            self.line(ind, ta, "}".into());
+                            // Fold a sole nested conditional into an else-if.
+                            // Keep labels and other statements in their original scope.
+                            let chain = self.lines.get(start).is_some_and(|l|
+                                l.indent == ind + 1 && l.text.starts_with("if (") && l.text.ends_with(" {"))
+                                && self.lines.last().is_some_and(|l| l.indent == ind + 1 && l.text == "}")
+                                && !self.lines[start..self.lines.len() - 1].iter().any(|l|
+                                    l.indent <= ind || (l.indent == ind + 1 && l.text == "}"));
+                            if chain {
+                                let first = self.lines.remove(start);
+                                let opener = &mut self.lines[start - 1];
+                                opener.text = format!("}} else {}", first.text);
+                                opener.addr = first.addr;
+                                opener.pc_addr = first.pc_addr;
+                                for line in &mut self.lines[start..] { line.indent -= 1; }
+                            } else {
+                                self.line(ind, ta, "}".into());
+                            }
                             return e;
                         }
                         self.line(ind, ta, format!("if ({}) {{", self.fmt.show(&negate(c))));
@@ -5399,6 +12264,104 @@ pub fn decompile_with_variable_types(
     decompile_inner(bin, an, names, f, conv, comp_note, &enums, &all_structs, var_types)
 }
 
+/// Recover a bounded set of direct callee return types before lifting a
+/// function. This also serves headless and agent requests without a UI cache.
+pub fn decompile_with_callee_summaries(
+    bin: &Binary, an: &Analysis, names: &HashMap<u64, (String, NameKind)>, f: &Function,
+    conv: CallConv, comp_note: &str, structs: &[crate::types::StructDef],
+    var_types: &HashMap<String, String>,
+) -> Decompiled {
+    decompile_with_cached_callees(bin, an, names, f, conv, comp_note, structs, var_types, &mut CalleeSummaryCache::default())
+}
+
+/// Reuse only within a batch with the same binary, names and type annotations.
+#[derive(Default)]
+pub struct CalleeSummaryCache {
+    entries: HashMap<(u64, usize), Option<(String, Vec<String>, Vec<crate::types::StructDef>)>>,
+    hits: usize,
+    misses: usize,
+}
+
+impl CalleeSummaryCache {
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.hits, self.misses, self.entries.len())
+    }
+}
+
+pub fn decompile_with_cached_callees(
+    bin: &Binary, an: &Analysis, names: &HashMap<u64, (String, NameKind)>, f: &Function,
+    conv: CallConv, comp_note: &str, structs: &[crate::types::StructDef],
+    var_types: &HashMap<String, String>, cache: &mut CalleeSummaryCache,
+) -> Decompiled {
+    fn visit(
+        bin: &Binary, an: &Analysis, names: &HashMap<u64, (String, NameKind)>, address: u64,
+        conv: CallConv, structs: &[crate::types::StructDef], var_types: &HashMap<String, String>,
+        depth: usize, budget: usize, seen: &mut HashSet<u64>, summaries: &mut HashMap<String, String>,
+        layouts: &mut Vec<crate::types::StructDef>,
+        cache: &mut CalleeSummaryCache,
+    ) {
+        const MAX_DEPTH: usize = 3;
+        const MAX_CHILDREN: usize = 8;
+        const MAX_INSTRUCTIONS: usize = 256;
+        if depth > MAX_DEPTH || seen.len() >= budget || !seen.insert(address) { return; }
+        let Some(function) = an.functions.get(&address) else { return };
+        if function.kind == crate::analysis::FuncKind::Import || function.insn_count > MAX_INSTRUCTIONS { return; }
+        let key = (address, depth);
+        let result = if let Some(result) = cache.entries.get(&key) {
+            cache.hits += 1;
+            result.clone()
+        } else {
+            cache.misses += 1;
+            for &target in function.calls.iter().take(MAX_CHILDREN) {
+                visit(bin, an, names, target, conv, structs, var_types, depth + 1, budget, seen, summaries, layouts, cache);
+            }
+            let mut available = structs.to_vec();
+            available.extend(layouts.iter().filter(|layout| !structs.iter().any(|s| s.name == layout.name)).cloned());
+            let result = decompile_with_return_summaries(
+                bin, an, names, function, conv, "", &available, var_types, summaries,
+            );
+            let recovered = result.inferred_dependencies.into_iter()
+                .chain(result.inferred_records.into_iter().map(|(_, def)| def)).collect();
+            let result = Some((result.return_type.filter(|ty| ty != "void").unwrap_or_default(),
+                result.parameter_types, recovered));
+            // Leaf summaries are independent of traversal order and budgets.
+            if function.calls.is_empty() && cache.entries.len() < 32_768 {
+                cache.entries.insert(key, result.clone());
+            }
+            result
+        };
+        if let Some((ty, parameters, recovered)) = result {
+            for layout in recovered {
+                if !layouts.iter().any(|existing| existing.name == layout.name)
+                    && !structs.iter().any(|existing| existing.name == layout.name) {
+                    layouts.push(layout);
+                }
+            }
+            let name = names.get(&address).map(|(name, _)| display_symbol(name))
+                .unwrap_or_else(|| format!("sub_{address:X}"));
+            let name = name.trim_start_matches("__imp_").trim_start_matches('_');
+            if !name.is_empty() {
+                for (index, parameter) in parameters.iter().enumerate() {
+                    summaries.insert(function_parameter_summary_key(name, index), parameter.clone());
+                }
+                if !ty.is_empty() { summaries.insert(name.to_string(), ty); }
+            }
+        }
+    }
+    let mut seen = HashSet::from([f.start]);
+    let mut summaries = HashMap::new();
+    let mut layouts = Vec::new();
+    // Dense dispatches frequently tail-call one small function per case.
+    // Give those direct callees room while keeping recursion bounded.
+    let budget = if an.switches_by_function.contains_key(&f.start) { 32 } else { 8 };
+    for &target in f.calls.iter().take(budget) {
+        visit(bin, an, names, target, conv, structs, var_types, 1, budget, &mut seen, &mut summaries, &mut layouts, cache);
+    }
+    let mut available = structs.to_vec();
+    available.extend(layouts);
+    decompile_with_return_summaries(bin, an, names, f, conv, comp_note, &available, var_types, &summaries)
+}
+
 /// Decompile using return types already recovered for other functions in the
 /// current analysis session. Explicit prototypes retain precedence.
 pub fn decompile_with_return_summaries(
@@ -5409,7 +12372,10 @@ pub fn decompile_with_return_summaries(
     let mut typed_names = var_types.clone();
     for (name, ty) in return_types {
         if !name.is_empty() && !ty.is_empty() && ty != "void" {
-            typed_names.insert(function_return_summary_key(name), ty.clone());
+            let key = if name.starts_with("\u{1f}lens_function_parameter:") {
+                name.clone()
+            } else { function_return_summary_key(name) };
+            typed_names.insert(key, ty.clone());
         }
     }
     decompile_with_variable_types(bin, an, names, f, conv, comp_note, structs, &typed_names)
@@ -5417,6 +12383,28 @@ pub fn decompile_with_return_summaries(
 
 fn function_return_summary_key(name: &str) -> String {
     format!("\u{1f}lens_function_return:{name}")
+}
+
+pub(crate) fn function_parameter_summary_key(name: &str, index: usize) -> String {
+    format!("\u{1f}lens_function_parameter:{name}:{index}")
+}
+
+fn a64_vector_registers(bin: &Binary, function: &Function) -> HashSet<u8> {
+    let mut registers = HashSet::new();
+    if bin.arch != crate::loader::Arch::Arm64 { return registers; }
+    for address in function.blocks.iter().flat_map(|block| &block.insns) {
+        let Some(ins) = crate::multiarch::one(bin, *address) else { continue; };
+        for operand in ins.ops.split(',').map(str::trim) {
+            if let Some((register, shape)) = operand.split_once('.') {
+                if shape.ends_with(['b', 'h', 's', 'd']) || shape.contains('[') {
+                    if let Some(index) = register.strip_prefix('v').and_then(|n| n.parse::<u8>().ok()).filter(|n| *n < 32) {
+                        registers.insert(index);
+                    }
+                }
+            }
+        }
+    }
+    registers
 }
 
 fn float_register_types(bin: &Binary, function: &Function) -> HashMap<String, String> {
@@ -5429,10 +12417,18 @@ fn float_register_types(bin: &Binary, function: &Function) -> HashMap<String, St
         return HashMap::new();
     }
     let mut types = HashMap::<String, Option<&'static str>>::new();
+    let a64_vectors = a64_vector_registers(bin, function);
     for block in &function.blocks {
         for addr in &block.insns {
             let Some(ins) = crate::multiarch::one(bin, *addr) else { continue };
             if aarch64 {
+                // Integer reductions use scalar S/D register views of the
+                // vector bank. FMOV between a GPR and that bank is a bit
+                // transfer and does not establish a floating-point type.
+                let operands: Vec<_> = ins.ops.split(',').map(str::trim).collect();
+                if ins.mnemonic.starts_with("addv") || (ins.mnemonic == "fmov"
+                    && operands.iter().any(|op| op.starts_with('w') || op.starts_with('x')))
+                { continue; }
                 for operand in ins.ops.split(',') {
                     let token = operand.trim().trim_start_matches('$').trim_start_matches('%');
                     let (prefix, ty) = if token.starts_with('s') { ("s", "float") }
@@ -5527,7 +12523,377 @@ fn float_register_types(bin: &Binary, function: &Function) -> HashMap<String, St
             }
         }
     }
+    for register in a64_vectors { types.remove(&format!("v{register}")); }
     types.into_iter().filter_map(|(name, ty)| ty.map(|ty| (name, ty.to_string()))).collect()
+}
+
+/// Propagate the x86 direction flag across blocks. A mask of 1 means clear,
+/// 2 means set, 3 means either, and 0 means the block is unreachable.
+fn x87_same_memory(a: &Instruction, b: &Instruction) -> bool {
+    a.memory_base() == b.memory_base() && a.memory_index() == b.memory_index()
+        && a.memory_index_scale() == b.memory_index_scale()
+        && a.memory_displacement64() == b.memory_displacement64()
+        && a.memory_segment() == b.memory_segment()
+}
+
+/// Recognize the compiler's save/round-toward-zero/restore sequence. Only
+/// remove the scratch operations when the scratch register is overwritten
+/// and the remaining block immediately returns the stored integer.
+fn x87_truncation_sequences(instructions: &[Instruction]) -> HashMap<u64, usize> {
+    let mut sequences = HashMap::new();
+    for (i, w) in instructions.windows(8).enumerate() {
+        let [save, load, mask, store, set, convert, restore, result] = w else { continue };
+        if save.mnemonic() != Mnemonic::Fnstcw || load.mnemonic() != Mnemonic::Movzx
+            || mask.mnemonic() != Mnemonic::Or || store.mnemonic() != Mnemonic::Mov
+            || set.mnemonic() != Mnemonic::Fldcw || convert.mnemonic() != Mnemonic::Fistp
+            || restore.mnemonic() != Mnemonic::Fldcw || result.mnemonic() != Mnemonic::Mov
+            || save.op_kind(0) != OpKind::Memory || load.op_kind(0) != OpKind::Register
+            || load.op_kind(1) != OpKind::Memory || mask.op_kind(0) != OpKind::Register
+            || mask.op_kind(1) != OpKind::Immediate32 || mask.immediate(1) != 0xc00
+            || store.op_kind(0) != OpKind::Memory || store.op_kind(1) != OpKind::Register
+            || set.op_kind(0) != OpKind::Memory || convert.op_kind(0) != OpKind::Memory
+            || restore.op_kind(0) != OpKind::Memory || result.op_kind(0) != OpKind::Register
+            || result.op_kind(1) != OpKind::Memory { continue; }
+        let scratch = load.op0_register().full_register();
+        if mask.op0_register().full_register() != scratch || store.op1_register().full_register() != scratch
+            || result.op0_register().full_register() != scratch || result.op0_register().size() < 4
+            || store.op1_register().size() != 2 || !x87_same_memory(save, load)
+            || !x87_same_memory(save, restore) || !x87_same_memory(store, set)
+            || !x87_same_memory(convert, result) || x87_same_memory(save, store)
+            || x87_same_memory(save, convert) || x87_same_memory(store, convert)
+            || !matches!(save.memory_base().full_register(), Register::RSP | Register::RBP)
+            || save.memory_base() != store.memory_base() || save.memory_base() != convert.memory_base()
+            || save.memory_index() != Register::None || store.memory_index() != Register::None
+            || convert.memory_index() != Register::None { continue; }
+        let disjoint = |a: &Instruction, a_size: u64, b: &Instruction, b_size: u64| {
+            let a = a.memory_displacement64() as i64;
+            let b = b.memory_displacement64() as i64;
+            a.checked_add(a_size as i64).is_some_and(|end| end <= b)
+                || b.checked_add(b_size as i64).is_some_and(|end| end <= a)
+        };
+        let width = convert.memory_size().size() as u64;
+        if !matches!(width, 2 | 4 | 8) || !disjoint(save, 2, store, 2)
+            || !disjoint(save, 2, convert, width) || !disjoint(store, 2, convert, width) { continue; }
+        let tail = &instructions[i + 8..];
+        if !tail.iter().all(|ins| matches!(ins.mnemonic(), Mnemonic::Pop | Mnemonic::Leave |
+            Mnemonic::Nop | Mnemonic::Ret) || (ins.mnemonic() == Mnemonic::Add
+                && ins.op_kind(0) == OpKind::Register && ins.op0_register().full_register() == Register::RSP
+                && matches!(ins.op_kind(1), OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32)))
+            || !tail.last().is_some_and(|ins| ins.mnemonic() == Mnemonic::Ret) { continue; }
+        sequences.insert(save.ip(), i + 5);
+    }
+    sequences
+}
+
+fn x87_register_index(register: Register) -> Option<u8> {
+    register.is_st().then(|| (register as u32 - Register::ST0 as u32) as u8)
+}
+
+/// Recognize the legacy FCOM/status-word/SAHF idiom when AX's status
+/// value is dead and the consumer uses only the comparison flags SAHF
+/// transfers from C0/C2/C3. Other status-word uses remain opaque.
+fn x87_legacy_sequences(instructions: &[Instruction]) -> HashMap<u64, (u64, u64)> {
+    let mut result = HashMap::new();
+    let mut factory = InstructionInfoFactory::new();
+    for (i, compare) in instructions.iter().enumerate() {
+        if !matches!(compare.mnemonic(), Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fcompp |
+            Mnemonic::Fucom | Mnemonic::Fucomp | Mnemonic::Fucompp) { continue; }
+        let Some(status) = instructions.get(i + 1) else { continue };
+        if status.mnemonic() != Mnemonic::Fnstsw || status.op_kind(0) != OpKind::Register
+            || status.op0_register() != Register::AX { continue; }
+        let mut j = i + 2;
+        if let Some(clear) = instructions.get(j).filter(|ins| ins.mnemonic() == Mnemonic::Xor
+            && ins.op_kind(0) == OpKind::Register && ins.op_kind(1) == OpKind::Register
+            && ins.op0_register() == ins.op1_register() && ins.op0_register().full_register() != Register::RAX) {
+            let _ = clear;
+            j += 1;
+        }
+        let Some(sahf) = instructions.get(j).filter(|ins| ins.mnemonic() == Mnemonic::Sahf) else { continue };
+        let mut ax_dead = false;
+        let mut flags_live = true;
+        let mut valid = true;
+        for ins in &instructions[j + 1..] {
+            if flags_live {
+                let read = ins.rflags_read();
+                if read & (iced_x86::RflagsBits::SF | iced_x86::RflagsBits::OF | iced_x86::RflagsBits::AF) != 0 {
+                    valid = false; break;
+                }
+                if ins.rflags_modified() & 0x3ff != 0 { flags_live = false; }
+            }
+            if !ax_dead {
+                let info = factory.info(ins);
+                let mut kills = false;
+                for used in info.used_registers() {
+                    let reg = used.register();
+                    if reg.full_register() != Register::RAX { continue; }
+                    let touches_high = matches!(reg, Register::AH | Register::AX | Register::EAX | Register::RAX);
+                    if !touches_high { continue; }
+                    if matches!(used.access(), OpAccess::Read | OpAccess::ReadWrite | OpAccess::ReadCondWrite | OpAccess::CondRead) {
+                        valid = false; break;
+                    }
+                    if matches!(used.access(), OpAccess::Write) { kills = true; }
+                }
+                if !valid { break; }
+                ax_dead = kills;
+                if !ax_dead && matches!(ins.flow_control(), iced_x86::FlowControl::ConditionalBranch |
+                    iced_x86::FlowControl::UnconditionalBranch | iced_x86::FlowControl::Call |
+                    iced_x86::FlowControl::Return | iced_x86::FlowControl::IndirectBranch) {
+                    valid = false; break;
+                }
+            }
+            if ax_dead && !flags_live { break; }
+        }
+        if valid && ax_dead { result.insert(compare.ip(), (status.ip(), sahf.ip())); }
+    }
+    result
+}
+
+fn x87_flag_compare(m: Mnemonic) -> bool {
+    matches!(m, Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip)
+}
+
+fn x87_supported(m: Mnemonic) -> bool {
+    if x87_flag_compare(m) { return true; }
+    matches!(m, Mnemonic::Fiadd | Mnemonic::Fisub | Mnemonic::Fisubr | Mnemonic::Fimul | Mnemonic::Fidiv | Mnemonic::Fidivr |
+        Mnemonic::Fld | Mnemonic::Fild | Mnemonic::Fld1 | Mnemonic::Fldz |
+        Mnemonic::Fst | Mnemonic::Fstp | Mnemonic::Fisttp | Mnemonic::Fxch |
+        Mnemonic::Fchs | Mnemonic::Fabs | Mnemonic::Fsqrt |
+        Mnemonic::Fadd | Mnemonic::Faddp | Mnemonic::Fsub | Mnemonic::Fsubp |
+        Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fmul | Mnemonic::Fmulp |
+        Mnemonic::Fdiv | Mnemonic::Fdivp | Mnemonic::Fdivr | Mnemonic::Fdivrp)
+}
+
+fn x87_instruction(ins: &Instruction) -> bool {
+    ins.fpu_stack_increment_info().writes_top()
+        || (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Register && ins.op_register(i).is_st())
+        || x87_supported(ins.mnemonic())
+}
+
+/// Propagate x87 stack depth across control-flow edges. Conflicting shapes
+/// remain unknown, so the lifter retains the original opaque instruction.
+fn x87_depth_inputs(bin: &Binary, f: &Function, index: &HashMap<u64, usize>) -> Vec<Option<u8>> {
+    let n = f.blocks.len();
+    let mut incoming = vec![None::<i16>; n];
+    if n == 0 { return vec![]; }
+    incoming[0] = Some(0);
+    let mut work = vec![0];
+    while let Some(block) = work.pop() {
+        let mut depth = incoming[block].unwrap_or(-1);
+        let instructions: Vec<_> = f.blocks[block].insns.iter().filter_map(|a| decode_at(bin, *a).map(|v| v.0)).collect();
+        let truncations = x87_truncation_sequences(&instructions);
+        let conversions: HashSet<_> = truncations.values().map(|&i| instructions[i].ip()).collect();
+        let legacy = x87_legacy_sequences(&instructions);
+        for ins in &instructions {
+            if depth < 0 { break; }
+            if legacy.contains_key(&ins.ip()) {
+                let pop = ins.fpu_stack_increment_info().increment();
+                let need = if matches!(ins.mnemonic(), Mnemonic::Fcompp | Mnemonic::Fucompp) { 2 } else { 1 };
+                if depth < need || pop < 0 { depth = -1; break; }
+                depth -= pop as i16;
+                continue;
+            }
+            if conversions.contains(&ins.ip()) {
+                if depth == 0 { depth = -1; break; }
+                depth -= 1;
+                continue;
+            }
+            if ins.mnemonic() == Mnemonic::Call && depth != 0 { depth = -1; break; }
+            if !x87_instruction(&ins) { continue; }
+            if !x87_supported(ins.mnemonic()) { depth = -1; break; }
+            let valid = (0..ins.op_count()).all(|i| ins.op_kind(i) != OpKind::Register
+                || x87_register_index(ins.op_register(i)).is_some_and(|slot| i16::from(slot) < depth));
+            let effect = ins.fpu_stack_increment_info();
+            let next = depth - effect.increment() as i16;
+            let push = matches!(ins.mnemonic(), Mnemonic::Fld | Mnemonic::Fild | Mnemonic::Fld1 | Mnemonic::Fldz);
+            let needs_second = matches!(ins.mnemonic(), Mnemonic::Faddp | Mnemonic::Fsubp | Mnemonic::Fsubrp |
+                Mnemonic::Fmulp | Mnemonic::Fdivp | Mnemonic::Fdivrp | Mnemonic::Fxch);
+            if !valid || (!push && depth == 0) || (needs_second && depth < 2)
+                || effect.conditional() || !(0..=8).contains(&next) { depth = -1; break; }
+            depth = next;
+        }
+        for (target, _) in &f.blocks[block].succs {
+            let Some(&next) = index.get(target) else { continue };
+            let merged = match incoming[next] { None => depth, Some(old) if old == depth => old, _ => -1 };
+            if incoming[next] != Some(merged) { incoming[next] = Some(merged); work.push(next); }
+        }
+    }
+    incoming.into_iter().map(|d| d.and_then(|d| u8::try_from(d).ok())).collect()
+}
+
+fn x86_direction_inputs(bin: &Binary, f: &Function, index: &HashMap<u64, usize>) -> Vec<Option<bool>> {
+    let mut incoming = vec![0u8; f.blocks.len()];
+    if incoming.is_empty() { return vec![]; }
+    incoming[0] = 1; // The platform calling conventions require DF clear on entry.
+    let mut work = vec![0];
+    while let Some(block) = work.pop() {
+        let mut state = incoming[block];
+        for addr in &f.blocks[block].insns {
+            let Some((ins, _)) = decode_at(bin, *addr) else { state = 3; continue };
+            state = match ins.mnemonic() {
+                Mnemonic::Cld => 1,
+                Mnemonic::Std => 2,
+                Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq | Mnemonic::Call => 3,
+                _ => state,
+            };
+        }
+        for (target, _) in &f.blocks[block].succs {
+            if let Some(&next) = index.get(target) {
+                let merged = incoming[next] | state;
+                if merged != incoming[next] { incoming[next] = merged; work.push(next); }
+            }
+        }
+    }
+    incoming.into_iter().map(|state| match state { 1 => Some(false), 2 => Some(true), _ => None }).collect()
+}
+
+/// Compute which GPRs are known to have cleared upper halves on every
+/// incoming path. A conditional or unknown write conservatively kills facts.
+fn x64_zero_upper_inputs(bin: &Binary, f: &Function, index: &HashMap<u64, usize>, conv: CallConv) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let n = f.blocks.len();
+    if n == 0 { return (vec![], vec![], vec![]); }
+    let mut factory = InstructionInfoFactory::new();
+    let mut transfers = Vec::with_capacity(n);
+    let mut full_reads = Vec::with_capacity(n);
+    for block in &f.blocks {
+        let mut kill = 0u32;
+        let mut gen = 0u32;
+        let mut read_before_write = 0u32;
+        let mut defined = 0u32;
+        for address in &block.insns {
+            let Some((ins, _)) = decode_at(bin, *address) else { kill = u32::MAX; gen = 0; continue; };
+            let info = factory.info(&ins);
+            let mut written = 0u32;
+            for used in info.used_registers() {
+                let reg = used.register();
+                if reg.is_gpr() && reg.size() == 8 {
+                    if let Some(i) = reg_index(reg).filter(|i| *i < 16) {
+                        if matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
+                            read_before_write |= (1 << i) & !defined;
+                        }
+                    }
+                }
+                if reg.is_gpr() && reg.size() >= 4 && matches!(used.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
+                    if let Some(i) = reg_index(reg).filter(|i| *i < 16) { written |= 1 << i; }
+                }
+            }
+            if ins.mnemonic() == Mnemonic::Call {
+                let volatile: &[u8] = if conv == CallConv::Win64 { &[0, 1, 2, 8, 9, 10, 11] } else { &[0, 1, 2, 6, 7, 8, 9, 10, 11] };
+                for &i in volatile { written |= 1 << i; }
+            }
+            kill |= written;
+            gen &= !written;
+            // iced represents 32-bit writes as full-register writes in x64.
+            // Inspect explicit operands to recover the actual write width.
+            for operand in 0..ins.op_count() {
+                if ins.op_kind(operand) != OpKind::Register { continue; }
+                let reg = ins.op_register(operand);
+                let access = info.op_access(operand);
+                let unconditional = matches!(access, OpAccess::Write | OpAccess::ReadWrite)
+                    || (operand == 0 && format!("{:?}", ins.mnemonic()).starts_with("Cmov"));
+                if reg.is_gpr() && reg.size() >= 4 && unconditional {
+                    if let Some(i) = reg_index(reg).filter(|i| *i < 16) { defined |= 1 << i; }
+                }
+                if reg.is_gpr() && reg.size() == 4 && unconditional {
+                    if let Some(i) = reg_index(reg).filter(|i| *i < 16) { gen |= 1 << i; }
+                }
+            }
+        }
+        transfers.push((kill, gen));
+        full_reads.push((read_before_write, defined));
+    }
+    let mut incoming = vec![None; n];
+    incoming[0] = Some(0u32);
+    let mut work = vec![0];
+    while let Some(block) = work.pop() {
+        let (kill, gen) = transfers[block];
+        let output = (incoming[block].unwrap_or(0) & !kill) | gen;
+        for (target, _) in &f.blocks[block].succs {
+            let Some(&next) = index.get(target) else { continue };
+            let merged = Some(incoming[next].map_or(output, |old| old & output));
+            if merged != incoming[next] { incoming[next] = merged; work.push(next); }
+        }
+    }
+    let mut needed = vec![0u32; n];
+    let mut needed_out = vec![0u32; n];
+    let mut predecessors = vec![Vec::new(); n];
+    for (block, data) in f.blocks.iter().enumerate() {
+        for (target, _) in &data.succs {
+            if let Some(&next) = index.get(target) { predecessors[next].push(block); }
+        }
+    }
+    let mut work: Vec<usize> = (0..n).collect();
+    while let Some(block) = work.pop() {
+        let out = f.blocks[block].succs.iter().filter_map(|(target, _)| index.get(target))
+            .fold(0, |mask, next| mask | needed[*next]);
+        let (reads, writes) = full_reads[block];
+        let input = reads | (out & !writes);
+        needed_out[block] = out;
+        if needed[block] != input {
+            needed[block] = input;
+            work.extend(predecessors[block].iter().copied());
+        }
+    }
+    // Materialize an edge value only when a join loses the zero-upper
+    // fact. Uniform joins can retain the fact without changing expressions.
+    for (block, data) in f.blocks.iter().enumerate() {
+        needed_out[block] = data.succs.iter().filter_map(|(target, _)| index.get(target))
+            .fold(0, |mask, next| mask | (needed[*next] & !incoming[*next].unwrap_or(0)));
+    }
+    let outgoing = transfers.iter().enumerate().map(|(i, (kill, gen))|
+        (incoming[i].unwrap_or(0) & !kill) | gen).collect();
+    (incoming.into_iter().map(|state| state.unwrap_or(0)).collect(), needed_out, outgoing)
+}
+
+/// Recover a comparison carried through the CFG. Its operands are captured
+/// at the comparison when needed, so later memory or register writes cannot
+/// change the flags reconstructed in a successor.
+fn x86_incoming_comparisons(bin: &Binary, f: &Function, index: &HashMap<u64, usize>) -> Vec<Option<Instruction>> {
+    let n = f.blocks.len();
+    if n == 0 { return vec![]; }
+    let decoded: Vec<Vec<Option<Instruction>>> = f.blocks.iter().map(|block| block.insns.iter()
+        .map(|addr| decode_at(bin, *addr).map(|(ins, _)| ins)).collect()).collect();
+    let mut comparisons = HashMap::new();
+    for ins in decoded.iter().flatten().flatten() {
+        let immediate = matches!(ins.op_kind(1), OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32
+            | OpKind::Immediate64 | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32to64);
+        if x87_flag_compare(ins.mnemonic()) || (matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
+            && matches!(ins.op_kind(0), OpKind::Register | OpKind::Memory)
+            && (matches!(ins.op_kind(1), OpKind::Register | OpKind::Memory) || immediate)) {
+            comparisons.insert(ins.ip(), *ins);
+        }
+    }
+    // Outer None means unreachable. Inner None means flags are unknown.
+    let mut incoming: Vec<Option<Option<u64>>> = vec![None; n];
+    incoming[0] = Some(None);
+    let mut work = vec![0];
+    while let Some(block) = work.pop() {
+        let mut state = incoming[block].unwrap();
+        for instruction in &decoded[block] {
+            let Some(ins) = instruction else { state = None; continue; };
+            if comparisons.contains_key(&ins.ip()) { state = Some(ins.ip()); continue; }
+            if ins.rflags_modified() & 0x3ff != 0 || ins.mnemonic() == Mnemonic::Call { state = None; continue; }
+        }
+        for (target, _) in &f.blocks[block].succs {
+            if let Some(&next) = index.get(target) {
+                let merged = match incoming[next] {
+                    None => Some(state),
+                    Some(old) if old == state => Some(old),
+                    Some(_) => Some(None),
+                };
+                if merged != incoming[next] { incoming[next] = merged; work.push(next); }
+            }
+        }
+    }
+    (0..n).map(|block| {
+        let address = incoming[block]??;
+        let needs_flags = decoded[block].iter().find_map(|ins| {
+            let Some(ins) = ins else { return Some(false); };
+            if ins.rflags_read() & 0x3ff != 0 { Some(true) }
+            else if ins.rflags_modified() & 0x3ff != 0 || ins.mnemonic() == Mnemonic::Call { Some(false) }
+            else { None }
+        }).unwrap_or(false);
+        needs_flags.then(|| comparisons.get(&address).copied()).flatten()
+    }).collect()
 }
 
 fn decompile_inner(
@@ -5544,9 +12910,183 @@ fn decompile_inner(
     let word: i64 = if bin.arch == crate::loader::Arch::M680x { 2 } else if bin.bitness() == 64 { 8 } else { 4 };
     let x86 = bin.arch.is_x86();
     ABI.with(|a| *a.borrow_mut() = Some(if x86 { Abi { names: vec![], word_bytes: (bin.arch.bits() / 8) as u8, ret: RAX, integer_ret: RAX, sp: RSP, args: vec![], float_args: vec![], hard_float: false, float_abi: 0, caller_saved: vec![], callee_saved: vec![], x86: true } } else { generic::abi_for(bin.arch) }));
-    let mut dc = Dc { bin, an, names, conv, word, fp: false, locals: BTreeMap::new(), stack_args: BTreeSet::new(), tmp: 0, dem: Default::default(), spills: BTreeSet::new(), enum_constants };
+    let mut dc = Dc { callee_summaries: var_type_overrides, opaque_operations: BTreeMap::new(), x86_bit_permutations: BTreeSet::new(), callback_slot_types: HashMap::new(), callback_safe_slots: HashSet::new(), x86_call_frames: HashMap::new(), callback_call_targets: HashMap::new(), callback_origins: HashMap::new(), x86_stack_store_widths: HashMap::new(), callback_inputs: HashMap::new(), scalar_stack_types: HashMap::new(), structs, aggregate_temp_types: HashMap::new(), x86_saved_comparisons: HashSet::new(), a64_exclusive_inputs: HashMap::new(), bin, an, names, conv, word, fp: false, locals: BTreeMap::new(), stack_args: BTreeSet::new(), x64_stack_parameters: HashMap::new(), x64_stack_fields: HashMap::new(), x64_indirect_stack: HashMap::new(), x64_packed_float_inputs: HashMap::new(), x87_float_params: HashMap::new(), x87_stack_parameters: HashMap::new(), callee_arguments: HashMap::new(), a64_input_widths: HashMap::new(), a64_vector_regs: HashSet::new(), a64_flag_wide_inputs: HashSet::new(), x86_input_widths: Default::default(), x86_last_return_width: None, x86_float_return: false, x86_return_words: None, x86_return_scalars: None, x86_sret: None, sret_spill_slots: HashSet::new(), x87_return: false, a64_float_return: None, a64_return_hfa: None, a64_return_words: None, a64_packed_results: HashMap::new(), a64_stack_fields: Vec::new(), a64_stack_scalars: Vec::new(), a64_stack_types: HashMap::new(), x86_return_widths: Vec::new(), a64_last_return_width: None, a64_return_widths: Vec::new(), a64_block_zero: HashMap::new(), tmp: 0, dem: Default::default(), spills: BTreeSet::new(), enum_constants };
     let name = names.get(&f.start).map(|n| display_symbol(&n.0)).unwrap_or_else(|| format!("sub_{:X}", f.start));
-    let own_proto = crate::protos::find(&name);
+    // DWARF source names can differ from demangled symbol names, especially
+    // for C++ methods. Address lookup also distinguishes their overloads.
+    let own_proto = crate::protos::for_function(bin, f.start, &name);
+    let float_return = if x86 && word == 8 && matches!(conv, CallConv::SysV64 | CallConv::Win64) && own_proto.is_none() {
+        x86_scalar_float_return(bin, f, names, var_type_overrides)
+    } else if bin.arch == crate::loader::Arch::Arm64 && own_proto.is_none() {
+        a64_scalar_float_return(bin, f, names, var_type_overrides)
+    } else { None };
+    if bin.arch == crate::loader::Arch::Arm64 {
+        if let Some(proto) = &own_proto {
+            let locations = ABI.with(|slot| slot.borrow().as_ref().map(|abi|
+                generic::typed_argument_locations_with_layouts(abi, &proto.params, structs, &mut Vec::new())))
+                .unwrap_or_default();
+            for (index, location) in locations.iter().enumerate() {
+                if let Some(generic::TypedArgLocation::Register(register)) = location {
+                    if let Some(callback) = function_pointer_proto_with_aliases(&proto.params[index].0, structs) {
+                        dc.callback_inputs.insert(reg_name(*register), callback);
+                    }
+                }
+            }
+            for (index, location) in locations.into_iter().enumerate() {
+                let Some(generic::TypedArgLocation::Stack(offset)) = location else { continue };
+                dc.a64_stack_types.insert(offset, (index, proto.params[index].0.clone()));
+                let ty = proto.params[index].0.trim().trim_start_matches("const ")
+                    .trim_start_matches("volatile ");
+                let Some(ty) = ty.strip_prefix("struct ") else {
+                    dc.a64_stack_scalars.push((offset, index, generic::float_abi_type_width(&proto.params[index].0).is_some()));
+                    continue;
+                };
+                let Some(record) = structs.iter().find(|record| record.name == ty) else { continue };
+                if let Some(fields) = generic::a64_record_fields(record, structs, bin.big_endian) {
+                    for (at, size, path, ty, floating) in fields {
+                        dc.a64_stack_fields.push((offset + i64::from(at), size, index, path, ty, floating));
+                    }
+                }
+            }
+        }
+        dc.a64_return_hfa = own_proto.as_ref().and_then(|proto| {
+            let name = unqualified_type(&proto.ret).strip_prefix("struct ")?;
+            let record = structs.iter().find(|record| record.name == name)?;
+            Some((proto.ret.clone(), generic::homogeneous_float_fields(record, structs)?))
+        });
+        dc.a64_return_words = own_proto.as_ref().and_then(|proto| {
+            let name = unqualified_type(&proto.ret).strip_prefix("struct ")?;
+            let record = structs.iter().find(|record| record.name == name)?;
+            Some((proto.ret.clone(), generic::a64_word_return_fields(record, structs, bin.big_endian)?))
+        });
+        dc.a64_float_return = own_proto.as_ref().and_then(|p| match p.ret.trim() {
+            "float" => Some(4), "double" => Some(8), _ => None,
+        }).or(match float_return { Some("float") => Some(4), Some("double") => Some(8), _ => None });
+    }
+    if x86 && word == 8 && conv == CallConv::Win64 {
+        dc.x86_return_scalars = own_proto.as_ref().and_then(|proto| {
+            let name = unqualified_type(&proto.ret).strip_prefix("struct ")?;
+            let record = structs.iter().find(|r| r.name == name)?;
+            let fields = win64_record_fields(record, structs)?.into_iter().map(|(at, _, path, ty)| {
+                let floating = generic::float_abi_type_width(&ty).is_some();
+                (path.trim_start_matches('.').to_string(), Register::RAX, (at * 8) as u8, ty, floating)
+            }).collect();
+            Some((proto.ret.clone(), fields))
+        });
+    }
+    if x86 && word == 8 && matches!(conv, CallConv::SysV64) {
+        dc.x86_return_scalars = own_proto.as_ref().and_then(|proto| {
+            let name = unqualified_type(&proto.ret).strip_prefix("struct ")?;
+            let record = structs.iter().find(|record| record.name == name)?;
+            Some((proto.ret.clone(), sysv_scalar_return_fields(record, structs)?))
+        });
+        dc.x86_return_words = own_proto.as_ref().and_then(|proto| {
+            let name = unqualified_type(&proto.ret).strip_prefix("struct ")?;
+            let record = structs.iter().find(|record| record.name == name)?;
+            let fields = generic::a64_word_return_fields(record, structs, false)?;
+            // SysV classifies aggregates with unaligned fields as MEMORY,
+            // even when the record fits in two integer eightbytes.
+            if fields.iter().any(|(_, _, shift, ty)|
+                generic::integer_abi_type_width(ty, 8).is_none_or(|bits|
+                    u16::from(*shift) % bits != 0)) { return None; }
+            Some((proto.ret.clone(), fields))
+        });
+    }
+    dc.x86_float_return = x86 && word == 8 && (own_proto.as_ref().is_some_and(|p| scalar_float(&p.ret)) || float_return.is_some());
+    dc.x87_return = x86 && own_proto.as_ref().is_none_or(|p|
+        p.ret.trim() == "long double" || (word == 4 && scalar_float(&p.ret)));
+    if let Some(proto) = own_proto.as_ref() {
+        for (index, (ty, _)) in proto.params.iter().enumerate() {
+            if let Some(ty) = match ty.trim() { "float" => Some("float"), "double" => Some("double"),
+                "long double" => Some("long double"), _ => None } {
+                dc.x87_float_params.insert(index + 1, ty);
+            }
+        }
+        if x86 && word == 4 && conv == CallConv::Cdecl32 && !proto.variadic {
+            let mut offset = 4i64;
+            let mut positions = HashMap::new();
+            for (index, (ty, _)) in proto.params.iter().enumerate() {
+                let bytes = if is_pointer_type(ty, structs) { Some(4) } else {
+                    match ty.trim() {
+                        "long" | "unsigned long" | "long int" | "unsigned long int" => Some(4),
+                        "long double" if crate::consts::os_of(&bin.format) != crate::consts::Os::Windows => Some(12),
+                        _ => scalar_class(ty, structs, 0).and_then(|class| match class {
+                            ScalarClass::Integer { bits, .. } | ScalarClass::Float { bits } if bits <= 64 =>
+                                Some((i64::from(bits) + 31) / 32 * 4),
+                            _ => None,
+                        }),
+                    }
+                };
+                let Some(bytes) = bytes else { positions.clear(); break };
+                positions.insert(offset, index + 1);
+                offset += bytes.max(4);
+            }
+            dc.x87_stack_parameters = positions;
+        }
+    }
+    let mut x86_sret = if x86 && word == 8 && matches!(conv, CallConv::Win64 | CallConv::SysV64) {
+        own_proto.as_ref().filter(|proto| !proto.variadic && !proto.params.iter().any(|(_, name)| name == "__lens_result"))
+            .and_then(|proto| if conv == CallConv::Win64 { win64_memory_return(proto, structs) }
+                else { sysv_memory_return(proto, structs) })
+    } else { None };
+    let sysv_records = if x86 && word == 8 && matches!(conv, CallConv::SysV64 | CallConv::Win64) {
+        own_proto.as_ref().and_then(|proto| {
+            if let Some(ty) = &x86_sret {
+                let mut lowered = proto.clone();
+                for (index, (_, name)) in lowered.params.iter_mut().enumerate() {
+                    if name.is_empty() { *name = format!("a{}", index + 1); }
+                }
+                lowered.params.insert(0, (format!("{ty} *"), "__lens_return_buffer".into()));
+                let (mut args, mut expressions, fields, scalars, packed) = if conv == CallConv::Win64 {
+                    win64_entry_records(&lowered, structs)?
+                } else { sysv_entry_records(&lowered, structs)? };
+                args.remove(0);
+                // Stack scalar names must use source parameter positions.
+                // The hidden buffer is absent from the source signature.
+                for (index, arg) in args.iter_mut().enumerate() {
+                    if arg.strip_prefix('a').is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())) {
+                        *arg = format!("a{}", index + 1);
+                    }
+                }
+                expressions.insert(if conv == CallConv::Win64 { "rcx" } else { "rdi" }.into(), "(&__lens_result)".into());
+                Some((args, expressions, fields, scalars.into_iter().filter_map(|(offset, index)|
+                    index.checked_sub(1).map(|index| (offset, index))).collect(), packed))
+            } else if conv == CallConv::Win64 { win64_entry_records(proto, structs) }
+            else { sysv_entry_records(proto, structs) }
+        }).filter(|(args, _, _, _, _)| x86_sret.is_some() || args.iter().any(|name| name.starts_with("aggregate_arg_")))
+    } else { None };
+    if sysv_records.is_none() { x86_sret = None; }
+    dc.x86_sret = x86_sret.clone();
+    if let Some((_, _, fields, scalars, packed)) = &sysv_records { dc.x64_stack_fields.extend(fields.clone()); dc.x64_stack_parameters.extend(scalars.clone()); dc.x64_packed_float_inputs.extend(packed.clone()); }
+    if conv == CallConv::Win64 && sysv_records.is_some() {
+        if let Some(proto) = &own_proto {
+            let shift = usize::from(x86_sret.is_some());
+            for (index, (ty, name)) in proto.params.iter().enumerate().filter(|(index, _)| index + shift >= 4) {
+                let base = unqualified_type(ty);
+                if let Some(record_name) = base.strip_prefix("struct ").filter(|_| !base.contains('*')) {
+                    if structs.iter().any(|r| r.name == record_name && win64_indirect_record(r.size)) {
+                        let display = if name.is_empty() { format!("a{}", index + 1) } else { name.clone() };
+                        dc.x64_indirect_stack.insert(8 + (index + shift) as i64 * 8, (display, base.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(locations) = own_proto.as_ref().filter(|_| x86_sret.is_none()).and_then(|p| x64_entry_scalar_arguments(conv, p)) {
+        for (index, location) in locations.into_iter().enumerate() {
+            match location {
+                X64Argument::Stack(offset) => { dc.x64_stack_parameters.insert(offset, index + 1); }
+                X64Argument::Register(register) => {
+                    if let Some(callback) = own_proto.as_ref().and_then(|p|
+                        function_pointer_proto_with_aliases(&p.params[index].0, structs))
+                    {
+                        dc.callback_inputs.insert(reg_name(register), callback);
+                    }
+                }
+            }
+        }
+    }
+    dc.a64_vector_regs = a64_vector_registers(bin, f);
     let fp_register_types = float_register_types(bin, f);
     if matches!(bin.arch, crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64) {
         ABI.with(|slot| {
@@ -5606,17 +13146,33 @@ fn decompile_inner(
         });
     }
     if f.blocks.is_empty() {
-        return Decompiled { lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0, pc_addr: None }], return_type: None };
+        return Decompiled { opaque_operations: BTreeMap::new(), lines: vec![DLine { text: format!("// {name}: no code to show"), addr: f.start, indent: 0, pc_addr: None }], return_type: None, parameter_types: vec![], inferred_records: vec![], inferred_dependencies: vec![], variables: vec![] };
     }
     // frame pointer?
     if let Some(first) = f.blocks.first().filter(|_| x86) {
-        let ins: Vec<Instruction> = first.insns.iter().take(6).filter_map(|a| decode_at(bin, *a).map(|x| x.0)).collect();
+        let ins: Vec<Instruction> = first.insns.iter().take(12).filter_map(|a| decode_at(bin, *a).map(|x| x.0)).collect();
         let (pb, mb) = if word == 8 { (Register::RBP, Register::RSP) } else { (Register::EBP, Register::ESP) };
         dc.fp = ins.iter().any(|i| i.mnemonic() == Mnemonic::Push && i.op_kind(0) == OpKind::Register && i.op0_register() == pb)
-            && ins.iter().any(|i| i.mnemonic() == Mnemonic::Mov && i.op_kind(0) == OpKind::Register && i.op0_register() == pb && i.op_kind(1) == OpKind::Register && i.op1_register() == mb);
+            && ins.iter().enumerate().any(|(index, i)|
+                (i.mnemonic() == Mnemonic::Mov && i.op_kind(0) == OpKind::Register && i.op0_register() == pb && i.op_kind(1) == OpKind::Register && i.op1_register() == mb)
+                || (i.mnemonic() == Mnemonic::Lea && i.op_kind(0) == OpKind::Register && i.op0_register() == pb
+                    && i.memory_base() == mb && i.memory_index() == Register::None
+                    && ins[..index].iter().all(|prior| match prior.mnemonic() {
+                        Mnemonic::Push | Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 => true,
+                        Mnemonic::Sub => prior.op_kind(0) == OpKind::Register && prior.op0_register() == mb
+                            && prior.op_kind(1) != OpKind::Register,
+                        Mnemonic::Mov => prior.op_kind(0) == OpKind::Memory && prior.memory_base() == mb
+                            && prior.memory_index() == Register::None,
+                        _ => false,
+                    })));
     }
     let n = f.blocks.len();
     let idx: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let directions = if x86 { x86_direction_inputs(bin, f, &idx) } else { vec![None; n] };
+    let (zero_upper_inputs, full_width_outputs, zero_upper_outputs) = if x86 && word == 8 { x64_zero_upper_inputs(bin, f, &idx, conv) } else { (vec![0; n], vec![0; n], vec![0; n]) };
+    let x87_inputs = if x86 { x87_depth_inputs(bin, f, &idx) } else { vec![None; n] };
+    let incoming_comparisons = if x86 { x86_incoming_comparisons(bin, f, &idx) } else { vec![None; n] };
+    dc.x86_saved_comparisons = incoming_comparisons.iter().flatten().map(Instruction::ip).collect();
 
     // pass 1: stack pointer at the start of each block
     let mut sp_in: Vec<Option<(i64, Option<i64>)>> = vec![None; n];
@@ -5653,6 +13209,12 @@ fn decompile_inner(
                         sp = b + ins.memory_displacement64() as i64;
                     }
                 }
+                Mnemonic::Lea if ins.op_kind(0) == OpKind::Register && ins.op0_register() == bp_r
+                    && ins.memory_base() == sp_r && ins.memory_index() == Register::None => {
+                    let displacement = if word == 4 { ins.memory_displacement64() as u32 as i32 as i64 }
+                        else { ins.memory_displacement64() as i64 };
+                    bp = sp.checked_add(displacement);
+                }
                 Mnemonic::Sub | Mnemonic::Add if ins.op_kind(0) == OpKind::Register && ins.op0_register() == sp_r && ins.op_kind(1) != OpKind::Register => {
                     let v = ins.immediate(1) as i64;
                     let v = if ins.op_kind(1) == OpKind::Immediate32 && word == 4 { v as u32 as i32 as i64 } else { v };
@@ -5675,12 +13237,102 @@ fn decompile_inner(
         }
     }
 
+    let exclusive_loads = if bin.arch == crate::loader::Arch::Arm64 {
+        let (inputs, loads) = generic::exclusive_inputs(bin, f, &idx);
+        dc.a64_exclusive_inputs = inputs;
+        loads
+    } else { Vec::new() };
     // pass 2: symbolic execution of each block
     let mut outs: Vec<BlockOut> = vec![];
     for b in 0..n {
         let (sp, bp) = sp_in[b].unwrap_or((0, None));
-        outs.push(if x86 { dc.exec(f, b, sp, bp, b == 0) } else { generic::exec(&mut dc, f, b, sp, bp) });
+        outs.push(if x86 { dc.exec(f, b, sp, bp, b == 0, directions[b], incoming_comparisons[b].as_ref(), b == 0, HashMap::new(), zero_upper_inputs[b], full_width_outputs[b], x87_inputs[b]) } else { generic::exec(&mut dc, f, b, sp, bp) });
     }
+    let output_slots = if x86 && word == 8 && n <= 128 {
+        callback_output_slots(bin, &outs, &dc.x86_stack_store_widths, structs)
+    } else { HashMap::new() };
+    if x86 && word == 8 && n > 0 && n <= 128 && (!dc.callback_inputs.is_empty() || !output_slots.is_empty()) {
+        let initial = dc.callback_inputs.clone();
+        let (origins, targets) = callback_register_origins(bin, &f.blocks, &initial, conv);
+        let spills = callback_entry_spills(bin, &f.blocks, &outs, &dc.x86_stack_store_widths, &initial, false);
+        dc.callback_slot_types = callback_entry_spills(bin, &f.blocks, &outs, &dc.x86_stack_store_widths, &initial, true);
+        dc.callback_slot_types.extend(output_slots);
+        let spills_live: HashMap<_, _> = spills.keys().map(|slot| {
+            (slot.clone(), callback_spills_live(bin, &f.blocks, &dc.x86_call_frames, slot, dc.fp))
+        }).collect();
+        dc.callback_safe_slots = spills.keys().cloned().collect();
+        dc.callback_call_targets = targets;
+        if !dc.callback_slot_types.is_empty() || f.blocks[0].insns.iter().any(|addr| dc.callback_call_targets.contains_key(addr)) {
+            let (sp, bp) = sp_in[0].unwrap_or((0, None));
+            outs[0] = dc.exec(f, 0, sp, bp, true, directions[0], incoming_comparisons[0].as_ref(), true, HashMap::new(), zero_upper_inputs[0], full_width_outputs[0], x87_inputs[0]);
+        }
+        for b in 1..n {
+            dc.callback_origins = origins.get(b).into_iter().flat_map(|map| map.iter())
+                .filter(|(_, origin)| initial.contains_key(*origin))
+                .map(|(register, origin)| (register.clone(), origin.clone())).collect();
+            dc.callback_inputs = dc.callback_origins.iter()
+                .filter_map(|(register, origin)| initial.get(origin).map(|proto| (register.clone(), proto.clone())))
+                .collect();
+            let slots = spills.iter().filter(|(slot, _)|
+                spills_live.get(*slot).and_then(|live| live.get(b)).copied().unwrap_or(false))
+                .map(|(slot, proto)| (slot.clone(), proto.clone())).collect();
+            if dc.callback_inputs.is_empty() && HashMap::is_empty(&slots) && dc.callback_slot_types.is_empty() { continue; }
+            let (sp, bp) = sp_in[b].unwrap_or((0, None));
+            outs[b] = dc.exec(f, b, sp, bp, false, directions[b], incoming_comparisons[b].as_ref(), true, slots, zero_upper_inputs[b], full_width_outputs[b], x87_inputs[b]);
+            // Calls through a proven callback use the original parameter
+            // expression. Do not keep a physical register live solely for
+            // that call when no lifted expression still references it.
+            let out = &mut outs[b];
+            for name in dc.callback_origins.keys() {
+                let Some(reg) = reg_by_name(name) else { continue };
+                let target = Ex::Var(name.clone());
+                let used = out.stmts.iter().any(|(_, stmt)| match stmt {
+                    Stmt::Assign(a, b) => mentions(a, &target) || mentions(b, &target),
+                    Stmt::Expr(e) => mentions(e, &target),
+                    Stmt::Comment(_) => false,
+                }) || out.defs.values().any(|e| mentions(e, &target))
+                    || match &out.term {
+                        Term::CondRet { cond, value, .. } => mentions(cond, &target)
+                            || value.as_ref().is_some_and(|e| mentions(e, &target)),
+                        Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } => mentions(e, &target),
+                        _ => false,
+                    };
+                if !used { out.uses.remove(&reg); }
+            }
+        }
+        dc.callback_inputs = initial;
+        dc.callback_origins.clear();
+        dc.callback_call_targets.clear();
+    }
+    if x86 { recover_shared_returns(bin, &f.blocks, &mut outs, abi_ret()); }
+    if bin.arch == crate::loader::Arch::Arm64 { recover_a64_mixed_shared_return(bin, &f.blocks, &mut outs); }
+    if bin.arch == crate::loader::Arch::Arm64 { recover_shared_returns(bin, &f.blocks, &mut outs, 0); }
+    if bin.arch == crate::loader::Arch::Arm64 { recover_a64_entry_returns(bin, &f.blocks, &mut outs); }
+    if matches!(bin.arch, crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb) {
+        recover_entry_returns(bin, &f.blocks, &mut outs, &reg_name(0));
+    }
+    if own_proto.as_ref().is_some_and(|proto| proto.ret.trim() == "void") {
+        for out in &mut outs {
+            match std::mem::replace(&mut out.term, Term::Ret(None)) {
+                Term::Ret(Some(value)) => {
+                    if matches!(value, Ex::Call(..)) {
+                        out.stmts.push((out.term_addr, Stmt::Expr(value)));
+                    }
+                }
+                Term::CondRet { cond, value, fall } => {
+                    if let Some(value @ Ex::Call(..)) = value {
+                        out.stmts.push((out.term_addr, Stmt::Expr(Ex::Tern(
+                            Box::new(cond.clone()), Box::new(value), Box::new(Ex::Num(0)),
+                        ))));
+                    }
+                    out.term = Term::CondRet { cond, value: None, fall };
+                }
+                other => out.term = other,
+            }
+        }
+    }
+    let a64_narrow_return = bin.arch == crate::loader::Arch::Arm64
+        && a64_return_zero_extended(&f.blocks, &outs, &dc.a64_block_zero);
     for out in &mut outs {
         for (_, stmt) in &mut out.stmts {
             match stmt {
@@ -5695,6 +13347,7 @@ fn decompile_inner(
             }
         }
         out.term = match std::mem::replace(&mut out.term, Term::Stop) {
+            term @ Term::CondRet { .. } => term.map_condret(fold_expression),
             Term::Ret(Some(expr)) => Term::Ret(Some(fold_expression(expr))),
             Term::Indirect(expr) => Term::Indirect(fold_expression(expr)),
             Term::Cond { cond, taken, fall } => Term::Cond { cond: fold_expression(cond), taken, fall },
@@ -5709,6 +13362,7 @@ fn decompile_inner(
     // Repeat CFG propagation until no definitions move further. One pass is
     // insufficient when block order differs from graph order or a merge
     // exposes a value that can then flow through another edge.
+    propagate_cfg_constants(&mut outs, f);
     let mut expression_growth_budget = 16_384;
     loop {
         let mut changed = false;
@@ -5769,12 +13423,24 @@ fn decompile_inner(
     }
     // parameters
     let mut rename: HashMap<String, String> = HashMap::new();
-    let arg_regs: Vec<String> = if x86 { conv.arg_regs().iter().map(|s| s.to_string()).collect() } else {
+    let mut argument_expressions: HashMap<String, String> = HashMap::new();
+    let mut composite_registers = Vec::new();
+    if let Some((_, expressions, _, _, _)) = &sysv_records { argument_expressions.extend(expressions.clone()); }
+    let mut arg_regs: Vec<String> = if let Some((args, _, _, _, _)) = &sysv_records {
+        args.clone()
+    } else if x86 {
+        own_proto.as_ref().and_then(|p| x64_entry_scalar_arguments(conv, p))
+            .map(|locations| locations.into_iter().enumerate().map(|(index, location)| match location {
+                X64Argument::Register(register) => reg_name(register),
+                X64Argument::Stack(_) => format!("a{}", index + 1),
+            }).collect())
+            .unwrap_or_else(|| conv.arg_regs().iter().map(|reg| reg.to_string()).collect())
+    } else {
         ABI.with(|a| a.borrow().as_ref().map(|abi| {
             if abi.hard_float || matches!(bin.arch, crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64)
             {
                 if let Some(proto) = &own_proto {
-                    return generic::typed_argument_locations(abi, &proto.params).into_iter()
+                    return generic::typed_argument_locations_with_layouts(abi, &proto.params, structs, &mut composite_registers).into_iter()
                         .map(|location| match location {
                             Some(generic::TypedArgLocation::Register(i)) if matches!(bin.arch, crate::loader::Arch::Sparc32 | crate::loader::Arch::Sparc64) && (64..128).contains(&i) => format!("f{}", i - 64),
                             Some(generic::TypedArgLocation::Register(i)) if (64..96).contains(&i) => format!("f{}", i - 64),
@@ -5792,8 +13458,57 @@ fn decompile_inner(
     // accepted only when Lens observed the corresponding frame slot; register
     // locals use architecture-specific DWARF numbering where Lens tracks it.
     let mut debug_local_slots = BTreeMap::<String, Option<(String, String)>>::new();
+    let stack_register = dwarf_stack_register(bin.arch);
+    let debug_sp_offsets = if !x86 && stack_register.is_some() && bin.debug_locals.iter().any(|local|
+        local.function == f.start && matches!(local.location,
+            crate::dwarf::DebugLocalLocation::FrameStack { register, .. } if Some(register) == stack_register))
+    {
+        generic::debug_sp_offsets(&dc, f, &sp_in)
+    } else { Vec::new() };
     for local in bin.debug_locals.iter().filter(|local| local.function == f.start) {
+        // A lexical DWARF scope can give a fixed frame expression a limited
+        // lifetime. Let the range-checked path below decide whether that
+        // slot can safely carry the name throughout the function.
+        if x86 && dc.fp
+            && (matches!(local.location, crate::dwarf::DebugLocalLocation::CfaStack(_))
+                || matches!(local.location, crate::dwarf::DebugLocalLocation::FrameStack { register, .. }
+                    if dwarf_register_name(bin.arch, register).as_deref() == Some("rbp")))
+            && bin.debug_variables.iter().any(|variable| variable.function == f.start
+                && variable.source == "DWARF" && variable.name == local.name
+                && variable.locations.iter().any(|location| location.range.is_some()))
+        { continue; }
         let slot = match local.location {
+            crate::dwarf::DebugLocalLocation::FrameStack { register, offset }
+                if !x86 && Some(register) == stack_register =>
+            {
+                let mut slots = debug_sp_offsets.iter().filter_map(|sp| sp.checked_add(offset))
+                    .filter(|off| *off < 0)
+                    .map(|off| format!("var_{:X}", off.unsigned_abs()))
+                    .filter(|slot| dc.locals.contains_key(slot));
+                let Some(slot) = slots.next() else { continue; };
+                if slots.any(|other| other != slot) { continue; }
+                slot
+            }
+            crate::dwarf::DebugLocalLocation::CfaStack(offset) if x86 && dc.fp => {
+                // The conventional x86 frame pointer is one saved register
+                // below the return address. CFA is two words above it.
+                let word = i64::from(bin.arch.bits() / 8);
+                let Some(frame_offset) = offset.checked_add(2 * word).filter(|off| *off < 0) else { continue; };
+                let slot = format!("var_{:X}", frame_offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
+            crate::dwarf::DebugLocalLocation::CfaStack(offset)
+                if matches!(bin.arch, crate::loader::Arch::Arm64 | crate::loader::Arch::Arm32
+                    | crate::loader::Arch::Thumb | crate::loader::Arch::RiscV32 | crate::loader::Arch::RiscV64)
+                    && offset < 0 =>
+            {
+                // These ABIs keep the return address in a register and
+                // define CFA at the entry stack pointer.
+                let slot = format!("var_{:X}", offset.unsigned_abs());
+                if !dc.locals.contains_key(&slot) { continue; }
+                slot
+            }
             crate::dwarf::DebugLocalLocation::Stack(offset) if x86 && dc.fp && offset < 0 => {
                 let slot = format!("var_{:X}", offset.unsigned_abs());
                 if !dc.locals.contains_key(&slot) { continue; }
@@ -5807,7 +13522,7 @@ fn decompile_inner(
                 slot
             }
             crate::dwarf::DebugLocalLocation::FrameStack { register, offset }
-                if !x86 && offset < 0 && dwarf_frame_register(bin.arch) == Some(register) =>
+                if !x86 && dwarf_frame_register(bin.arch) == Some(register) =>
             {
                 let Some(frame_offset) = sp_in.iter().copied().flatten().find_map(|(_, bp)| bp)
                     .and_then(|base| base.checked_add(offset))
@@ -5820,13 +13535,87 @@ fn decompile_inner(
                 let Some(register) = dwarf_register_name(bin.arch, register) else { continue; };
                 register
             }
-            crate::dwarf::DebugLocalLocation::Stack(_) | crate::dwarf::DebugLocalLocation::FrameStack { .. } => continue,
+            crate::dwarf::DebugLocalLocation::CodeViewVirtualFrame(_)
+                | crate::dwarf::DebugLocalLocation::Composite
+                | crate::dwarf::DebugLocalLocation::Constant { .. }
+                | crate::dwarf::DebugLocalLocation::EntryRegister(_)
+                | crate::dwarf::DebugLocalLocation::EntryRegisterOffset { .. }
+                | crate::dwarf::DebugLocalLocation::Stack(_) | crate::dwarf::DebugLocalLocation::CfaStack(_)
+                | crate::dwarf::DebugLocalLocation::FrameStack { .. } => continue,
         };
-        let candidate = (local.name.clone(), local.ty.clone());
+        let candidate = (debug_local_display_name(&local.name), crate::dwarf::abi_type(&local.ty));
         debug_local_slots.entry(slot).and_modify(|existing| {
             if existing.as_ref() != Some(&candidate) { *existing = None; }
         }).or_insert(Some(candidate));
     }
+    // Debug location lists can move a variable between a register and a frame slot.
+    // Name the frame slot only when every observed access is covered by a
+    // recorded range for that same variable. This avoids conflating reused
+    // stack slots belonging to different optimized locals.
+    if x86 && dc.fp {
+        let frame_offset = |storage: crate::dwarf::DebugLocalLocation| -> Option<i64> {
+            match storage {
+                crate::dwarf::DebugLocalLocation::FrameStack { register, offset }
+                    if dwarf_register_name(bin.arch, register).as_deref() == Some("rbp") => Some(offset),
+                crate::dwarf::DebugLocalLocation::CfaStack(offset) => offset.checked_add(2 * word as i64),
+                _ => None,
+            }
+        };
+        for variable in bin.debug_variables.iter().filter(|v| v.function == f.start && !v.parameter
+            && (v.source == "PDB" || v.source == "DWARF")
+            && v.locations.iter().any(|location| location.range.is_some())) {
+            let mut offsets = BTreeSet::new();
+            for location in &variable.locations {
+                if location.range.is_some() {
+                    if let Some(offset) = frame_offset(location.storage) { offsets.insert(offset); }
+                }
+            }
+            for offset in offsets {
+                let slot = if offset < 0 { format!("var_{:X}", offset.unsigned_abs()) }
+                    else { format!("var_fp_{offset:X}") };
+                if !dc.locals.contains_key(&slot) { continue; }
+                let covered = |pc: u64| variable.locations.iter().any(|location|
+                    frame_offset(location.storage) == Some(offset)
+                    && location.range.is_some_and(|(start, end)| start <= pc && pc < end));
+                let mut seen = false;
+                let mut valid = true;
+                let width = i64::from(*dc.locals.get(&slot).unwrap());
+                for block in &f.blocks {
+                    for pc in &block.insns {
+                        let Some((ins, _)) = decode_at(bin, *pc) else { continue };
+                        if ins.memory_base().full_register() != Register::RBP { continue; }
+                        if ins.memory_index() != Register::None { valid = false; continue; }
+                        let displacement = if word == 4 { ins.memory_displacement64() as u32 as i32 as i64 }
+                            else { ins.memory_displacement64() as i64 };
+                        let access_width = i64::from(ins.memory_size().size() as u8);
+                        if displacement < offset.saturating_add(width)
+                            && displacement.saturating_add(access_width.max(1)) > offset
+                        {
+                            seen = true;
+                            // Producers commonly start the new stack location
+                            // immediately after the store that initializes it.
+                            let initializing_store = ins.op0_kind() == OpKind::Memory
+                                && InstructionInfoFactory::new().info(&ins).op_access(0) == OpAccess::Write
+                                && displacement == offset && access_width == width
+                                && variable.locations.iter().any(|location|
+                                    frame_offset(location.storage) == Some(offset)
+                                    && location.range.is_some_and(|(start, _)| start == ins.next_ip()));
+                            valid &= ins.mnemonic() != Mnemonic::Lea && (covered(*pc) || initializing_store);
+                        }
+                    }
+                }
+                if seen && valid {
+                    let candidate = (debug_local_display_name(&variable.name), crate::dwarf::abi_type(&variable.ty));
+                    debug_local_slots.entry(slot).and_modify(|existing| {
+                        if existing.as_ref() != Some(&candidate) { *existing = None; }
+                    }).or_insert(Some(candidate));
+                }
+            }
+        }
+    }
+    // Returned records are lifted into scalar field spills. An aggregate
+    // debug name cannot safely name one of those scalar slots.
+    debug_local_slots.retain(|slot, _| !dc.sret_spill_slots.contains(slot));
     let reserved = ["auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool"];
     for (slot, candidate) in &debug_local_slots {
         let Some((name, ty)) = candidate else { continue; };
@@ -5837,28 +13626,198 @@ fn decompile_inner(
         { continue; }
         rename.insert(slot.clone(), name.clone());
     }
-    let debug_name_to_slot: HashMap<String, String> = debug_local_slots.iter().filter_map(|(slot, candidate)| {
+    // A fixed debug-described array occupies consecutive frame slots. Only
+    // merge slots when each observed access has exactly the element width.
+    let mut stack_arrays = Vec::<(String, String, Vec<String>)>::new();
+    let mut unmerged_arrays = Vec::new();
+    for (base, candidate) in &debug_local_slots {
+        let Some((name, ty)) = candidate else { continue };
+        if rename.get(base) != Some(name) { continue; }
+        let Some((dimensions, count, size)) = fixed_scalar_array(ty, structs, bin.arch.bits() / 8) else { continue };
+        unmerged_arrays.push(base.clone());
+        let Some(offset) = base.strip_prefix("var_").and_then(|hex| u64::from_str_radix(hex, 16).ok()) else { continue };
+        let mut slots = Vec::new();
+        for index in 0..count {
+            let Some(distance) = offset.checked_sub(u64::from(index) * u64::from(size)).filter(|n| *n > 0) else { break };
+            let slot = format!("var_{distance:X}");
+            if dc.locals.get(&slot).copied().map(u32::from) != Some(size)
+                || (index != 0 && (debug_local_slots.contains_key(&slot) || rename.contains_key(&slot)))
+            { break; }
+            slots.push(slot);
+        }
+        if slots.len() != count as usize { continue; }
+        let array_start = -(offset as i128);
+        let array_end = array_start + i128::from(count) * i128::from(size);
+        let overlaps_other_slot = dc.locals.iter().any(|(slot, width)| {
+            if slots.contains(slot) { return false; }
+            let Some(distance) = slot.strip_prefix("var_").and_then(|hex| u64::from_str_radix(hex, 16).ok()) else { return false };
+            let start = -(distance as i128);
+            start < array_end && start + i128::from(*width) > array_start
+        });
+        if overlaps_other_slot || slots.iter().any(|slot|
+            var_type_overrides.contains_key(&format!("{:X}:{slot}", f.start))) { continue; }
+        for (index, slot) in slots.iter().enumerate() {
+            let Some((path, 0)) = fixed_array_indices(index as i64 * i64::from(size), i64::from(size), &dimensions) else { continue };
+            rename.insert(slot.clone(), format!("{name}{path}"));
+        }
+        unmerged_arrays.retain(|slot| slot != base);
+        stack_arrays.push((name.clone(), ty.clone(), slots));
+    }
+    // A wide store or overlapping slot cannot be represented as an
+    // individual array element. Retain the raw frame locals in that case.
+    for base in unmerged_arrays {
+        rename.remove(&base);
+        debug_local_slots.remove(&base);
+    }
+    let mut inferred_array_names = HashSet::new();
+    if !bin.debug_locals.iter().any(|local| local.function == f.start)
+        && !bin.debug_variables.iter().any(|local| local.function == f.start)
+    {
+        let (candidates, escaped) = bounded_frame_arrays(&outs, &mat);
+        for (base, size, count) in &candidates {
+            if escaped.contains(base) || candidates.iter().any(|(other, width, length)|
+                other == base && (width != size || length != count)) { continue; }
+            let Some(offset) = base.strip_prefix("var_").and_then(|hex| u64::from_str_radix(hex, 16).ok()) else { continue };
+            let mut slots = Vec::new();
+            for index in 0..*count {
+                let Some(distance) = offset.checked_sub(u64::from(index) * u64::from(*size)).filter(|n| *n > 0) else { break };
+                let slot = format!("var_{distance:X}");
+                if dc.locals.get(&slot) != Some(size) || escaped.contains(&slot)
+                    || rename.contains_key(&slot) || debug_local_slots.contains_key(&slot)
+                    || var_type_overrides.contains_key(&format!("{:X}:{slot}", f.start))
+                    || stack_arrays.iter().any(|(_, _, slots)| slots.contains(&slot))
+                { break; }
+                slots.push(slot);
+            }
+            if slots.len() != *count as usize { continue; }
+            let start = -(offset as i128);
+            let end = start + i128::from(*count) * i128::from(*size);
+            if dc.locals.iter().any(|(slot, width)| {
+                if slots.contains(slot) { return false; }
+                let Some(distance) = slot.strip_prefix("var_").and_then(|hex| u64::from_str_radix(hex, 16).ok()) else { return false };
+                let position = -(distance as i128);
+                position < end && position + i128::from(*width) > start
+            }) { continue; }
+            let name = format!("stack_array_{offset:X}");
+            if rename.values().any(|shown| shown == &name) || dc.locals.contains_key(&name) { continue; }
+            let element = match size { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", 8 => "uint64_t", _ => continue };
+            for (index, slot) in slots.iter().enumerate() {
+                rename.insert(slot.clone(), format!("{name}[{index}]"));
+            }
+            inferred_array_names.insert(name.clone());
+            stack_arrays.push((name, format!("{element}[{count}]"), slots));
+        }
+    }
+    for (name, ty, _) in &mut stack_arrays {
+        if let Some(override_ty) = var_type_overrides.get(&format!("{:X}:{name}", f.start)) {
+            if let (Some((dimensions, _, size)), Some((new_dimensions, _, new_size))) = (
+                fixed_scalar_array(ty, structs, bin.arch.bits() / 8),
+                fixed_scalar_array(override_ty, structs, bin.arch.bits() / 8),
+            ) {
+                if dimensions == new_dimensions && size == new_size { *ty = override_ty.clone(); }
+            }
+        }
+    }
+    let mut debug_name_to_slot: HashMap<String, String> = debug_local_slots.iter().filter_map(|(slot, candidate)| {
         let (name, _) = candidate.as_ref()?;
-        (rename.get(slot) == Some(name)).then(|| (name.clone(), slot.clone()))
+        (rename.get(slot) == Some(name) || stack_arrays.iter().any(|(array, _, slots)| array == name && slots.first() == Some(slot)))
+            .then(|| (name.clone(), slot.clone()))
     }).collect();
-    let annotation_variable = |name: &str| {
-        parameter_index(name).map(|index| argument_variable(index, &arg_regs))
-            .or_else(|| debug_name_to_slot.get(name).cloned())
-            .unwrap_or_else(|| name.to_string())
-    };
+    for (name, _, slots) in &stack_arrays {
+        if let Some(base) = slots.first() { debug_name_to_slot.insert(name.clone(), base.clone()); }
+    }
     let mut nparams = 0;
+    let incoming_x86_widths = if x86 && word == 8 && own_proto.is_none() {
+        Some(x86_incoming_widths(bin, f, conv))
+    } else { None };
     for (k, r) in arg_regs.iter().enumerate() {
         if r.starts_with("stack_arg_") {
             rename.insert(r.to_string(), format!("a{}", k + 1));
             continue;
         }
         let i = reg_by_name(r.as_str()).unwrap_or(255);
-        if live_in[0].contains(&i) {
+        if live_in[0].contains(&i)
+            && incoming_x86_widths.as_ref().is_none_or(|(widths, _)| widths.contains_key(&i)) {
             nparams = k + 1;
         }
     }
+    let mut float_inputs = if x86 && word == 8 && matches!(conv, CallConv::SysV64 | CallConv::Win64) && own_proto.is_none() {
+        x86_scalar_float_inputs(bin, f, conv == CallConv::Win64, names, var_type_overrides).unwrap_or_default()
+    } else if bin.arch == crate::loader::Arch::Arm64 && own_proto.is_none() {
+        a64_scalar_float_inputs(bin, f, names, var_type_overrides)
+    } else { Vec::new() };
+    if !float_inputs.is_empty() {
+        if conv == CallConv::Win64 {
+            let slots: Vec<usize> = float_inputs.iter().filter_map(|(reg, _)| reg.strip_prefix("xmm")?.parse().ok()).collect();
+            let conflict = slots.iter().any(|&slot| arg_regs.get(slot).and_then(|reg| reg_by_name(reg))
+                .is_some_and(|reg| live_in[0].contains(&reg) && incoming_x86_widths.as_ref()
+                    .is_some_and(|(widths, _)| widths.contains_key(&reg))));
+            if conflict || slots.len() != float_inputs.len() {
+                float_inputs.clear();
+            } else {
+                for ((register, _), slot) in float_inputs.iter().zip(slots) {
+                    arg_regs[slot] = register.clone();
+                    nparams = nparams.max(slot + 1);
+                }
+            }
+        } else {
+            // SysV uses independent integer and SSE register banks.
+            arg_regs.truncate(nparams);
+            arg_regs.extend(float_inputs.iter().map(|(register, _)| register.clone()));
+            nparams = arg_regs.len();
+        }
+    }
+    let annotation_variable = |name: &str| {
+        parameter_index(name).map(|index| argument_variable(index, &arg_regs))
+            .or_else(|| debug_name_to_slot.get(name).cloned())
+            .unwrap_or_else(|| name.to_string())
+    };
+    // A declared parameter is authoritative even when a lifter omits its
+    // incoming-register use (for example, an ARM64 stack spill).
+    if let Some(proto) = &own_proto {
+        nparams = nparams.max(proto.params.len().min(arg_regs.len()));
+    }
     for (k, r) in arg_regs.iter().enumerate().take(nparams) {
-        if !r.starts_with("stack_arg_") { rename.insert(r.to_string(), format!("a{}", k + 1)); }
+        if !r.is_empty() && !r.starts_with("stack_arg_") { rename.insert(r.to_string(), format!("a{}", k + 1)); }
+    }
+    if let Some(proto) = &own_proto {
+        for (index, registers) in &composite_registers {
+            let Some((ty, name)) = proto.params.get(*index) else { continue; };
+            let record_name = ty.trim().trim_start_matches("const ").trim_start_matches("volatile ").trim_start_matches("struct ")
+                .trim_start_matches("union ").trim();
+            let Some(record) = structs.iter().find(|record| record.name == record_name && !record.is_union) else { continue; };
+            let name = if name.is_empty() { format!("a{}", index + 1) } else { name.clone() };
+            let floating = registers.first().is_some_and(|register| (32..40).contains(register));
+            if floating {
+                if let Some(fields) = generic::homogeneous_float_fields(record, structs) {
+                    for ((_, path, _), register) in fields.iter().zip(registers) {
+                        argument_expressions.insert(reg_name(*register), format!("{name}.{path}"));
+                    }
+                }
+                continue;
+            }
+            if let Some(fields) = generic::a64_word_return_fields(record, structs, bin.big_endian) {
+                for (slot, register) in registers.iter().enumerate() {
+                    let parts: Vec<_> = fields.iter().filter(|(_, reg, _, _)| usize::from(*reg) == slot)
+                        .filter_map(|(path, _, shift, ty)| {
+                            let width = generic::integer_abi_type_width(ty, 8)?;
+                            let member = format!("{name}.{path}");
+                            if width == 64 && *shift == 0 { return Some((member, true)); }
+                            let unsigned = format!("uint{width}_t");
+                            let value = format!("(uint64_t)({unsigned})({member})");
+                            let value = if *shift == 0 { value } else { format!("({value} << {shift})") };
+                            Some((value, false))
+                        }).collect();
+                    if parts.is_empty() { continue; }
+                    let expression = if parts.len() == 1 && parts[0].1 {
+                        parts[0].0.clone()
+                    } else {
+                        format!("({})", parts.iter().map(|(value, _)| value.as_str()).collect::<Vec<_>>().join(" | "))
+                    };
+                    argument_expressions.insert(reg_name(*register), expression);
+                }
+            }
+        }
     }
     let stack_max = dc.stack_args.iter().max().copied().unwrap_or(0);
     let total_params = nparams.max(stack_max).min(48);
@@ -5897,6 +13856,28 @@ fn decompile_inner(
             }
             let shown = rename.get(&reg_name(r)).cloned().unwrap_or_else(|| reg_name(r));
             rename.insert(v.clone(), shown);
+        }
+    }
+    // Present reservation temporaries with stable, readable names while
+    // retaining generated names during CFG propagation and liveness analysis.
+    if bin.arch == crate::loader::Arch::Arm64 {
+        let mut sources = exclusive_loads;
+        sources.sort_unstable();
+        sources.dedup();
+        for (index, addr) in sources.into_iter().enumerate() {
+            for (suffix, label) in [(0, "reservation_address"), (1, "reservation_value")] {
+                let key = format!("t9{addr}{suffix}");
+                let base = format!("{label}_{}", index + 1);
+                let mut display = base.clone();
+                let mut n = 2;
+                while rename.values().any(|name| name == &display)
+                    || own_proto.as_ref().is_some_and(|proto| proto.params.iter().any(|(_, name)| name == &display))
+                {
+                    display = format!("{base}_{n}");
+                    n += 1;
+                }
+                rename.insert(key, display);
+            }
         }
     }
     // A loop back edge must return to a block that dominates its source.
@@ -5966,13 +13947,20 @@ fn decompile_inner(
             break 'loop_candidates;
         }
         loop_analysis_budget -= span_cost;
+        // A compiler may place a jump-only break trampoline within the
+        // address span of a loop. It is safe to include only when every
+        // incoming edge originates inside the loop and it has no work.
+        let exit = end + 1;
+        let exit_trampoline = |block: usize| {
+            outs[block].stmts.is_empty() && mat[block].is_empty()
+                && matches!(&outs[block].term, Term::Jmp(t) | Term::Fall(t)
+                    if idx.get(t) == Some(&exit))
+                && predecessors[block].iter().all(|p| immediate[*p].is_none() || members.contains(p))
+        };
         let contiguous = members.iter().all(|block| *block >= head && *block <= end)
-            && (head..=end).all(|block| members.contains(&block));
+            && (head..=end).all(|block| members.contains(&block) || exit_trampoline(block));
         let no_body_entries = (head + 1..=end).all(|block| {
-            members.contains(&block)
-                && predecessors[block]
-                    .iter()
-                    .all(|pred| immediate[*pred].is_none() || members.contains(pred))
+            predecessors[block].iter().all(|pred| immediate[*pred].is_none() || members.contains(pred))
         });
         if contiguous && no_body_entries {
             loops.insert(head, latches);
@@ -5996,6 +13984,9 @@ fn decompile_inner(
                 }
             }
             match &o.term {
+                term @ Term::CondRet { .. } => {
+                    for expr in term.condret_exprs() { count_vars(expr, &mut counts); }
+                }
                 Term::Ret(Some(e)) | Term::Indirect(e) => count_vars(e, &mut counts),
                 Term::Cond { cond, .. } => count_vars(cond, &mut counts),
                 _ => {}
@@ -6010,8 +14001,7 @@ fn decompile_inner(
         for o in outs.iter_mut() {
             for (_, s) in o.stmts.iter_mut() {
                 if let Stmt::Assign(Ex::Var(v), r) = s {
-                    if (v.starts_with('v') || v.starts_with('t'))
-                        && v[1..].chars().all(|c| c.is_ascii_digit())
+                    if is_generated_temp(v)
                         && counts.get(v.as_str()).copied().unwrap_or(0) == 0
                     {
                         if observable_eval(r) {
@@ -6035,14 +14025,361 @@ fn decompile_inner(
         o.stmts.retain(|(_, s)| !matches!(s, Stmt::Assign(a, b) if a == b) && !matches!(s, Stmt::Comment(c) if c.is_empty()));
     }
 
+    let mut inferred_dependencies = Vec::new();
+    let mut inferred_records = if own_proto.is_none() {
+        inferred_argument_records(&outs, &f.blocks, &arg_regs, f.start, bin, conv, &mut inferred_dependencies).into_iter()
+            .filter(|(arg, _)| reg_by_name(arg).is_some_and(|reg| live_in[0].contains(&reg)))
+            .filter(|(arg, _)| arg_regs.iter().position(|name| name == arg).is_some_and(|index|
+                !var_type_overrides.contains_key(&format!("{:X}:a{}", f.start, index + 1))))
+            .collect::<Vec<_>>()
+    } else { Vec::new() };
+    if own_proto.is_none() {
+        for (arg, ty) in callee_summary_arguments(&outs, var_type_overrides, structs) {
+            if !arg_regs.contains(&arg) || !reg_by_name(&arg).is_some_and(|reg| live_in[0].contains(&reg))
+                || arg_regs.iter().position(|name| name == &arg).is_some_and(|index|
+                    var_type_overrides.contains_key(&format!("{:X}:a{}", f.start, index + 1))) { continue; }
+            if let Some(record) = summary_record_pointer(&ty, structs) {
+                if let Some((_, local)) = inferred_records.iter_mut().find(|(name, _)| name == &arg) {
+                    if let Some(merged) = merge_inferred_layouts(local, record) { *local = merged; }
+                } else {
+                    inferred_records.push((arg, record.clone()));
+                }
+            }
+        }
+    }
+    // Include dependent layouts carried from callees before their parents.
+    fn add_layout_dependencies(def: &crate::types::StructDef, available: &[crate::types::StructDef],
+        dependencies: &mut Vec<crate::types::StructDef>, seen: &mut HashSet<String>) {
+        if !seen.insert(def.name.clone()) { return; }
+        for field in &def.fields {
+            if let Some(child) = summary_record_pointer(&field.ty, available) {
+                add_layout_dependencies(child, available, dependencies, seen);
+                if !dependencies.iter().any(|existing| existing.name == child.name) {
+                    dependencies.push(child.clone());
+                }
+            }
+        }
+    }
+    let mut layout_seen = HashSet::new();
+    for (_, root) in &inferred_records {
+        add_layout_dependencies(root, structs, &mut inferred_dependencies, &mut layout_seen);
+    }
+    let mut reachable: HashSet<String> = inferred_records.iter().map(|(_, root)| root.name.clone()).collect();
+    loop {
+        let before = reachable.len();
+        for dep in &inferred_dependencies {
+            if reachable.contains(&dep.name) || inferred_records.iter().any(|(_, root)|
+                root.fields.iter().any(|field| field.ty == format!("struct {} *", dep.name))) {
+                reachable.insert(dep.name.clone());
+                for field in &dep.fields {
+                    if let Some(name) = field.ty.strip_prefix("struct ").and_then(|s| s.strip_suffix(" *")) {
+                        reachable.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        if reachable.len() == before { break; }
+    }
+    inferred_dependencies.retain(|dep| reachable.contains(&dep.name));
+    let mut recovered_structs = structs.to_vec();
+    recovered_structs.extend(inferred_dependencies.iter().cloned());
+    for (_, def) in &inferred_records {
+        if !recovered_structs.iter().any(|existing| existing.name == def.name) {
+            recovered_structs.push(def.clone());
+        }
+    }
+    let structs = recovered_structs.as_slice();
     // emit (twice: the first run finds which blocks are jump targets, the second prints their labels)
+    annotate_integer_vector_views(&mut outs);
     let mut type_seeds = HashMap::<String, String>::new();
+    if let Some(ty) = &x86_sret {
+        type_seeds.insert(if conv == CallConv::Win64 { "rcx" } else { "rdi" }.into(), format!("{ty} *"));
+        type_seeds.insert("__lens_result".into(), ty.clone());
+    }
+    if conv == CallConv::Win64 && sysv_records.is_some() {
+        if let Some(proto) = &own_proto {
+            let registers = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+            let shift = usize::from(x86_sret.is_some());
+            for (index, (ty, _)) in proto.params.iter().enumerate().filter(|(index, _)| index + shift < 4) {
+                let base = unqualified_type(ty);
+                if let Some(name) = base.strip_prefix("struct ").filter(|_| !base.contains('*')) {
+                    if structs.iter().any(|r| r.name == name && win64_indirect_record(r.size)) {
+                        if let Some(register) = reg_index(registers[index + shift]) {
+                            type_seeds.insert(reg_name(register), format!("{base} *"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (slot, proto) in &dc.callback_slot_types {
+        let mut params: Vec<_> = proto.params.iter().map(|(ty, _)| ty.clone()).collect();
+        if proto.variadic { params.push("...".into()); }
+        if params.is_empty() { params.push("void".into()); }
+        type_seeds.insert(slot.clone(), format!("{} (*)({})", proto.ret, params.join(", ")));
+    }
+    for (register, ty) in &float_inputs {
+        type_seeds.insert(register.clone(), (*ty).to_string());
+    }
     if let Some(proto) = &own_proto {
         for (index, (ty, _)) in proto.params.iter().enumerate() {
-            type_seeds.insert(argument_variable(index, &arg_regs), ty.trim().to_string());
+            let variable = argument_variable(index, &arg_regs);
+            if !variable.is_empty() { type_seeds.insert(variable, ty.trim().to_string()); }
+            if bin.arch == crate::loader::Arch::Arm64 {
+                type_seeds.entry(format!("a{}", index + 1)).or_insert_with(|| ty.trim().to_string());
+            }
         }
         if let Some(register) = generic::sparc_float_return_register(bin.arch, &proto.ret) {
             type_seeds.insert(format!("f{}", register - 64), proto.ret.trim().to_string());
+        }
+    }
+    if x86 && word == 8 {
+        let (incoming_widths, _) = incoming_x86_widths.clone().unwrap_or_default();
+        let mut widths = dc.x86_input_widths.borrow().clone();
+        for (register, width) in incoming_widths {
+            if width != 0 { widths.insert(register, width); }
+        }
+        for (register, width) in &widths {
+            if *width == 4 && live_in[0].contains(register) {
+                let name = reg_name(*register);
+                if arg_regs.contains(&name) {
+                    type_seeds.entry(name).or_insert_with(|| "int32_t".into());
+                }
+            }
+        }
+    }
+    let mut readonly_record_arguments = HashSet::new();
+    if own_proto.is_none() {
+        let mut addresses = HashSet::new();
+        for out in &outs { block_address_inputs(out, &mut addresses); }
+        let address_origins = propagate_address_registers(bin, &f.blocks, &outs, &arg_regs, &mut addresses, conv);
+        propagate_address_spills(&outs, &mut addresses);
+        let mut pointee_widths = direct_argument_pointee_widths(&outs);
+        let mut indirect_pointees = indirect_argument_pointees(&outs, word as u8);
+        let readonly_indirect = readonly_indirect_pointees(&outs, word as u8);
+        let mut float_pointees = floating_argument_pointees(&outs);
+        for (slot, source) in unique_entry_spill_sources(&outs) {
+            if let (Some(width), Some(source)) = (float_pointees.get(&slot).copied(), source) {
+                float_pointees.entry(source).and_modify(|previous| {
+                    if *previous != width { *previous = 0; }
+                }).or_insert(width);
+            }
+        }
+        for (alias, origin) in &address_origins {
+            if let Some(width) = float_pointees.get(alias).copied() {
+                float_pointees.entry(origin.clone()).and_modify(|previous| {
+                    if *previous != width { *previous = 0; }
+                }).or_insert(width);
+            }
+        }
+        addresses.extend(float_pointees.keys().cloned());
+        if let Some((_, indexed)) = &incoming_x86_widths {
+            for (register, width) in indexed {
+                if let Some(width) = width {
+                    let name = reg_name(*register);
+                    addresses.insert(name.clone());
+                    pointee_widths.entry(name).and_modify(|previous| {
+                        if *previous != Some(*width) { *previous = None; }
+                    }).or_insert(Some(*width));
+                }
+            }
+        }
+        for (alias, origin) in &address_origins {
+            if let Some(width) = indirect_pointees.get(alias).copied() {
+                indirect_pointees.entry(origin.clone()).and_modify(|previous| {
+                    if *previous != width { *previous = None; }
+                }).or_insert(width);
+            }
+            if let Some(width) = pointee_widths.get(alias).copied() {
+                pointee_widths.entry(origin.clone()).and_modify(|previous| {
+                    if *previous != width { *previous = None; }
+                }).or_insert(width);
+            }
+        }
+        let block_origins = address_origins_by_block(bin, &f.blocks, &outs, &arg_regs, &address_origins, conv);
+        let signed_pointees = signed_narrow_pointees(&outs, &f.blocks, Some(&block_origins));
+        let unsigned_pointees = unsigned_wide_pointees(&outs, &f.blocks, Some(&block_origins));
+        let readonly_pointees = readonly_argument_pointees_by_block(&outs, &address_origins, Some(&block_origins));
+        // An unknown callee can receive an unchanged ABI argument register
+        // without an explicit assignment in the lifted call expression.
+        // Do not infer const for records in functions containing calls.
+        let has_calls = f.blocks.iter().flat_map(|block| &block.insns).any(|address|
+            crate::analysis::decode_info(bin, *address).is_some_and(|ins|
+                matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall | Flow::IndirectJump)
+                    || (matches!(ins.flow, Flow::Jump) && !f.blocks.iter().any(|b| b.start == ins.target))));
+        if !has_calls { readonly_record_arguments = readonly_pointees.clone(); }
+        for name in addresses {
+            if arg_regs.iter().any(|arg| arg == &name)
+                && reg_by_name(&name).is_some_and(|r| live_in[0].contains(&r))
+            {
+                let indirect_type = match indirect_pointees.get(&name) {
+                    Some(Some(IndirectPointee::Integer(1))) => Some("uint8_t **"),
+                    Some(Some(IndirectPointee::Integer(2))) => Some("uint16_t **"),
+                    Some(Some(IndirectPointee::Integer(4))) => Some("int32_t **"),
+                    Some(Some(IndirectPointee::Integer(8))) => Some("int64_t **"),
+                    Some(Some(IndirectPointee::Signed(1))) => Some("int8_t **"),
+                    Some(Some(IndirectPointee::Signed(2))) => Some("int16_t **"),
+                    Some(Some(IndirectPointee::Float(4))) => Some("float **"),
+                    Some(Some(IndirectPointee::Float(8))) => Some("double **"),
+                    Some(None) => Some("void **"),
+                    _ => None,
+                };
+                let ty = if let Some(ty) = indirect_type { ty } else { match (float_pointees.get(&name), pointee_widths.get(&name)) {
+                    (Some(4), _) => "float *",
+                    (Some(8), _) => "double *",
+                    (_, Some(Some(1))) if signed_pointees.contains(&name) => "int8_t *",
+                    (_, Some(Some(2))) if signed_pointees.contains(&name) => "int16_t *",
+                    (_, Some(Some(1))) => "uint8_t *",
+                    (_, Some(Some(2))) => "uint16_t *",
+                    (_, Some(Some(4))) if unsigned_pointees.contains(&name) => "uint32_t *",
+                    (_, Some(Some(8))) if unsigned_pointees.contains(&name) => "uint64_t *",
+                    (_, Some(Some(4))) => "int32_t *",
+                    (_, Some(Some(8))) => "int64_t *",
+                    _ => "void *",
+                } };
+                let ty = if indirect_type.is_some() && ty != "void **" && readonly_indirect.contains(&name) {
+                    format!("const {ty}")
+                } else if indirect_type.is_none() && ty != "void *" && readonly_pointees.contains(&name) {
+                    format!("const {ty}")
+                } else { ty.to_string() };
+                type_seeds.insert(name, ty);
+            }
+        }
+    }
+    for (argument, def) in &inferred_records {
+        let qualifier = if readonly_record_arguments.contains(argument) { "const " } else { "" };
+        type_seeds.insert(argument.clone(), format!("{qualifier}struct {} *", def.name));
+    }
+    if bin.arch == crate::loader::Arch::Arm64 {
+        for (register, width) in &dc.a64_input_widths {
+            if *register < 8 && live_in[0].contains(register) {
+                let ty = match width { 4 => "int32_t", 8 => "int64_t", _ => continue };
+                type_seeds.entry(reg_name(*register)).or_insert_with(|| ty.into());
+            }
+        }
+        if own_proto.is_none() {
+            for index in 0..arg_regs.len().min(8) {
+                let name = &arg_regs[index];
+                if !type_seeds.contains_key(name) && reg_by_name(name).is_some_and(|r| live_in[0].contains(&r))
+                    && a64_call_argument_width(bin, an, f.start, index) == Some(4)
+                {
+                    type_seeds.entry(name.clone()).or_insert_with(|| "int32_t".into());
+                }
+            }
+        }
+    }
+    if own_proto.is_none() {
+        for (name, width) in unsigned_scalar_inputs(&outs) {
+            if arg_regs.contains(&name) && reg_by_name(&name).is_some_and(|r| live_in[0].contains(&r)) {
+                let unsigned = if width == 4 { "uint32_t" } else { "uint64_t" };
+                let signed = if width == 4 { "int32_t" } else { "int64_t" };
+                let entry = type_seeds.entry(name).or_insert_with(|| unsigned.into());
+                if entry == signed { *entry = unsigned.into(); }
+            }
+        }
+        for (name, ty) in callee_summary_arguments(&outs, var_type_overrides, structs) {
+            if arg_regs.contains(&name) && reg_by_name(&name).is_some_and(|r| live_in[0].contains(&r)) {
+                let entry = type_seeds.entry(name).or_insert_with(|| ty.clone());
+                let unsigned_match = matches!((entry.as_str(), ty.as_str()),
+                    ("int32_t", "uint32_t") | ("int64_t", "uint64_t"));
+                let pointer_match = summary_scalar_pointer(&ty) && matches!(entry.as_str(),
+                    "void *" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t");
+                if unsigned_match || pointer_match { *entry = ty; }
+            }
+        }
+        // A declared pointer parameter gives stronger pointee evidence than
+        // a generic void pointer. Keep independently recovered layouts and
+        // explicit user annotations intact.
+        for (name, ty) in callee_declared_arguments(&outs) {
+            if arg_regs.contains(&name) && reg_by_name(&name).is_some_and(|r| live_in[0].contains(&r)) {
+                let ty = normalize_abi_scalar_type(&ty, structs, ScalarAbi::for_binary(bin), 0);
+                let entry = type_seeds.entry(name).or_insert_with(|| ty.clone());
+                let weak_scalar = matches!(entry.as_str(), "int64_t" | "uint64_t" | "int32_t" | "uint32_t");
+                if (ty.ends_with('*') && (entry == "void *" || weak_scalar))
+                    || (weak_scalar && matches!((entry.as_str(), ty.as_str()),
+                        ("int64_t", "uint64_t") | ("int32_t", "uint32_t")))
+                { *entry = ty; }
+            }
+        }
+    }
+    let forwarded_callback_width = observed_callback_return_width(bin, an, f, &outs, &arg_regs);
+    // A directly forwarded callback with no observed callers has no result
+    // width evidence. Prefer the conventional C int spelling in that case.
+    let default_callback_int = matches!(forwarded_callback_width, Some(CallbackWidth::Unobserved));
+    // An x64 EAX write may occur before the shared return block. Require
+    // zero-extension on every returning path before using it as width evidence.
+    let x64_narrow_return = x86 && word == 8 && {
+        let returns: Vec<_> = outs.iter().enumerate().filter(|(_, out)|
+            matches!(out.term, Term::Ret(_) | Term::CondRet { .. })).collect();
+        !returns.is_empty() && returns.iter().all(|(i, _)| zero_upper_outputs[*i] & 1 != 0)
+    };
+    let returns_32_bits = matches!(forwarded_callback_width, Some(CallbackWidth::Bytes(4))) || default_callback_int || a64_narrow_return || x64_narrow_return || (bin.arch == crate::loader::Arch::Arm64
+            && !dc.a64_return_widths.is_empty()
+            && dc.a64_return_widths.iter().all(|width| *width == 4))
+            || (x86 && word == 8 && !dc.x86_return_widths.is_empty()
+                && dc.x86_return_widths.iter().all(|width| *width == 4));
+    // Calls through incoming arguments or their unique spills establish
+    // callable parameters. Keep consistent argument types and arity, using
+    // the ABI word type where the width is unknown.
+    let mut callback_argument_sources: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    if own_proto.is_none() {
+        let mut callbacks: HashMap<String, Option<Vec<Option<String>>>> = HashMap::new();
+        let spills = unique_entry_spill_sources(&outs);
+        let narrow_results = if returns_32_bits {
+            returned_callback_sources(&outs, &spills)
+        } else { HashSet::new() };
+        let mut record = |callee: &Ex, args: &[Ex]| {
+            if let Ex::Var(name) = callee {
+                let source = spills.get(name).and_then(Option::as_ref).unwrap_or(name);
+                if reg_by_name(source).is_some_and(|r| live_in[0].contains(&r)) && arg_regs.iter().any(|arg| arg == source) {
+                    let sources: Vec<Option<String>> = args.iter().map(|arg| match arg {
+                        Ex::Var(name) => Some(spills.get(name).and_then(Option::as_ref).unwrap_or(name).clone()),
+                        _ => None,
+                    }).collect();
+                    callback_argument_sources.entry(source.clone()).and_modify(|previous| {
+                        if previous.len() != sources.len() { previous.clear(); }
+                        else {
+                            for (old, new) in previous.iter_mut().zip(&sources) {
+                                if old != new { *old = None; }
+                            }
+                        }
+                    }).or_insert(sources);
+                    let observed: Vec<Option<String>> = args.iter().map(|arg| {
+                        if let Ex::Var(name) = arg {
+                            let source = spills.get(name).and_then(Option::as_ref).unwrap_or(name);
+                            type_seeds.get(source).cloned()
+                        } else { None }
+                    }).collect();
+                    callbacks.entry(source.clone()).and_modify(|previous| {
+                        if let Some(types) = previous {
+                            if types.len() != observed.len() { *previous = None; }
+                            else {
+                                for (ty, other) in types.iter_mut().zip(&observed) {
+                                    if ty != other { *ty = None; }
+                                }
+                            }
+                        }
+                    }).or_insert(Some(observed));
+                }
+            }
+        };
+        for out in &outs {
+            if let Term::Ret(Some(Ex::Call(callee, args))) = &out.term {
+                record(callee, args);
+            }
+            for (_, stmt) in &out.stmts {
+                if let Stmt::Assign(_, Ex::Call(callee, args)) = stmt { record(callee, args); }
+            }
+        }
+        let word_type = if word == 8 { "int64_t" } else { "int32_t" };
+        for (name, observed) in callbacks {
+            if let Some(observed) = observed {
+                let args = if observed.is_empty() { "void".to_string() } else {
+                    observed.iter().map(|ty| ty.as_deref().unwrap_or(word_type)).collect::<Vec<_>>().join(", ")
+                };
+                let result_type = if narrow_results.contains(&name) { "int32_t" } else { word_type };
+                type_seeds.insert(name, format!("{result_type} (*)({args})"));
+            }
         }
     }
     for (register, ty) in &fp_register_types {
@@ -6053,7 +14390,7 @@ fn decompile_inner(
     // or record layout instead of falling back to an untyped integer.
     for (address, ty) in &bin.debug_data_types {
         if let Some((name, _)) = names.get(address) {
-            type_seeds.entry(display_symbol(name)).or_insert_with(|| ty.clone());
+            type_seeds.entry(display_symbol(name)).or_insert_with(|| crate::dwarf::abi_type(ty));
         }
     }
     for (slot, candidate) in &debug_local_slots {
@@ -6061,6 +14398,11 @@ fn decompile_inner(
             if !ty.starts_with("fn(") {
                 type_seeds.insert(slot.clone(), ty.clone());
             }
+        }
+    }
+    for (name, ty, slots) in &stack_arrays {
+        if inferred_array_names.contains(name) {
+            if let Some(base) = slots.first() { type_seeds.insert(base.clone(), ty.clone()); }
         }
     }
     let var_prefix = format!("{:X}:", f.start);
@@ -6073,9 +14415,94 @@ fn decompile_inner(
             type_seeds.insert(variable, ty.trim().to_string());
         }
     }
-    let rename_ref = rename.clone();
+    if x86 && word == 8 {
+        let mut scalar_registers: HashMap<String, Option<&str>> = HashMap::new();
+        for block in &f.blocks {
+            for address in &block.insns {
+                let Some((ins, _)) = decode_at(bin, *address) else { continue };
+                let ty = match ins.mnemonic() {
+                    Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Addss | Mnemonic::Subss
+                    | Mnemonic::Minss | Mnemonic::Maxss | Mnemonic::Vminss | Mnemonic::Vmaxss
+                    | Mnemonic::Mulss | Mnemonic::Divss | Mnemonic::Vaddss | Mnemonic::Vsubss
+                    | Mnemonic::Vmulss | Mnemonic::Vdivss | Mnemonic::Sqrtss | Mnemonic::Vsqrtss => "float",
+                    Mnemonic::Movsd | Mnemonic::Vmovsd | Mnemonic::Addsd | Mnemonic::Subsd
+                    | Mnemonic::Minsd | Mnemonic::Maxsd | Mnemonic::Vminsd | Mnemonic::Vmaxsd
+                    | Mnemonic::Mulsd | Mnemonic::Divsd | Mnemonic::Vaddsd | Mnemonic::Vsubsd
+                    | Mnemonic::Vmulsd | Mnemonic::Vdivsd | Mnemonic::Sqrtsd | Mnemonic::Vsqrtsd => "double",
+                    _ => continue,
+                };
+                for operand in 0..ins.op_count() {
+                    if ins.op_kind(operand) != OpKind::Register { continue; }
+                    let register = ins.op_register(operand);
+                    if !register.is_xmm() { continue; }
+                    let name = reg_name(reg_index(register).unwrap());
+                    scalar_registers.entry(name).and_modify(|previous| {
+                        if *previous != Some(ty) { *previous = None; }
+                    }).or_insert(Some(ty));
+                }
+            }
+        }
+        for (name, ty) in scalar_registers {
+            if let Some(ty) = ty { type_seeds.entry(name).or_insert_with(|| ty.to_string()); }
+        }
+    }
+    for (name, ty) in &dc.scalar_stack_types {
+        if let Some(ty) = ty { type_seeds.entry(name.clone()).or_insert_with(|| ty.to_string()); }
+    }
+    for (name, ty) in &dc.aggregate_temp_types {
+        type_seeds.insert(name.clone(), ty.clone());
+    }
+    let mut rename_ref = rename.clone();
+    // Packed register expressions are only valid as expressions, never as
+    // variable declarations or identifiers in the type inference passes.
+    rename_ref.extend(argument_expressions);
     let scalar_abi = ScalarAbi::for_binary(bin);
     let mut render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi);
+    if own_proto.is_none() {
+        let mut refined = false;
+        for (name, ty) in vector_address_hints(&outs) {
+            let Some(ty) = ty else { continue };
+            if !arg_regs.contains(&name) || !reg_by_name(&name).is_some_and(|r| live_in[0].contains(&r)) { continue; }
+            let previous = render_types.get(&name).map(String::as_str);
+            if previous.is_none() || previous == Some("void *")
+                || previous.is_some_and(|old| matches!(scalar_class(old, structs, 0), Some(ScalarClass::Integer { .. })))
+            {
+                type_seeds.insert(name, ty.into());
+                refined = true;
+            }
+        }
+        if refined { render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi); }
+    }
+    if own_proto.is_none() && bin.arch == crate::loader::Arch::Arm64 {
+        let mut refined = false;
+        for name in &dc.a64_flag_wide_inputs {
+            if !arg_regs.contains(name) || !reg_by_name(name).is_some_and(|r| live_in[0].contains(&r)) { continue; }
+            if matches!(render_types.get(name).map(String::as_str), None | Some("int" | "int32_t" | "signed int")) {
+                type_seeds.insert(name.clone(), "int64_t".into());
+                refined = true;
+            }
+        }
+        if refined { render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi); }
+    }
+    // A wide incoming register may also be used through a narrow subregister.
+    // Do not let the narrow use truncate a value that was read at full width.
+    if own_proto.is_none() && x86 && word == 8 {
+        let mut refined = false;
+        if let Some((widths, _)) = &incoming_x86_widths {
+            for (register, width) in widths {
+                let name = reg_name(*register);
+                if *width != 8 || !arg_regs.contains(&name) { continue; }
+                let wide = match render_types.get(&name).map(String::as_str) {
+                    Some("int32_t" | "int" | "signed int") => "int64_t",
+                    Some("uint32_t" | "unsigned int" | "unsigned") => "uint64_t",
+                    _ => continue,
+                };
+                type_seeds.insert(name, wide.into());
+                refined = true;
+            }
+        }
+        if refined { render_types = infer_render_types_with_seeds(&outs, type_seeds.clone(), structs, scalar_abi); }
+    }
     for (key, ty) in var_type_overrides {
         if let Some(name) = key.strip_prefix(&var_prefix) {
             if !ty.trim().is_empty() {
@@ -6086,6 +14513,20 @@ fn decompile_inner(
             render_types.insert(key.clone(), ty.trim().to_string());
         }
     }
+    // Callback arguments may acquire types only during the assignment
+    // inference pass. Refine generated prototypes using those final types.
+    for (name, sources) in &callback_argument_sources {
+        let Some(seed) = type_seeds.get(name) else { continue };
+        if render_types.get(name) != Some(seed) { continue; }
+        let Some((result, _)) = seed.split_once(" (*)(") else { continue };
+        let args = sources.iter().map(|source| {
+            source.as_ref().and_then(|source| render_types.get(source))
+                .map(String::as_str).unwrap_or(if word == 8 { "int64_t" } else { "int32_t" })
+        }).collect::<Vec<_>>().join(", ");
+        let args = if args.is_empty() { "void" } else { &args };
+        let refined = format!("{result} (*)({args})");
+        render_types.insert(name.clone(), refined);
+    }
     let enum_return = own_proto.as_ref().and_then(|p| p.ret.trim().strip_prefix("enum ").map(str::to_string));
     let mut enum_params: HashMap<String, String> = own_proto.as_ref().map(|p| p.params.iter().enumerate().filter_map(|(i, (ty, _))| ty.trim().strip_prefix("enum ").map(|name| (argument_variable(i, &arg_regs), name.to_string()))).collect()).unwrap_or_default();
     for (key, ty) in var_type_overrides {
@@ -6095,43 +14536,110 @@ fn decompile_inner(
         }
     }
     let enum_vars = infer_enum_vars(&outs, &enum_params, &name, enum_return.as_deref());
-    let make = |labels: HashSet<u64>, mat: Vec<Vec<(u8, Ex)>>| Emit {
-        f,
-        outs: &outs,
-        mat,
-        idx: idx.clone(),
-        fmt: Fmt { rename: &rename_ref, types: &render_types, structs },
-        lines: vec![],
-        labels,
-        suppress: HashSet::new(),
-        suppressed_stmts: HashSet::new(),
-        suppressed_mat: HashSet::new(),
-        open: HashSet::new(),
-        loops: loops.clone(),
-        done: HashSet::new(),
-        switches: &an.switches,
-        switch_case_indices: &an.switch_case_indices,
-        enum_constants,
-        enum_return: enum_return.clone(),
-        enum_vars: enum_vars.clone(),
-    };
-    let mut first = make(HashSet::new(), mat.clone());
-    first.emit(0, n, 1, None);
-    let found = first.labels.clone();
-    let mut em = make(found, mat);
-    em.emit(0, n, 1, None);
-    let body = std::mem::take(&mut em.lines);
-    let labels = std::mem::take(&mut em.labels);
+    let switch_bases: HashMap<u64, i64> = if bin.arch == crate::loader::Arch::Arm64 || bin.arch.is_x86() {
+        an.switch_case_indices.iter().filter_map(|(&address, indices)| {
+            let base = *indices.first()?;
+            indices.iter().enumerate().all(|(i, value)| base.checked_add(i as i64) == Some(*value))
+                .then_some((address, base))
+        }).collect()
+    } else { HashMap::new() };
+    // AArch64 uses X0 for both the first argument and the result. If a
+    // pointer argument is overwritten by a proven narrow return, keep the
+    // incoming pointer separate from the register's scalar working value.
+    let mut parameter_type_overrides = HashMap::new();
+    if bin.arch == crate::loader::Arch::Arm64 && own_proto.is_none() && returns_32_bits
+        && !outs.is_empty()
+    {
+        let register = reg_name(0);
+        if arg_regs.first() == Some(&register)
+            && render_types.get(&register).is_some_and(|ty|
+                is_pointer_type(ty, structs) && function_pointer_proto_with_aliases(ty, structs).is_none())
+            && !var_type_overrides.contains_key(&format!("{:X}:{register}", f.start))
+        {
+            let incoming = "incoming_arg_1".to_string();
+            let pointer_type = render_types[&register].clone();
+            parameter_type_overrides.insert(0usize, pointer_type.clone());
+            render_types.insert(incoming.clone(), pointer_type);
+            render_types.insert(register.clone(), "uint64_t".into());
+            rename.remove(&register);
+            rename_ref.remove(&register);
+            rename_ref.insert(incoming.clone(), "a1".into());
+            outs[0].stmts.insert(0, (f.start, Stmt::Assign(
+                Ex::Var(register), Ex::Var(incoming))));
+        }
+    }
+    // A physical register may hold an index in one loop and an address
+    // later. Multiplication of its bits requires an integer view throughout
+    // the emitted function, even when a later dereference suggests a pointer.
+    fn scaled_registers(expr: &Ex, found: &mut HashSet<String>) {
+        match expr {
+            Ex::Bin(op, a, b) => {
+                if *op == "*" {
+                    for (value, scale) in [(a.as_ref(), b.as_ref()), (b.as_ref(), a.as_ref())] {
+                        if let (Ex::Var(name), Ex::Num(n)) = (value, scale) {
+                            if *n > 1 { found.insert(name.clone()); }
+                        }
+                    }
+                }
+                scaled_registers(a, found);
+                scaled_registers(b, found);
+            }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) | Ex::Member(a, _) =>
+                scaled_registers(a, found),
+            Ex::Tern(a, b, c) => {
+                scaled_registers(a, found); scaled_registers(b, found); scaled_registers(c, found);
+            }
+            Ex::Call(callee, args) => {
+                scaled_registers(callee, found);
+                for arg in args { scaled_registers(arg, found); }
+            }
+            _ => {}
+        }
+    }
+    let mut numeric_registers = HashSet::new();
+    if x86 && word == 8 && own_proto.is_none() {
+        for out in &outs {
+            for (_, stmt) in &out.stmts {
+                if let Stmt::Assign(_, value) | Stmt::Expr(value) = stmt {
+                    scaled_registers(value, &mut numeric_registers);
+                }
+            }
+            for value in out.defs.values() { scaled_registers(value, &mut numeric_registers); }
+        }
+        numeric_registers.retain(|name| {
+            reg_by_name(name).is_some_and(|r| r < 16)
+                && !rename.contains_key(name)
+                && !var_type_overrides.contains_key(&format!("{:X}:{name}", f.start))
+                && render_types.get(name).is_some_and(|ty| is_pointer_type(ty, structs))
+        });
+        for name in &numeric_registers { render_types.insert(name.clone(), "uint64_t".into()); }
+    }
+    let lookup = if own_proto.is_none() && x86 {
+        integer_lookup_table(bin, f, &outs, names)
+    } else if own_proto.is_none() && bin.arch == crate::loader::Arch::Arm64 {
+        a64_integer_lookup_table(bin, f, &outs, names)
+    } else { None };
+    let lookup_name = format!("lookup_{:X}", f.start);
 
     // header & declarations
-    let returns_value = outs.iter().any(|o| matches!(o.term, Term::Ret(Some(_))));
+    let returns_value = outs.iter().any(|o| matches!(o.term,
+        Term::Ret(Some(_)) | Term::CondRet { value: Some(_), .. }));
     let ptype = if word == 8 { "int64_t" } else { "int32_t" };
     let params: Vec<String> = (1..=total_params).map(|k| {
         let name = format!("a{k}");
         let variable = argument_variable(k - 1, &arg_regs);
-        let ty = render_types.get(&variable).map(String::as_str).unwrap_or(ptype).trim();
-        if ty.ends_with('*') { format!("{ty}{name}") } else { format!("{ty} {name}") }
+        let ty = parameter_type_overrides.get(&(k - 1)).or_else(|| render_types.get(&variable))
+            .map(String::as_str).unwrap_or(ptype).trim();
+        crate::dwarf::named_type(ty, &name)
     }).collect();
+    let parameter_types: Vec<String> = if let Some(proto) = &own_proto {
+        proto.params.iter().map(|(ty, _)| ty.clone()).collect()
+    } else {
+        (0..total_params).map(|index| {
+            parameter_type_overrides.get(&index).cloned().or_else(||
+                render_types.get(&argument_variable(index, &arg_regs)).cloned()).unwrap_or_else(|| ptype.to_string())
+        }).collect()
+    };
     let mut lines: Vec<DLine> = vec![];
     if !comp_note.is_empty() {
         lines.push(DLine { text: format!("// {comp_note}"), addr: f.start, indent: 0, pc_addr: None });
@@ -6148,29 +14656,214 @@ fn decompile_inner(
     } else {
         None
     };
+    let signed_arithmetic_return = returns_32_bits && signed_i32_arithmetic_returns(&outs, &render_types);
+    let signed_table_return = own.is_none() && ((x86 && word == 8) || bin.arch == crate::loader::Arch::Arm64)
+        && lookup.as_ref().is_some_and(|(_, _, signed)| *signed);
+    let inferred_return_type = if let Some(ty) = float_return {
+        Some(ty.to_string())
+    } else if own.is_none() && (signed_arithmetic_return || signed_table_return) {
+        Some("int32_t".to_string())
+    } else if own.is_none() && lookup.as_ref().is_some_and(|(_, _, signed)| !signed) {
+        Some("uint32_t".to_string())
+    } else if own.is_none() && returns_32_bits
+        && inferred_return_type.as_deref().is_none_or(|ty| matches!(ty, "int64_t" | "uint64_t")
+            || is_pointer_type(ty, structs))
+    {
+        Some("int32_t".to_string())
+    } else if own.is_none() && returns_32_bits
+        && inferred_return_type.as_deref().is_some_and(|ty|
+            matches!(scalar_class(ty, structs, 0), Some(ScalarClass::Integer { bits: 8 | 16, .. })))
+    {
+        // A narrow load or cast can survive in the expression even when the
+        // ABI return register is explicitly written at 32 bits.
+        Some("int32_t".to_string())
+    } else { inferred_return_type };
     let return_type = own.as_ref().map(|p| p.ret.clone()).or(inferred_return_type);
+    // A reused argument register can retain its incoming pointer type in the
+    // type map after a narrow scalar result replaces it.
+    if own.is_none() && returns_32_bits {
+        for out in &mut outs {
+            let cast_result = |value: &mut Ex| {
+                if render_expression_type(value, &render_types, structs, scalar_abi)
+                    .as_deref().is_some_and(|ty| is_pointer_type(ty, structs))
+                {
+                    *value = Ex::Cast("int32_t", Box::new(std::mem::replace(value, Ex::Num(0))));
+                }
+            };
+            match &mut out.term {
+                Term::Ret(Some(value)) | Term::CondRet { value: Some(value), .. } => cast_result(value),
+                _ => {}
+            }
+        }
+    }
     let ret_ty = return_type.clone().unwrap_or_else(|| ptype.to_string());
+    if is_pointer_type(&ret_ty, structs) {
+        for out in &mut outs {
+            let cast_result = |value: &mut Ex| {
+                if matches!(value, Ex::Bin(..)) || render_expression_type(value, &render_types, structs, scalar_abi)
+                    .as_deref().is_some_and(|ty| !is_pointer_type(ty, structs))
+                {
+                    *value = Ex::CastOwned(ret_ty.clone(), Box::new(std::mem::replace(value, Ex::Num(0))));
+                }
+            };
+            match &mut out.term {
+                Term::Ret(Some(value)) | Term::CondRet { value: Some(value), .. } => cast_result(value),
+                _ => {}
+            }
+        }
+    }
+    // Signature fallback types are established after inference. Make those
+    // same types available to formatting without feeding them back into
+    // inference, where they would be mistaken for machine evidence.
+    let mut formatting_types = render_types.clone();
+    for (index, ty) in parameter_types.iter().enumerate() {
+        let variable = argument_variable(index, &arg_regs);
+        if !variable.is_empty() && matches!(scalar_class(ty, structs, 0), Some(ScalarClass::Integer { .. })) {
+            formatting_types.entry(variable).or_insert_with(|| ty.clone());
+        }
+    }
+    let make = |labels: HashSet<u64>, mat: Vec<Vec<(u8, Ex)>>| Emit {
+        f,
+        outs: &outs,
+        mat,
+        idx: idx.clone(),
+        fmt: Fmt { lookup_table: lookup.as_ref().map(|(symbol, _, _)| (symbol.as_str(), lookup_name.as_str())), abi: ScalarAbi::for_binary(bin), big_endian: bin.big_endian, rename: &rename_ref, types: &formatting_types, structs },
+        lines: vec![],
+        labels,
+        suppress: HashSet::new(),
+        suppressed_stmts: HashSet::new(),
+        suppressed_mat: HashSet::new(),
+        open: HashSet::new(),
+        loops: loops.clone(),
+        done: HashSet::new(),
+        switches: &an.switches,
+        switch_bases: &switch_bases,
+        enum_constants,
+        enum_return: enum_return.clone(),
+        enum_vars: enum_vars.clone(),
+    };
+    let mut first = make(HashSet::new(), mat.clone());
+    first.emit(0, n, 1, None);
+    let found = first.labels.clone();
+    let mut em = make(found, mat);
+    em.emit(0, n, 1, None);
+    let mut body = std::mem::take(&mut em.lines);
+    let labels = std::mem::take(&mut em.labels);
+
+
     let params = match &own {
         Some(p) => {
             let mut ps: Vec<String> = vec![];
             for (k, (t, n)) in p.params.iter().enumerate() {
                 let n = if n.is_empty() { format!("a{}", k + 1) } else { n.clone() };
                 param_names.push((format!("a{}", k + 1), n.clone()));
-                ps.push(if t.ends_with('*') { format!("{t}{n}") } else { format!("{t} {n}") });
+                ps.push(crate::dwarf::named_type(t, &n));
             }
             if p.variadic { ps.push("...".into()); }
             ps
         }
         None => params,
     };
+    for &helper in &dc.x86_bit_permutations {
+        let body = if helper == "__x86_pext_u64" {
+            "        if (value & low) result |= bit;"
+        } else {
+            "        if (value & bit) result |= low;"
+        };
+        for text in [
+            format!("static uint64_t {helper}(uint64_t value, uint64_t mask) {{"),
+            "    uint64_t result = 0, bit = 1;".into(),
+            "    while (mask) {".into(),
+            "        uint64_t low = mask & (0ULL - mask);".into(),
+            body.into(),
+            "        mask &= mask - 1;".into(),
+            "        bit <<= 1;".into(),
+            "    }".into(),
+            "    return result;".into(),
+            "}".into(),
+        ] {
+            lines.push(DLine { text, addr: f.start, indent: 0, pc_addr: None });
+        }
+    }
+    if dc.aggregate_temp_types.values().any(|ty| ty == "struct __x86_timestamp_result") {
+        lines.push(DLine { text: "struct __x86_timestamp_result { uint32_t lo; uint32_t hi; uint32_t aux; };".into(),
+            addr: f.start, indent: 0, pc_addr: None });
+    }
+    if dc.aggregate_temp_types.values().any(|ty| ty == "struct __x86_cpuid_result") {
+        lines.push(DLine { text: "struct __x86_cpuid_result { uint32_t eax; uint32_t ebx; uint32_t ecx; uint32_t edx; };".into(),
+            addr: f.start, indent: 0, pc_addr: None });
+    }
+    if dc.aggregate_temp_types.values().any(|ty| ty == "struct __x86_compare_result") {
+        lines.push(DLine { text: "struct __x86_compare_result { uint64_t left; uint64_t right; uintptr_t remaining; };".into(),
+            addr: f.start, indent: 0, pc_addr: None });
+    }
+    let mut declared_layouts = HashSet::new();
+    for def in inferred_dependencies.iter().chain(inferred_records.iter().map(|(_, def)| def)) {
+        if !declared_layouts.insert(def.name.clone()) { continue; }
+        let packed = def.alignment == 1 && def.fields.iter().any(|field| field.size > 1);
+        let mut declaration = format!("struct {}{} {{", def.name, if packed { " __attribute__((packed))" } else { "" });
+        let mut end = 0u32;
+        for field in &def.fields {
+            if field.off > end {
+                declaration.push_str(&format!(" uint8_t pad_{end:X}[{}];", field.off - end));
+            }
+            declaration.push_str(&format!(" {} {};", field.ty, field.name));
+            end = field.off + field.size;
+        }
+        let align = def.alignment.max(1);
+        let natural_end = (end + align - 1) & !(align - 1);
+        if def.size > natural_end {
+            declaration.push_str(&format!(" uint8_t pad_{end:X}[{}];", def.size - end));
+        }
+        declaration.push_str(" }; /* inferred layout */");
+        lines.push(DLine { text: declaration, addr: f.start, indent: 0, pc_addr: None });
+    }
     lines.push(DLine {
-        text: format!("{} {}({})", ret_ty, name, if params.is_empty() { "void".to_string() } else { params.join(", ") }),
+        text: crate::dwarf::function_declaration(&ret_ty, &name, &if params.is_empty() { "void".to_string() } else { params.join(", ") }),
         addr: f.start,
         indent: 0,
         pc_addr: None,
     });
     lines.push(DLine { text: "{".into(), addr: f.start, indent: 0, pc_addr: None });
+    if let Some(ty) = &x86_sret {
+        lines.push(DLine { text: crate::dwarf::named_type(ty, "__lens_result") + ";", addr: f.start, indent: 1, pc_addr: None });
+    }
+    if let Some((_, values, signed)) = &lookup {
+        let entries = values.iter().map(|value| if *signed { value.to_string() } else { format!("{}u", *value as u32) })
+            .collect::<Vec<_>>().join(", ");
+        let ty = if *signed { "int32_t" } else { "uint32_t" };
+        lines.push(DLine { text: format!("static const {ty} {lookup_name}[] = {{ {entries} }};"),
+            addr: f.start, indent: 1, pc_addr: None });
+    }
+    // Reconstructing an indirect argument can leave its address spill unused.
+    // Drop only local address assignments whose destination appears once.
+    let mut unused_address_spills = HashSet::<String>::new();
+    if conv == CallConv::Win64 {
+        let mut occurrences = HashMap::<&str, usize>::new();
+        for line in &body {
+            for word in line.text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|word| !word.is_empty()) {
+                *occurrences.entry(word).or_default() += 1;
+            }
+        }
+        for line in &body {
+            let Some((name, rhs)) = line.text.split_once(" = ") else { continue };
+            let name = name.trim();
+            if name.starts_with("var_") && rhs.trim_start().starts_with("&var_") && occurrences.get(name) == Some(&1) {
+                unused_address_spills.insert(name.to_string());
+            }
+        }
+        body.retain(|line| !line.text.split_once(" = ")
+            .is_some_and(|(name, _)| unused_address_spills.contains(name.trim())));
+    }
+    let packed_spills: HashSet<&str> = if conv == CallConv::Win64 && sysv_records.is_some() {
+        body.iter().filter(|line| line.text.contains("uint64_t") && line.text.contains(" | ") && line.text.contains(" << "))
+            .filter_map(|line| line.text.split_once(" = ").map(|(name, _)| name.trim()))
+            .filter(|name| name.starts_with("var_") && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).collect()
+    } else { HashSet::new() };
+    let mut variables = Vec::new();
     for (n, sz) in &dc.locals {
+        if unused_address_spills.contains(n) { continue; }
+        if stack_arrays.iter().any(|(_, _, slots)| slots.contains(n)) { continue; }
         let fallback = match sz {
             1 => "int8_t",
             2 => "int16_t",
@@ -6178,17 +14871,14 @@ fn decompile_inner(
             8 => "int64_t",
             _ => "int64_t",
         };
-        let ty = render_types.get(n).map(String::as_str).unwrap_or(fallback);
+        let ty = if packed_spills.contains(n.as_str()) { "uint64_t" }
+            else { dc.scalar_stack_types.get(n).and_then(|ty| *ty).or_else(|| render_types.get(n).map(String::as_str)).unwrap_or(fallback) };
         let shown = rename.get(n).map(String::as_str).unwrap_or(n);
-        let declaration = if let Some(array) = ty.find('[') {
-            format!("{} {}{};", ty[..array].trim(), shown, &ty[array..])
-        } else if ty.contains("(*)") {
-            ty.replace("(*)", &format!("(*{shown})")) + ";"
-        } else if ty.trim_end().ends_with('*') {
-            format!("{}{shown};", ty.trim_end())
-        } else {
-            format!("{ty} {shown};")
-        };
+        variables.push(DecompiledVariable {
+            variable: shown.to_string(), name: shown.to_string(), ty: ty.trim().to_string(),
+            fallback: !render_types.contains_key(n),
+        });
+        let declaration = format!("{};", crate::dwarf::named_type(ty.trim(), shown));
         lines.push(DLine { text: declaration, addr: f.start, indent: 1, pc_addr: None });
     }
     // variables that are still plain registers or temps
@@ -6225,7 +14915,7 @@ fn decompile_inner(
             || (matches!(bin.arch, crate::loader::Arch::Mips32 | crate::loader::Arch::Mips64)
                 && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()));
         let is_tmp = (k.starts_with('v') || k.starts_with('t')) && k.len() > 1 && k[1..].chars().all(|c| c.is_ascii_digit());
-        if is_reg || is_tmp {
+        if is_reg || is_tmp || dc.aggregate_temp_types.contains_key(k) {
             used.insert(k.clone());
         }
     }
@@ -6263,7 +14953,9 @@ fn decompile_inner(
         if let Some(ty) = ty {
             if let Some(old) = type_candidates.get(t).cloned() {
                 if old != ty {
-                    if let Some(common) = compatible_scalar_type(&old, &ty, structs) {
+                    if let Some(common) = merge_conditional_type(
+                        Some(old), Some(ty), &var("previous_value"), rhs, structs,
+                    ) {
                         type_candidates.insert(t.clone(), common);
                     } else {
                         type_conflicts.insert(t.clone());
@@ -6289,6 +14981,12 @@ fn decompile_inner(
         }
     }
     let mut typed: Vec<(String, String)> = vec![];
+    for address in &dc.x86_saved_comparisons {
+        for side in ["left", "right"] {
+            let name = format!("cmp_{address:X}_{side}");
+            if all.contains_key(&name) { typed.push(("uint64_t".into(), name)); }
+        }
+    }
     decl_regs.retain(|d| {
         let source = assigned.get(d).or_else(|| rename.iter().find(|(_, shown)| *shown == d).and_then(|(original, _)| assigned.get(original)));
         match source {
@@ -6296,6 +14994,15 @@ fn decompile_inner(
         _ => true,
         }
     });
+    // Lifter-created aggregate temporaries have a known type even when the
+    // helper has no user-visible prototype for expression inference.
+    for (name, ty) in &dc.aggregate_temp_types {
+        if decl_regs.contains(name) || typed.iter().any(|(_, n)| n == name) {
+            decl_regs.retain(|n| n != name);
+            typed.retain(|(_, n)| n != name);
+            typed.push((ty.clone(), name.clone()));
+        }
+    }
     for (slot, candidate) in &debug_local_slots {
         if slot.starts_with("var_") { continue; }
         let Some((_, ty)) = candidate else { continue; };
@@ -6305,6 +15012,15 @@ fn decompile_inner(
             if !typed.iter().any(|(_, name)| name == &shown) {
                 typed.push((ty.clone(), shown));
             }
+        }
+    }
+    for (slot, ty) in &dc.scalar_stack_types {
+        let Some(ty) = ty else { continue };
+        let shown = rename.get(slot).cloned().unwrap_or_else(|| slot.clone());
+        if decl_regs.contains(&shown) || typed.iter().any(|(_, name)| name == &shown) {
+            decl_regs.retain(|name| name != &shown);
+            typed.retain(|(_, name)| name != &shown);
+            typed.push((ty.to_string(), shown));
         }
     }
     // A person's explicit local type takes precedence over inferred assignment
@@ -6321,14 +15037,38 @@ fn decompile_inner(
         typed.retain(|(_, name)| name != &shown);
         typed.push((ty.trim().to_string(), shown));
     }
+    for register in &numeric_registers {
+        let shown = rename.get(register).unwrap_or(register);
+        if decl_regs.contains(shown) || typed.iter().any(|(_, name)| name == shown) {
+            decl_regs.retain(|name| name != shown);
+            typed.retain(|(_, name)| name != shown);
+            typed.push(("uint64_t".into(), shown.clone()));
+        }
+    }
+    if !parameter_type_overrides.is_empty() {
+        let register = reg_name(0);
+        decl_regs.retain(|name| name != &register);
+        typed.retain(|(_, name)| name != &register);
+        typed.push(("uint64_t".into(), register));
+    }
     typed.sort();
     // XMM temporaries used to be emitted as integer declarations even when the
     // instruction stream clearly identified scalar float/double or vector data.
     // Recover the narrow type from the SSE mnemonic family for readable output.
     let mut sse_types: HashMap<String, String> = HashMap::new();
+    let mut integer_vectors: HashMap<String, String> = HashMap::new();
     for block in &f.blocks {
         for addr in &block.insns {
             let Some((ins, _)) = decode_at(bin, *addr) else { continue };
+            if x86_integer_vector_op(ins.mnemonic()) {
+                for operand in 0..ins.op_count() {
+                    if ins.op_kind(operand) != OpKind::Register { continue; }
+                    let reg = ins.op_register(operand);
+                    if let (Some(index), Some(ty)) = (reg_index(reg), x86_integer_vector_type(reg)) {
+                        integer_vectors.insert(reg_name(index), ty.into());
+                    }
+                }
+            }
             let ty = match ins.mnemonic() {
                 Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss
                 | Mnemonic::Vaddss | Mnemonic::Vsubss | Mnemonic::Vmulss | Mnemonic::Vdivss
@@ -6341,10 +15081,10 @@ fn decompile_inner(
                 | Mnemonic::Movsd | Mnemonic::Vmovsd
                 | Mnemonic::Cvtsi2sd | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsi2sd | Mnemonic::Vcvtss2sd => "double",
                 Mnemonic::Addps | Mnemonic::Subps | Mnemonic::Mulps | Mnemonic::Divps
-                | Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Paddd | Mnemonic::Psubd => "__m128",
+                | Mnemonic::Movaps | Mnemonic::Movups => "__m128",
                 Mnemonic::Vaddps | Mnemonic::Vsubps | Mnemonic::Vmulps | Mnemonic::Vdivps
                 | Mnemonic::Vandps | Mnemonic::Vandnps | Mnemonic::Vorps | Mnemonic::Vxorps
-                | Mnemonic::Vmovaps | Mnemonic::Vmovups | Mnemonic::Vmovdqa | Mnemonic::Vmovdqu => "__m256",
+                | Mnemonic::Vmovaps | Mnemonic::Vmovups => "__m256",
                 Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd
                 | Mnemonic::Movapd | Mnemonic::Movupd | Mnemonic::Xorpd | Mnemonic::Andpd => "__m128d",
                 Mnemonic::Vaddpd | Mnemonic::Vsubpd | Mnemonic::Vmulpd | Mnemonic::Vdivpd
@@ -6368,6 +15108,9 @@ fn decompile_inner(
         }
     }
     sse_types.extend(float_register_types(bin, f));
+    // A register used for both floating and integer operations is a bitwise
+    // reinterpretation. Keep the existing floating view in that case.
+    for (name, ty) in integer_vectors { sse_types.entry(name).or_insert(ty); }
     decl_regs.retain(|name| {
         if let Some(ty) = sse_types.get(name) {
             typed.push((ty.clone(), name.clone()));
@@ -6382,9 +15125,40 @@ fn decompile_inner(
             } else { true }
         });
     }
+    // The lifter may mention registers in instructions that disappear during
+    // expression folding. Declare only names still present in the emitted body.
+    // In particular, an unused vector register should not require a vector
+    // typedef in otherwise scalar pseudocode.
+    let body_names: HashSet<&str> = body.iter().flat_map(|line|
+        line.text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .filter(|name| !name.is_empty()).collect();
+    typed.retain(|(_, name)| body_names.contains(name.as_str()));
+    decl_regs.retain(|name| body_names.contains(name.as_str()));
+    for (name, ty, _) in &stack_arrays {
+        let is_element = |shown: &str| shown.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('['));
+        typed.retain(|(_, shown)| !is_element(shown));
+        decl_regs.retain(|shown| !is_element(shown));
+        if body_names.contains(name.as_str()) {
+            typed.push((ty.clone(), name.clone()));
+            variables.push(DecompiledVariable { variable: name.clone(), name: name.clone(), ty: ty.clone(),
+                fallback: inferred_array_names.contains(name) });
+        }
+    }
     typed.sort();
+    for (ty, name) in &typed {
+        variables.push(DecompiledVariable { variable: name.clone(), name: name.clone(), ty: ty.clone(), fallback: false });
+    }
+    for name in &decl_regs {
+        variables.push(DecompiledVariable { variable: name.clone(), name: name.clone(), ty: ptype.to_string(), fallback: true });
+    }
+    variables.sort_by(|a, b| a.variable.cmp(&b.variable));
+    variables.dedup_by(|a, b| a.variable == b.variable);
+    if !dc.opaque_operations.is_empty() {
+        lines.push(DLine { text: format!("// {} instruction(s) use opaque lifting fallbacks", dc.opaque_operations.len()),
+            addr: f.start, indent: 1, pc_addr: None });
+    }
     for (ty, n) in &typed {
-        lines.push(DLine { text: if ty.ends_with('*') { format!("{ty}{n};") } else { format!("{ty} {n};") }, addr: f.start, indent: 1, pc_addr: None });
+        lines.push(DLine { text: format!("{};", crate::dwarf::named_type(ty, n)), addr: f.start, indent: 1, pc_addr: None });
     }
     if !decl_regs.is_empty() {
         for chunk in decl_regs.chunks(8) {
@@ -6405,7 +15179,10 @@ fn decompile_inner(
             }
         }
     }
-    Decompiled { lines, return_type }
+    let inferred_records = inferred_records.into_iter().filter_map(|(arg, def)| {
+        arg_regs.iter().position(|name| name == &arg).map(|index| (index, def))
+    }).collect();
+    Decompiled { lines, opaque_operations: dc.opaque_operations, return_type, parameter_types, inferred_records, inferred_dependencies, variables }
 }
 
 pub fn render_text(d: &Decompiled) -> String {
@@ -6430,6 +15207,8 @@ fn render_pointee_type(
         Ex::Var(name) => types.get(name).and_then(|ty| pointer_target_type(ty, structs)),
         Ex::Cast(ty, _) => pointer_target_type(ty, structs),
         Ex::CastOwned(ty, _) => pointer_target_type(ty, structs),
+        Ex::Deref(_, _) => render_expression_type(expression, types, structs, abi)
+            .and_then(|ty| pointer_target_type(&ty, structs)),
         Ex::Bin("+" | "-", base, offset) => {
             let base_pointee = render_pointee_type(base, types, structs, abi);
             if base_pointee.is_some() && render_pointee_type(offset, types, structs, abi).is_none() {
@@ -6462,9 +15241,43 @@ fn render_expression_type(
 ) -> Option<String> {
     let inferred = match expression {
         Ex::Call(callee, _) => call_return_type_with_types(callee, types, structs),
-        Ex::Deref(inner, _) => render_pointee_type(inner, types, structs, abi),
+        Ex::Deref(inner, size) => {
+            // A declared record field provides stronger evidence than the
+            // machine load width, including for nested pointer members.
+            let rename = HashMap::new();
+            let formatter = Fmt { lookup_table: None, abi, big_endian: false, rename: &rename, types, structs };
+            formatter.member_load_type(inner, *size)
+                .or_else(|| render_pointee_type(inner, types, structs, abi)
+                    .filter(|ty| unqualified_type(ty) != "void" && !ty.contains('[')
+                        && formatter.struct_def(ty).is_none()
+                        && formatter.type_size(ty) == Some(i64::from(*size))))
+                .or_else(|| matches!(size, 1 | 2 | 4 | 8 | 16).then(|| int_type(*size).to_string()))
+        }
         Ex::Cast(ty, _) => Some((*ty).to_string()),
         Ex::CastOwned(ty, _) => Some(ty.clone()),
+        Ex::Member(base, path) => {
+            let mut ty = render_expression_type(base, types, structs, abi)?;
+            for part in path.split('.') {
+                let record = unqualified_type(&ty).trim_start_matches("struct ");
+                let def = structs.iter().find(|def| def.name == record && !def.is_enum)?;
+                let name = part.split('[').next()?;
+                let field = def.fields.iter().find(|field| field.name == name)?;
+                ty = field.ty.clone();
+                if part.contains('[') {
+                    let (element, dimensions) = expanded_array_shape(&ty, structs)?;
+                    let used = part.matches('[').count();
+                    if used > dimensions.len() { return None; }
+                    ty = element;
+                    for dimension in &dimensions[used..] {
+                        ty.push_str(&format!("[{dimension}]"));
+                    }
+                }
+            }
+            Some(ty)
+        }
+        // String literals decay to pointers in assignments, including
+        // stack slots used for outgoing arguments.
+        Ex::Raw(raw) if raw.starts_with('"') && raw.ends_with('"') => Some("const char *".into()),
         Ex::Var(name) => types.get(name).cloned(),
         Ex::Bin(op, _, _) if boolean_result_operator(op) => Some("int".into()),
         Ex::Bin(op, left, right) => binary_result_type(
@@ -6497,12 +15310,29 @@ fn infer_return_type(
     let mut inferred: Option<String> = None;
     let mut saw_null_return = false;
     for out in outs {
-        let Term::Ret(value) = &out.term else { continue };
+        let value = match &out.term {
+            Term::Ret(value) | Term::CondRet { value, .. } => value,
+            _ => continue,
+        };
         let Some(value) = value else { return None };
-        if let Some(candidate) = render_expression_type(value, types, structs, abi) {
+        // A machine load establishes width, not source signedness. Prefer the
+        // conventional C int for an untyped 32-bit load at the ABI boundary.
+        // A known pointee or an explicit cast still takes precedence.
+        let candidate = match value {
+            Ex::Deref(address, 4)
+                if render_pointee_type(address, types, structs, abi)
+                    .is_none_or(|ty| unqualified_type(&ty) == "void") =>
+            {
+                Some("int32_t".to_string())
+            }
+            _ => render_expression_type(value, types, structs, abi),
+        };
+        if let Some(candidate) = candidate {
             if let Some(existing) = inferred.take() {
                 if existing != candidate {
-                    inferred = Some(compatible_scalar_type(&existing, &candidate, structs)?);
+                    // Separate return blocks can retain the same narrow type.
+                    // Pointer qualifications still use the conditional rules.
+                    inferred = Some(merge_assignment_type(&existing, &candidate, value, structs)?);
                 } else {
                     inferred = Some(existing);
                 }
@@ -6525,8 +15355,2883 @@ fn infer_return_type(
     Some(inferred)
 }
 
+/// Recognize a bounded, read-only integer lookup returned through EAX.
+/// Small mixed-sign entries suggest a signed result. Other tables retain
+/// their unsigned bit patterns without changing the inferred return type.
+fn integer_lookup_table(
+    bin: &Binary, function: &Function, outs: &[BlockOut], names: &HashMap<u64, (String, NameKind)>,
+) -> Option<(String, Vec<i32>, bool)> {
+    if function.blocks.len() != outs.len() { return None; }
+    let mut found: Option<(String, Vec<i32>, bool)> = None;
+    for (index, out) in outs.iter().enumerate() {
+        // Only replace an isolated return lookup. Other memory operations
+        // may observe the same address with a different index or alias.
+        if !out.stmts.is_empty() || out.defs.iter().any(|(reg, value)| *reg != RAX && has_deref(value)) {
+            return None;
+        }
+        if let Term::Ret(value) = &out.term {
+            if !matches!(value, Some(Ex::Var(name)) if name == "rax") { return None; }
+        }
+        let Some(value) = out.defs.get(&RAX) else { continue };
+        if matches!(value, Ex::Num(0)) { continue; }
+        let Ex::Deref(address, 4) = value else { return None };
+        let Ex::Bin("+", base, offset) = address.as_ref() else { return None };
+        let Ex::Un("&", symbol) = base.as_ref() else { return None };
+        let Ex::Var(symbol) = symbol.as_ref() else { return None };
+        let Ex::Bin("*", selector, stride) = offset.as_ref() else { return None };
+        if !matches!(stride.as_ref(), Ex::Num(4)) { return None; }
+        // The address calculation may explicitly zero-extend the index.
+        let selector = match selector.as_ref() {
+            Ex::Var(name) => name,
+            Ex::Cast("uint32_t", inner) => match inner.as_ref() {
+                Ex::Var(name) => name, _ => return None,
+            },
+            Ex::Cast("uint64_t", inner) => match inner.as_ref() {
+                Ex::Cast("uint32_t", index) => match index.as_ref() {
+                    Ex::Var(name) => name, _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let table = symbol.strip_prefix("unk_").and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .or_else(|| names.iter().find_map(|(addr, (name, _))| (display_symbol(name) == *symbol).then_some(*addr)));
+        let Some(table) = table else { return None };
+        let Some(bound) = outs.iter().find_map(|pred| {
+            let Term::Cond { cond: Ex::Bin(op, lhs, rhs), taken, fall } = &pred.term else { return None };
+            let valid_edge = (*op == ">" && *fall == function.blocks[index].start)
+                || (*op == "<=" && *taken == function.blocks[index].start);
+            if !valid_edge { return None; }
+            let Ex::Cast("uint32_t", input) = lhs.as_ref() else { return None };
+            if !matches!(input.as_ref(), Ex::Var(name) if name == selector) { return None; }
+            match rhs.as_ref() { Ex::Num(n) if (1..=255).contains(n) => Some(*n as usize), _ => None }
+        }) else { return None };
+        let size = (bound + 1) * 4;
+        let Some(segment) = bin.segment_of(table) else { return None };
+        if segment.exec || segment.write || !segment.contains(table.saturating_add(size as u64 - 1)) { return None; }
+        let bytes = bin.read(table, size);
+        if bytes.len() != size { return None; }
+        let values: Vec<i32> = bytes.chunks_exact(4).map(|chunk| {
+            let word = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            if bin.big_endian { i32::from_be_bytes(word) } else { i32::from_le_bytes(word) }
+        }).collect();
+        let signed = values.iter().any(|v| *v < 0) && values.iter().any(|v| *v > 0)
+            && values.iter().all(|v| v.unsigned_abs() <= 1_048_576);
+        let candidate = (symbol.clone(), values, signed);
+        if found.as_ref().is_some_and(|previous| previous != &candidate) { return None; }
+        found = Some(candidate);
+    }
+    found
+}
+
+/// Recover an AArch64 leaf function that returns a guarded word lookup.
+fn a64_integer_lookup_table(
+    bin: &Binary, function: &Function, outs: &[BlockOut], names: &HashMap<u64, (String, NameKind)>,
+) -> Option<(String, Vec<i32>, bool)> {
+    if function.blocks.len() != outs.len() { return None; }
+    let mut found = None;
+    for (index, out) in outs.iter().enumerate() {
+        if !out.stmts.is_empty() || out.defs.iter().any(|(reg, value)| *reg != 0 && has_deref(value)) {
+            return None;
+        }
+        let value = match &out.term {
+            Term::Cond { .. } | Term::Fall(_) | Term::Jmp(_) => continue,
+            Term::Ret(Some(Ex::Num(0))) => continue,
+            Term::Ret(Some(value)) => value,
+            _ => return None,
+        };
+        let Ex::Deref(address, 4) = value else { return None; };
+        let Ex::Bin("+", base, offset) = address.as_ref() else { return None; };
+        let key = lookup_base_key(base)?;
+        let selector = lookup_index(offset)?;
+        let selector = match selector {
+            Ex::Cast("uint64_t", inner) => inner.as_ref(),
+            other => other,
+        };
+        let Ex::Cast("uint32_t", input) = selector else { return None; };
+        let Ex::Var(register) = input.as_ref() else { return None; };
+        let bound = outs.iter().find_map(|pred| {
+            let Term::Cond { cond: Ex::Bin(op, lhs, rhs), taken, fall } = &pred.term else { return None; };
+            if !((*op == ">" && *fall == function.blocks[index].start)
+                || (*op == "<=" && *taken == function.blocks[index].start)) { return None; }
+            if !matches!(lhs.as_ref(), Ex::Cast("uint32_t", v) if matches!(v.as_ref(), Ex::Var(r) if r == register)) {
+                return None;
+            }
+            match rhs.as_ref() { Ex::Num(n) if (1..=255).contains(n) => Some(*n as usize), _ => None }
+        })?;
+        fn address_of(base: &Ex, names: &HashMap<u64, (String, NameKind)>) -> Option<u64> {
+            match base {
+                Ex::Un("&", inner) => {
+                    let Ex::Var(symbol) = inner.as_ref() else { return None; };
+                    names.iter().find_map(|(addr, (name, _))| (display_symbol(name) == *symbol).then_some(*addr))
+                }
+                Ex::Bin("+", inner, offset) => {
+                    let Ex::Num(offset) = offset.as_ref() else { return None; };
+                    address_of(inner, names)?.checked_add_signed(*offset)
+                }
+                _ => None,
+            }
+        }
+        let table = address_of(base, names)?;
+        let size = (bound + 1) * 4;
+        let segment = bin.segment_of(table)?;
+        if segment.exec || segment.write || !segment.contains(table.checked_add(size as u64 - 1)?) { return None; }
+        let bytes = bin.read(table, size);
+        if bytes.len() != size { return None; }
+        let values: Vec<i32> = bytes.chunks_exact(4).map(|chunk| {
+            let word = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            if bin.big_endian { i32::from_be_bytes(word) } else { i32::from_le_bytes(word) }
+        }).collect();
+        let signed = values.iter().any(|v| *v < 0) && values.iter().any(|v| *v > 0)
+            && values.iter().all(|v| v.unsigned_abs() <= 1_048_576);
+        let candidate = (key, values, signed);
+        if found.as_ref().is_some_and(|previous| previous != &candidate) { return None; }
+        found = Some(candidate);
+    }
+    found
+}
+
+/// A 32-bit register write can introduce a zero-extension cast around a
+/// signed value. Preserve signed arithmetic hints when all operands agree.
+fn signed_i32_arithmetic_returns(outs: &[BlockOut], types: &HashMap<String, String>) -> bool {
+    fn signed_variable<'a>(expr: &'a Ex, types: &HashMap<String, String>) -> Option<&'a str> {
+        match expr {
+            Ex::Var(name) if types.get(name).is_some_and(|ty| ty == "int32_t" || ty == "int") => Some(name),
+            Ex::Cast("uint32_t" | "int32_t", inner) => signed_variable(inner, types),
+            _ => None,
+        }
+    }
+    fn strength_reduced(a: &Ex, b: &Ex, types: &HashMap<String, String>) -> bool {
+        let Ex::Bin("<<", value, shift) = b else { return false };
+        matches!(shift.as_ref(), Ex::Num(1..=31))
+            && signed_variable(a, types).is_some()
+            && signed_variable(a, types) == signed_variable(value, types)
+    }
+    fn operand(expr: &Ex, types: &HashMap<String, String>) -> Option<bool> {
+        match expr {
+            Ex::Num(_) => Some(false),
+            Ex::Var(name) if types.get(name).is_some_and(|ty| ty == "int32_t" || ty == "int") => Some(true),
+            Ex::Cast("uint32_t" | "int32_t", inner) => operand(inner, types),
+            // Compilers implement multiplication by small constants using
+            // a shifted copy. The unsigned shift cast preserves machine
+            // bits and does not establish an unsigned source result.
+            Ex::Bin("+", a, b) if strength_reduced(a, b, types) || strength_reduced(b, a, types) => Some(true),
+            Ex::Bin("+" | "-", a, b) if matches!(b.as_ref(), Ex::Num(_))
+                && operand(a, types) == Some(true) => Some(true),
+            _ => None,
+        }
+    }
+    let mut found = false;
+    for out in outs {
+        if let Term::Ret(value) = &out.term {
+            let Some(Ex::Bin("+" | "-" | "*", a, b)) = value else { return false };
+            let (Some(a), Some(b)) = (operand(a, types), operand(b, types)) else { return false };
+            if !a && !b { return false; }
+            found = true;
+        }
+    }
+    found
+}
+
 fn infer_render_types(outs: &[BlockOut]) -> HashMap<String, String> {
     infer_render_types_with_seeds(outs, HashMap::new(), &[], ScalarAbi::default_for_helpers())
+}
+
+fn block_address_inputs(out: &BlockOut, addresses: &mut HashSet<String>) {
+    for (_, stmt) in &out.stmts {
+        match stmt {
+            Stmt::Assign(lhs, rhs) => {
+                collect_address_inputs(lhs, addresses);
+                collect_address_inputs(rhs, addresses);
+            }
+            Stmt::Expr(expr) => collect_address_inputs(expr, addresses),
+            _ => {}
+        }
+    }
+    for expr in out.defs.values() { collect_address_inputs(expr, addresses); }
+    match &out.term {
+        Term::CondRet { cond, value, .. } => {
+            collect_address_inputs(cond, addresses);
+            if let Some(value) = value { collect_address_inputs(value, addresses); }
+        }
+        Term::Ret(Some(expr)) | Term::Indirect(expr) | Term::Cond { cond: expr, .. } =>
+            collect_address_inputs(expr, addresses),
+        _ => {}
+    }
+}
+
+/// Return whether a repeated x86 string intrinsic copies from a source and
+/// the width of each element in bytes.
+fn x86_string_intrinsic(callee: &Ex) -> Option<(bool, u8)> {
+    let Ex::Var(name) = callee else { return None };
+    let (copy, width) = if let Some(width) = name.strip_prefix("__x86_rep_movs") {
+        (true, width)
+    } else {
+        (false, name.strip_prefix("__x86_rep_stos")?)
+    };
+    let bytes = match width { "8" => 1, "16" => 2, "32" => 4, "64" => 8, _ => return None };
+    Some((copy, bytes))
+}
+
+fn x86_lods_intrinsic(callee: &Ex) -> Option<u8> {
+    let Ex::Var(name) = callee else { return None };
+    match name.strip_prefix("__x86_rep_lods")? {
+        "8" => Some(1), "16" => Some(2), "32" => Some(4), "64" => Some(8), _ => None,
+    }
+}
+
+/// Return whether both operands are addresses and the element width.
+fn x86_compare_intrinsic(callee: &Ex) -> Option<(bool, u8)> {
+    let Ex::Var(name) = callee else { return None };
+    let operation = name.strip_prefix("__x86_repe_").or_else(|| name.strip_prefix("__x86_repne_"))?;
+    let (two_addresses, width) = if let Some(width) = operation.strip_prefix("cmps") {
+        (true, width)
+    } else { (false, operation.strip_prefix("scas")?) };
+    let bytes = match width { "8" => 1, "16" => 2, "32" => 4, "64" => 8, _ => return None };
+    Some((two_addresses, bytes))
+}
+
+/// A W-register write at every known direct call or external tail jump is a
+/// narrow argument hint. Such writes zero-extend and cannot prove source type.
+fn a64_call_argument_width(bin: &Binary, an: &Analysis, function: u64, index: usize) -> Option<u8> {
+    if index >= 8 { return None; }
+    let refs = an.xrefs_to.get(&function)?;
+    let w = format!("w{index}");
+    let x = format!("x{index}");
+    let mut found = false;
+    for site in refs.iter().filter(|xref| matches!(xref.kind,
+        crate::analysis::XrefKind::Call | crate::analysis::XrefKind::Jump)) {
+        let caller = an.function_containing(site.from)?;
+        if site.kind == crate::analysis::XrefKind::Jump && caller.start == function { continue; }
+        found = true;
+        // A predecessor may enter after the observed write. Only use writes
+        // in the same recovered basic block as the call.
+        let block = caller.blocks.iter().find(|block| block.insns.contains(&site.from))?;
+        let mut next = site.from;
+        let mut width = None;
+        for (&addr, insn) in an.insns.range(..site.from).rev().take(24) {
+            if addr < block.start { break; }
+            if addr.checked_add(u64::from(insn.len)) != Some(next) || insn.flow != Flow::Normal { break; }
+            let raw = crate::multiarch::one(bin, addr)?;
+            let operands: Vec<_> = raw.ops.split(',').map(str::trim).collect();
+            let mentions = |operand: &str| operand.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|token| token == w || token == x);
+            if operands.iter().any(|operand| mentions(operand)) {
+                if matches!(raw.mnemonic.as_str(), "mov" | "movz" | "movn" | "ldr" | "ldur"
+                    | "add" | "sub" | "and" | "orr" | "eor" | "lsl" | "lsr" | "asr")
+                    && operands.first().is_some_and(|operand| *operand == w)
+                { width = Some(4); }
+                break;
+            }
+            next = addr;
+        }
+        if width != Some(4) { return None; }
+    }
+    found.then_some(4)
+}
+
+/// A directly forwarded callback has no local return-width instruction.
+/// Use a narrow consumer at every known direct call site as a width hint.
+/// Callers can truncate a wider result, so this remains an inference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackWidth {
+    Unobserved,
+    Bytes(u8),
+}
+
+fn observed_callback_return_width(
+    bin: &Binary, an: &Analysis, function: &Function, outs: &[BlockOut], args: &[String],
+) -> Option<CallbackWidth> {
+    let arm = bin.arch == crate::loader::Arch::Arm64;
+    let x86 = bin.arch == crate::loader::Arch::X64;
+    if !arm && !x86 { return None; }
+    let spills = unique_entry_spill_sources(outs);
+    let mut definitions = HashMap::<String, Option<&Ex>>::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            if let Stmt::Assign(Ex::Var(name), value) = stmt {
+                definitions.entry(name.clone()).and_modify(|v| *v = None).or_insert(Some(value));
+            }
+        }
+    }
+    fn resolve_call<'a>(value: &'a Ex, definitions: &HashMap<String, Option<&'a Ex>>,
+        seen: &mut HashSet<String>) -> Option<&'a Ex> {
+        match value {
+            Ex::Call(callee, _) => Some(callee),
+            Ex::Var(name) if seen.insert(name.clone()) =>
+                resolve_call(definitions.get(name).copied().flatten()?, definitions, seen),
+            _ => None,
+        }
+    }
+    let mut found = false;
+    for out in outs {
+        if let Term::Ret(value) = &out.term {
+            let callee = resolve_call(value.as_ref()?, &definitions, &mut HashSet::new())?;
+            let Ex::Var(name) = callee else { return None; };
+            let source = spills.get(name).and_then(Option::as_ref).unwrap_or(name);
+            if !args.contains(source) { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    let Some(refs) = an.xrefs_to.get(&function.start) else { return Some(CallbackWidth::Unobserved) };
+    let mut sites = 0;
+    let mut observed = None;
+    for xref in refs.iter().filter(|xref| xref.kind == crate::analysis::XrefKind::Call) {
+        sites += 1;
+        let call = an.insns.get(&xref.from)?;
+        let mut address = xref.from.checked_add(u64::from(call.len))?;
+        let mut width = None;
+        let mut factory = InstructionInfoFactory::new();
+        // Stack-canary checks can separate the call and its first result
+        // use on either architecture. Follow fall-through checks, stopping
+        // at calls, unconditional transfers and result overwrites.
+        for _ in 0..48 {
+            let info = an.insns.get(&address)?;
+            if info.flow == Flow::CondJump {
+                address = address.checked_add(u64::from(info.len))?;
+                continue;
+            }
+            if info.flow != Flow::Normal { break; }
+            if x86 {
+                let (instruction, _) = decode_at(bin, address)?;
+                let effects = factory.info(&instruction);
+                let mut overwritten = false;
+                for used in effects.used_registers() {
+                    if used.register().full_register() != Register::RAX { continue; }
+                    if matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
+                        width = u8::try_from(used.register().size()).ok();
+                        break;
+                    }
+                    if matches!(used.access(), OpAccess::Write | OpAccess::CondWrite) { overwritten = true; }
+                }
+                if width.is_some() || overwritten { break; }
+            } else {
+                let raw = crate::multiarch::one(bin, address)?;
+                let operands: Vec<_> = raw.ops.split(',').map(str::trim).collect();
+                let has_result = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|token| token == "w0" || token == "x0");
+                let result_width = |s: &str| if s.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "x0") { 8 } else { 4 };
+                let read_from = match raw.mnemonic.as_str() {
+                    "str" | "stur" | "cmp" | "tst" => 0,
+                    "ldp" => 2,
+                    "mov" | "add" | "sub" | "and" | "orr" | "eor" | "ldr" | "ldur" | "adr" | "adrp" => 1,
+                    _ => break,
+                };
+                if let Some(operand) = operands.iter().skip(read_from).find(|s| has_result(s)) {
+                    width = Some(result_width(operand));
+                    break;
+                }
+                if operands.iter().take(read_from).any(|s| has_result(s)) { break; }
+            }
+            address = address.checked_add(u64::from(info.len))?;
+        }
+        let width = width.filter(|width| matches!(width, 4 | 8))?;
+        if sites > 1 && observed != Some(width) { return None; }
+        observed = Some(width);
+    }
+    Some(observed.map(CallbackWidth::Bytes).unwrap_or(CallbackWidth::Unobserved))
+}
+
+/// Find incoming callbacks whose results contribute directly to a returned
+/// integer expression. Call arguments and conditions do not establish this.
+fn returned_callback_sources(
+    outs: &[BlockOut], spills: &HashMap<String, Option<String>>,
+) -> HashSet<String> {
+    let mut definitions = HashMap::<String, Option<&Ex>>::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            if let Stmt::Assign(Ex::Var(name), value) = stmt {
+                definitions.entry(name.clone()).and_modify(|v| *v = None).or_insert(Some(value));
+            }
+        }
+    }
+    fn visit(
+        expr: &Ex, definitions: &HashMap<String, Option<&Ex>>,
+        spills: &HashMap<String, Option<String>>, seen: &mut HashSet<String>,
+        found: &mut HashSet<String>,
+    ) {
+        match expr {
+            Ex::Call(callee, _) => {
+                if let Ex::Var(name) = &**callee {
+                    let source = spills.get(name).and_then(Option::as_ref).unwrap_or(name);
+                    found.insert(source.clone());
+                }
+            }
+            Ex::Var(name) if seen.insert(name.clone()) => {
+                if let Some(Some(value)) = definitions.get(name) {
+                    visit(value, definitions, spills, seen, found);
+                }
+            }
+            Ex::Cast(_, value) | Ex::CastOwned(_, value) | Ex::Un("+" | "-" | "~", value) =>
+                visit(value, definitions, spills, seen, found),
+            Ex::Bin("+" | "-" | "*" | "&" | "|" | "^" | "<<", left, right) => {
+                visit(left, definitions, spills, seen, found);
+                visit(right, definitions, spills, seen, found);
+            }
+            _ => {}
+        }
+    }
+    let mut found = HashSet::new();
+    for out in outs {
+        if let Term::Ret(Some(value)) = &out.term {
+            visit(value, &definitions, spills, &mut HashSet::new(), &mut found);
+        }
+    }
+    found
+}
+
+/// Trace address bases through register definitions on incoming CFG edges.
+/// Only unanimous argument origins are accepted. Calls stop the trace.
+fn propagate_address_registers(
+    bin: &Binary, blocks: &[crate::analysis::Block], outs: &[BlockOut],
+    args: &[String], addresses: &mut HashSet<String>, conv: CallConv,
+) -> HashMap<String, String> {
+    if blocks.is_empty() || blocks.len() != outs.len() { return HashMap::new(); }
+    let index: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut preds = vec![Vec::new(); blocks.len()];
+    for (i, block) in blocks.iter().enumerate() {
+        for (target, _) in &block.succs {
+            if let Some(&j) = index.get(target) { preds[j].push(i); }
+        }
+    }
+    fn base(expr: &Ex) -> Option<&str> {
+        match expr {
+            Ex::Var(name) => Some(name),
+            Ex::Bin("+" | "-", left, _) => base(left),
+            Ex::Cast("uint64_t" | "int64_t", inner) => base(inner),
+            _ => None,
+        }
+    }
+    let mut calls = HashMap::new();
+    let mut aliases = HashMap::<String, Option<String>>::new();
+    for (i, out) in outs.iter().enumerate() {
+        let mut bases = HashSet::new();
+        block_address_inputs(out, &mut bases);
+        for name in bases {
+            let Some(reg) = reg_by_name(&name) else { continue };
+            if args.contains(&name) { continue; }
+            let mut work = vec![(i, reg)];
+            let mut visited = HashSet::new();
+            let mut origins = HashSet::new();
+            let mut unknown = false;
+            while let Some((block, register)) = work.pop() {
+                if !visited.insert((block, register)) { continue; }
+                if block == 0 {
+                    let source = reg_name(register);
+                    if args.contains(&source) { origins.insert(source); }
+                    else { unknown = true; }
+                }
+                if preds[block].is_empty() && block != 0 { unknown = true; }
+                for &pred in &preds[block] {
+                    let has_call = *calls.entry(pred).or_insert_with(|| blocks[pred].insns.iter().any(|addr|
+                        crate::analysis::decode_info(bin, *addr).is_some_and(|ins|
+                            matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall))));
+                    let saved = if bin.arch.is_x86() { is_callee_saved(register, conv) }
+                        else { ABI.with(|abi| abi.borrow().as_ref().is_some_and(|abi| abi.callee_saved.contains(&register))) };
+                    if has_call && !saved { unknown = true; continue; }
+                    if let Some(value) = outs[pred].defs.get(&register) {
+                        if let Some(source) = base(value).and_then(reg_by_name) {
+                            work.push((pred, source));
+                        } else { unknown = true; }
+                    } else { work.push((pred, register)); }
+                }
+            }
+            let origin = if !unknown && origins.len() == 1 {
+                origins.into_iter().next()
+            } else { None };
+            if let Some(origin) = &origin { addresses.insert(origin.clone()); }
+            aliases.entry(name).and_modify(|previous| {
+                if *previous != origin { *previous = None; }
+            }).or_insert(origin);
+        }
+    }
+    aliases.into_iter().filter_map(|(name, origin)| Some((name, origin?))).collect()
+}
+
+/// Follow unique entry-block argument spills back to their sources. A slot
+/// with multiple writes is ambiguous and supplies no evidence.
+fn propagate_address_spills(outs: &[BlockOut], addresses: &mut HashSet<String>) {
+    let spills = unique_entry_spill_sources(outs);
+    let mut pending: Vec<String> = addresses.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        if let Some(Some(source)) = spills.get(&name) {
+            if addresses.insert(source.clone()) { pending.push(source.clone()); }
+        }
+    }
+}
+
+/// Track exact callback copies through control flow. Calls preserve only
+/// registers saved by the target ABI. A merge keeps an origin only when
+/// every reachable predecessor agrees.
+fn callback_register_origins(
+    bin: &Binary, blocks: &[crate::analysis::Block],
+    callbacks: &HashMap<String, crate::protos::Proto>, conv: CallConv,
+) -> (Vec<HashMap<String, String>>, HashMap<u64, (String, crate::protos::Proto)>) {
+    if blocks.is_empty() || blocks.len() > 128 { return Default::default(); }
+    fn advance(ins: &Instruction, values: &mut [Option<String>; 16], conv: CallConv,
+        factory: &mut InstructionInfoFactory)
+    {
+        if matches!(ins.flow_control(), iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall) {
+            for (reg, value) in values.iter_mut().enumerate() {
+                if !is_callee_saved(reg as u8, conv) { *value = None; }
+            }
+            return;
+        }
+        let copy = if ins.mnemonic() == Mnemonic::Mov
+            && ins.op0_kind() == OpKind::Register && ins.op0_register().size() == 8
+            && ins.op1_kind() == OpKind::Register && ins.op1_register().size() == 8
+        {
+            reg_index(ins.op1_register()).filter(|r| *r < 16)
+                .and_then(|r| values[r as usize].clone())
+        } else { None };
+        let info = factory.info(ins);
+        for used in info.used_registers() {
+            if matches!(used.access(), OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite) {
+                if let Some(reg) = reg_index(used.register()).filter(|r| *r < 16) {
+                    values[reg as usize] = None;
+                }
+            }
+        }
+        if let Some(source) = copy {
+            if let Some(dst) = reg_index(ins.op0_register()).filter(|r| *r < 16) {
+                values[dst as usize] = Some(source);
+            }
+        }
+    }
+    let index: HashMap<_, _> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut entry: [Option<String>; 16] = std::array::from_fn(|_| None);
+    for name in callbacks.keys() {
+        if let Some(reg) = reg_by_name(name).filter(|r| *r < 16) {
+            entry[reg as usize] = Some(name.clone());
+        }
+    }
+    let mut incoming = vec![None; blocks.len()];
+    incoming[0] = Some(entry);
+    let mut work = vec![0usize];
+    let mut factory = InstructionInfoFactory::new();
+    while let Some(block) = work.pop() {
+        let Some(mut values) = incoming[block].clone() else { continue };
+        for address in &blocks[block].insns {
+            let Some((ins, _)) = decode_at(bin, *address) else {
+                values.fill(None);
+                break;
+            };
+            advance(&ins, &mut values, conv, &mut factory);
+        }
+        for (target, _) in &blocks[block].succs {
+            let Some(&next) = index.get(target) else { continue };
+            let changed = match &mut incoming[next] {
+                None => { incoming[next] = Some(values.clone()); true }
+                Some(previous) => {
+                    let mut changed = false;
+                    for (old, new) in previous.iter_mut().zip(&values) {
+                        if old.is_some() && old != new { *old = None; changed = true; }
+                    }
+                    changed
+                }
+            };
+            if changed { work.push(next); }
+        }
+    }
+    let mut targets = HashMap::new();
+    for (block, state) in incoming.iter().enumerate() {
+        let Some(mut values) = state.clone() else { continue };
+        for address in &blocks[block].insns {
+            let Some((ins, _)) = decode_at(bin, *address) else { break };
+            if matches!(ins.flow_control(), iced_x86::FlowControl::IndirectCall | iced_x86::FlowControl::IndirectBranch)
+                && ins.op0_kind() == OpKind::Register && ins.op0_register().size() == 8
+            {
+                if let Some(origin) = reg_index(ins.op0_register()).filter(|r| *r < 16)
+                    .and_then(|r| values[r as usize].as_ref())
+                {
+                    if let Some(proto) = callbacks.get(origin) {
+                        targets.insert(*address, (origin.clone(), proto.clone()));
+                    }
+                }
+            }
+            advance(&ins, &mut values, conv, &mut factory);
+        }
+    }
+    let origins = incoming.into_iter().map(|state| state.map(|values|
+        values.into_iter().enumerate().filter_map(|(reg, source)|
+            Some((reg_name(reg as u8), source?))).collect::<HashMap<_, _>>()
+    ).unwrap_or_default()).collect();
+    (origins, targets)
+}
+
+/// Resolve incoming register values separately at each block. A physical
+/// register can hold an address in one loop and a scalar in a later loop.
+fn address_origins_by_block(
+    bin: &Binary, blocks: &[crate::analysis::Block], outs: &[BlockOut],
+    args: &[String], aliases: &HashMap<String, String>, conv: CallConv,
+) -> Vec<HashMap<String, String>> {
+    if blocks.len() != outs.len() || blocks.len() > 128 || aliases.is_empty() { return vec![]; }
+    let index: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut preds = vec![Vec::new(); blocks.len()];
+    for (i, block) in blocks.iter().enumerate() {
+        for (target, _) in &block.succs {
+            if let Some(&j) = index.get(target) { preds[j].push(i); }
+        }
+    }
+    let calls: Vec<_> = blocks.iter().map(|block| block.insns.iter().any(|addr|
+        crate::analysis::decode_info(bin, *addr).is_some_and(|ins|
+            matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall)))).collect();
+    fn base(expr: &Ex) -> Option<&str> {
+        match expr {
+            Ex::Var(name) => Some(name),
+            Ex::Bin("+" | "-", left, _) => base(left),
+            Ex::Cast("uint64_t" | "int64_t" | "uintptr_t", inner) => base(inner),
+            _ => None,
+        }
+    }
+    let candidates: HashSet<_> = args.iter().chain(aliases.keys()).cloned().collect();
+    (0..blocks.len()).map(|block| {
+        let mut result = HashMap::new();
+        for name in &candidates {
+            let Some(reg) = reg_by_name(name) else { continue };
+            let mut work = vec![(block, reg)];
+            let mut seen = HashSet::new();
+            let mut origins = HashSet::new();
+            let mut unknown = false;
+            while let Some((at, reg)) = work.pop() {
+                if !seen.insert((at, reg)) { continue; }
+                if at == 0 {
+                    let source = reg_name(reg);
+                    if args.contains(&source) { origins.insert(source); } else { unknown = true; }
+                } else if preds[at].is_empty() { unknown = true; }
+                for &pred in &preds[at] {
+                    let saved = if bin.arch.is_x86() { is_callee_saved(reg, conv) }
+                        else { ABI.with(|abi| abi.borrow().as_ref().is_some_and(|abi| abi.callee_saved.contains(&reg))) };
+                    if calls[pred] && !saved { unknown = true; continue; }
+                    if let Some(value) = outs[pred].defs.get(&reg) {
+                        if let Some(source) = base(value).and_then(reg_by_name) {
+                            work.push((pred, source));
+                        } else { unknown = true; }
+                    } else { work.push((pred, reg)); }
+                }
+            }
+            let origin = if !unknown && origins.len() == 1 { origins.into_iter().next().unwrap() }
+                else { format!("@unknown:{name}") };
+            result.insert(name.clone(), origin);
+        }
+        result
+    }).collect()
+}
+
+/// Track stack slots with exactly one entry-block variable assignment.
+fn unique_entry_spill_sources(outs: &[BlockOut]) -> HashMap<String, Option<String>> {
+    let mut spills: HashMap<String, Option<String>> = HashMap::new();
+    for (block, out) in outs.iter().enumerate() {
+        for (_, stmt) in &out.stmts {
+            if let Stmt::Assign(Ex::Var(dst), rhs) = stmt {
+                if !dst.starts_with("var_") { continue; }
+                let source = if block == 0 {
+                    match rhs { Ex::Var(src) => Some(src.clone()), _ => None }
+                } else { None };
+                spills.entry(dst.clone()).and_modify(|v| *v = None).or_insert(source);
+            }
+        }
+    }
+    spills
+}
+
+/// Recover the type of a local callback slot passed to a declared output
+/// parameter. The slot's value may change during the call.
+fn callback_output_slots(bin: &Binary, outs: &[BlockOut], widths: &HashMap<String, Vec<u8>>,
+    structs: &[crate::types::StructDef]) -> HashMap<String, crate::protos::Proto>
+{
+    fn pointee(ty: &str, structs: &[crate::types::StructDef]) -> Option<crate::protos::Proto> {
+        let ty = ty.trim();
+        let inner = if ty.contains("(**)") {
+            ty.replacen("(**)", "(*)", 1)
+        } else if ty.starts_with("fn(") && ty.ends_with("* *") {
+            ty.strip_suffix('*')?.trim_end().to_string()
+        } else { return None };
+        function_pointer_proto_with_aliases(&inner, structs)
+    }
+    fn slot(e: &Ex) -> Option<&str> {
+        match e {
+            Ex::Cast(_, value) | Ex::CastOwned(_, value) => slot(value),
+            Ex::Un("&", value) => match value.as_ref() {
+                Ex::Var(name) if name.starts_with("var_") => Some(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn offset(name: &str) -> Option<i64> {
+        i64::from_str_radix(name.strip_prefix("var_")?, 16).ok()?.checked_neg()
+    }
+    let mut hints: HashMap<String, Option<crate::protos::Proto>> = HashMap::new();
+    for out in outs {
+        for (addr, stmt) in &out.stmts {
+            let call = match stmt {
+                Stmt::Assign(_, Ex::Call(callee, args)) | Stmt::Expr(Ex::Call(callee, args)) => (callee, args),
+                _ => continue,
+            };
+            if !call.1.iter().any(|arg| slot(arg).is_some()) { continue; }
+            let Ex::Var(name) = call.0.as_ref() else { continue };
+            let Some(info) = crate::analysis::decode_info(bin, *addr)
+                .filter(|ins| ins.flow == Flow::Call && ins.target != 0) else { continue };
+            let Some(proto) = crate::protos::for_function(bin, info.target, name) else { continue };
+            for (arg, (ty, _)) in call.1.iter().zip(&proto.params) {
+                let Some(slot) = slot(arg) else { continue };
+                let Some(callback) = pointee(ty, structs) else { continue };
+                let Some(start) = offset(slot) else { continue };
+                // Explicit writes need independent provenance. Entry spills
+                // are handled by the separate callback analysis.
+                if widths.contains_key(slot) { continue; }
+                if widths.iter().any(|(other, sizes)| other != slot && offset(other).is_some_and(|at|
+                    sizes.iter().any(|size| at < start + 8 && start < at + i64::from(*size)))) { continue; }
+                hints.entry(slot.to_string()).and_modify(|previous| {
+                    if previous.as_ref().is_some_and(|p| p.ret != callback.ret
+                        || p.variadic != callback.variadic
+                        || !p.params.iter().map(|p| &p.0).eq(callback.params.iter().map(|p| &p.0)))
+                    { *previous = None; }
+                }).or_insert(Some(callback));
+            }
+        }
+    }
+    hints.into_iter().filter_map(|(slot, proto)| Some((slot, proto?))).collect()
+}
+
+/// Recover immutable entry spills of typed callbacks. Reject overlapping
+/// stores and any explicit escape of the slot's address.
+fn callback_entry_spills(
+    bin: &Binary, blocks: &[crate::analysis::Block], outs: &[BlockOut], widths: &HashMap<String, Vec<u8>>,
+    callbacks: &HashMap<String, crate::protos::Proto>, allow_address_escape: bool,
+) -> HashMap<String, crate::protos::Proto> {
+    fn offset(name: &str) -> Option<i64> {
+        i64::from_str_radix(name.strip_prefix("var_")?, 16).ok()?.checked_neg()
+    }
+    fn references(e: &Ex, slot: &str, addressed: bool) -> bool {
+        match e {
+            Ex::Var(name) => addressed && name == slot,
+            Ex::Un(op, value) => references(value, slot, addressed || *op == "&"),
+            Ex::Cast(_, value) | Ex::CastOwned(_, value) | Ex::Deref(value, _)
+            | Ex::Member(value, _) => references(value, slot, addressed),
+            Ex::Bin(_, a, b) => references(a, slot, addressed) || references(b, slot, addressed),
+            Ex::Tern(a, b, c) => [a, b, c].iter().any(|e| references(e, slot, addressed)),
+            Ex::Call(callee, args) => references(callee, slot, addressed)
+                || args.iter().any(|e| references(e, slot, addressed)),
+            Ex::Aggregate(_, fields) => fields.iter().any(|(_, e)| references(e, slot, addressed)),
+            _ => false,
+        }
+    }
+    let spills = unique_entry_spill_sources(outs);
+    // Track full width copies up to the actual spill. An unrelated write to
+    // a scalar argument register must not invalidate a callback in another
+    // register. Any partial or unrecognized write kills that register.
+    let mut register_origins: HashMap<u8, String> = callbacks.keys()
+        .filter_map(|name| Some((reg_by_name(name)?, name.clone()))).collect();
+    let mut spill_sources = HashMap::new();
+    let mut factory = InstructionInfoFactory::new();
+    for address in blocks.first().into_iter().flat_map(|b| &b.insns) {
+        let Some((ins, _)) = decode_at(bin, *address) else { break };
+        let source = if ins.mnemonic() == Mnemonic::Mov
+            && ins.op1_kind() == OpKind::Register && ins.op1_register().size() == 8
+        {
+            reg_index(ins.op1_register()).and_then(|r| register_origins.get(&r)).cloned()
+        } else { None };
+        if ins.op0_kind() == OpKind::Memory {
+            if let Some(source) = &source { spill_sources.insert(*address, source.clone()); }
+        }
+        let effects = factory.info(&ins);
+        for used in effects.used_registers() {
+            if matches!(used.access(), OpAccess::Write | OpAccess::CondWrite
+                | OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+            {
+                if let Some(reg) = reg_index(used.register()) { register_origins.remove(&reg); }
+            }
+        }
+        if ins.op0_kind() == OpKind::Register && ins.op0_register().size() == 8 {
+            if let (Some(reg), Some(source)) = (reg_index(ins.op0_register()), source) {
+                register_origins.insert(reg, source);
+            }
+        }
+    }
+    let mut result = HashMap::new();
+    for (slot, source) in spills {
+        let Some(proto) = source.as_ref().and_then(|name| callbacks.get(name)) else { continue };
+        let proven_store = outs.first().is_some_and(|out| out.stmts.iter().any(|(address, stmt)|
+            matches!(stmt, Stmt::Assign(Ex::Var(dst), _) if *dst == slot)
+                && spill_sources.get(address) == source.as_ref()));
+        if !proven_store { continue; }
+        let Some(start) = offset(&slot) else { continue };
+        if widths.get(&slot).map(Vec::as_slice) != Some(&[8][..]) { continue; }
+        let overlaps = widths.iter().any(|(other, sizes)| {
+            if other == &slot { return false; }
+            offset(other).is_some_and(|at| sizes.iter().any(|size|
+                at < start + 8 && start < at + i64::from(*size)))
+        });
+        if overlaps { continue; }
+        let escaped = outs.iter().any(|out| {
+            out.stmts.iter().any(|(_, stmt)| match stmt {
+                Stmt::Assign(a, b) => references(a, &slot, false) || references(b, &slot, false),
+                Stmt::Expr(e) => references(e, &slot, false),
+                Stmt::Comment(_) => false,
+            }) || out.defs.values().any(|e| references(e, &slot, false))
+                || match &out.term {
+                    Term::CondRet { cond, value, .. } => references(cond, &slot, false)
+                        || value.as_ref().is_some_and(|e| references(e, &slot, false)),
+                    Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } =>
+                        references(e, &slot, false),
+                    _ => false,
+                }
+        });
+        if !escaped || allow_address_escape { result.insert(slot, proto.clone()); }
+    }
+    result
+}
+
+/// A spill remains usable when every incoming path preserves its frame slot.
+fn callback_spills_live(bin: &Binary, blocks: &[crate::analysis::Block],
+    frames: &HashMap<u64, (i64, Option<i64>, Option<i64>)>, slot: &str, fp: bool) -> Vec<bool> {
+    let index: HashMap<_, _> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let mut preds = vec![Vec::new(); blocks.len()];
+    for (i, block) in blocks.iter().enumerate() {
+        for (target, _) in &block.succs {
+            if let Some(&j) = index.get(target) { preds[j].push(i); }
+        }
+    }
+    let unsafe_calls: Vec<_> = blocks.iter().map(|block| block.insns.iter().any(|addr| {
+        let is_call = crate::analysis::decode_info(bin, *addr).is_some_and(|ins|
+            matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall));
+        is_call && !frames.get(addr).is_some_and(|&(sp, bp, outgoing)|
+            callback_slot_survives(slot, fp, sp, bp, outgoing))
+    })).collect();
+    (0..blocks.len()).map(|block| {
+        let mut pending = preds[block].clone();
+        let mut seen = HashSet::new();
+        let mut reaches_entry = false;
+        while let Some(pred) = pending.pop() {
+            if !seen.insert(pred) { continue; }
+            if unsafe_calls[pred] || (pred != 0 && preds[pred].is_empty()) { return false; }
+            if pred == 0 { reaches_entry = true; }
+            else { pending.extend(preds[pred].iter().copied()); }
+        }
+        reaches_entry
+    }).collect()
+}
+
+fn summary_scalar_pointer(ty: &str) -> bool {
+    let Some(base) = ty.trim().strip_suffix('*') else { return false };
+    let base = base.trim().trim_start_matches("const ").trim();
+    matches!(base, "int8_t" | "uint8_t" | "int16_t" | "uint16_t" |
+        "int32_t" | "uint32_t" | "int64_t" | "uint64_t" | "float" | "double")
+}
+
+fn summary_record_pointer<'a>(ty: &str, structs: &'a [crate::types::StructDef]) -> Option<&'a crate::types::StructDef> {
+    let name = ty.trim().trim_start_matches("const ").strip_prefix("struct ")?
+        .strip_suffix('*')?.trim();
+    if !name.starts_with("lens_record_") { return None; }
+    structs.iter().find(|def| def.name == name && !def.is_enum && !def.is_union)
+}
+
+/// Combine independently observed fields of the same forwarded pointer.
+/// Overlapping or differently typed accesses leave the local layout intact.
+fn merge_inferred_layouts(local: &crate::types::StructDef, callee: &crate::types::StructDef)
+    -> Option<crate::types::StructDef> {
+    let mut merged = local.clone();
+    for field in &callee.fields {
+        let end = field.off.checked_add(field.size)?;
+        let mut present = false;
+        for existing in &merged.fields {
+            let existing_end = existing.off.checked_add(existing.size)?;
+            if field.off < existing_end && existing.off < end {
+                if field.off != existing.off || field.size != existing.size || field.ty != existing.ty
+                    || field.bit_offset != existing.bit_offset || field.bit_width != existing.bit_width {
+                    return None;
+                }
+                present = true;
+            }
+        }
+        if !present { merged.fields.push(field.clone()); }
+    }
+    merged.fields.sort_by_key(|field| field.off);
+    merged.size = local.size.max(callee.size);
+    let align = local.alignment.max(callee.alignment).max(1);
+    merged.alignment = if merged.fields.iter().any(|field| field.off % field.size.max(1).min(align) != 0)
+        || merged.size % align != 0 { 1 } else { align };
+    if merged.fields.iter().any(|field| field.off.checked_add(field.size).is_none_or(|end| end > merged.size)) {
+        return None;
+    }
+    Some(merged)
+}
+
+/// Propagate scalar and scalar-pointer callee summaries through direct
+/// forwarding. Ignore computed arguments and conflicting evidence.
+fn callee_summary_arguments(
+    outs: &[BlockOut], summaries: &HashMap<String, String>, structs: &[crate::types::StructDef],
+) -> HashMap<String, String> {
+    let spills = unique_entry_spill_sources(outs);
+    fn visit(
+        expr: &Ex, summaries: &HashMap<String, String>, spills: &HashMap<String, Option<String>>,
+        hints: &mut HashMap<String, Option<String>>, structs: &[crate::types::StructDef],
+    ) {
+        match expr {
+            Ex::Call(callee, args) => {
+                if let Ex::Var(name) = callee.as_ref() {
+                    let name = name.trim_start_matches("__imp_").trim_start_matches('_');
+                    for (index, arg) in args.iter().enumerate() {
+                        let Some(ty) = summaries.get(&function_parameter_summary_key(name, index)) else { continue };
+                        if !matches!(ty.as_str(), "uint32_t" | "uint64_t") && !summary_scalar_pointer(ty)
+                            && summary_record_pointer(ty, structs).is_none() { continue; }
+                        let source = match arg {
+                            Ex::Var(source) => source,
+                            Ex::CastOwned(cast, value) if cast.split_whitespace().eq(ty.split_whitespace()) =>
+                                match value.as_ref() { Ex::Var(source) => source, _ => continue },
+                            _ => continue,
+                        };
+                        let source = spills.get(source).and_then(Option::as_ref).unwrap_or(source);
+                        hints.entry(source.clone()).and_modify(|previous| {
+                            if previous.as_ref() != Some(ty) { *previous = None; }
+                        }).or_insert_with(|| Some(ty.clone()));
+                    }
+                }
+                visit(callee, summaries, spills, hints, structs);
+                for arg in args { visit(arg, summaries, spills, hints, structs); }
+            }
+            Ex::Bin(_, a, b) => { visit(a, summaries, spills, hints, structs); visit(b, summaries, spills, hints, structs); }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) => visit(a, summaries, spills, hints, structs),
+            Ex::Tern(a, b, c) => { visit(a, summaries, spills, hints, structs); visit(b, summaries, spills, hints, structs); visit(c, summaries, spills, hints, structs); }
+            _ => {}
+        }
+    }
+    let mut hints = HashMap::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit(a, summaries, &spills, &mut hints, structs); visit(b, summaries, &spills, &mut hints, structs); }
+                Stmt::Expr(e) => visit(e, summaries, &spills, &mut hints, structs),
+                _ => {}
+            }
+        }
+        for expr in out.defs.values() { visit(expr, summaries, &spills, &mut hints, structs); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, summaries, &spills, &mut hints, structs);
+                if let Some(v) = value { visit(v, summaries, &spills, &mut hints, structs); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } => visit(e, summaries, &spills, &mut hints, structs),
+            _ => {}
+        }
+    }
+    hints.into_iter().filter_map(|(name, ty)| ty.map(|ty| (name, ty))).collect()
+}
+
+/// Directly forwarded pointers and size parameters can inherit declared
+/// callee types. Require agreement and follow only unique entry spills.
+fn callee_declared_arguments(outs: &[BlockOut]) -> HashMap<String, String> {
+    let spills = unique_entry_spill_sources(outs);
+    fn visit(expr: &Ex, spills: &HashMap<String, Option<String>>,
+        hints: &mut HashMap<String, Option<String>>) {
+        match expr {
+            Ex::Call(callee, args) => {
+                if let Ex::Var(name) = callee.as_ref() {
+                    if let Some(proto) = crate::protos::find(name) {
+                        for (arg, (ty, _)) in args.iter().zip(&proto.params) {
+                            let ty = ty.trim();
+                            let size_type = matches!(ty, "size_t" | "ssize_t" | "uintptr_t" | "intptr_t");
+                            if (!ty.ends_with('*') && !size_type) || ty.contains('(') { continue; }
+                            let arg = match arg {
+                                Ex::Cast(cast, inner) if cast.split_whitespace().eq(ty.split_whitespace()) => inner.as_ref(),
+                                Ex::CastOwned(cast, inner) if cast.split_whitespace().eq(ty.split_whitespace()) => inner.as_ref(),
+                                _ => arg,
+                            };
+                            let Ex::Var(source) = arg else { continue };
+                            let source = spills.get(source).and_then(Option::as_ref).unwrap_or(source);
+                            hints.entry(source.clone()).and_modify(|previous| {
+                                if previous.as_deref() != Some(ty) { *previous = None; }
+                            }).or_insert_with(|| Some(ty.to_string()));
+                        }
+                    }
+                }
+                visit(callee, spills, hints);
+                for arg in args { visit(arg, spills, hints); }
+            }
+            Ex::Bin(_, a, b) => { visit(a, spills, hints); visit(b, spills, hints); }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) => visit(a, spills, hints),
+            Ex::Tern(a, b, c) => { visit(a, spills, hints); visit(b, spills, hints); visit(c, spills, hints); }
+            _ => {}
+        }
+    }
+    let mut hints = HashMap::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit(a, &spills, &mut hints); visit(b, &spills, &mut hints); }
+                Stmt::Expr(e) => visit(e, &spills, &mut hints),
+                _ => {}
+            }
+        }
+        for expr in out.defs.values() { visit(expr, &spills, &mut hints); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &spills, &mut hints);
+                if let Some(v) = value { visit(v, &spills, &mut hints); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } => visit(e, &spills, &mut hints),
+            _ => {}
+        }
+    }
+    hints.into_iter().filter_map(|(name, ty)| ty.map(|ty| (name, ty))).collect()
+}
+
+/// Logical shifts and ordered comparisons can suggest unsigned scalar inputs.
+/// Reject conflicting signed evidence and follow only unique entry spills.
+fn unsigned_scalar_inputs(outs: &[BlockOut]) -> HashMap<String, u8> {
+    fn visit(expr: &Ex, hints: &mut Vec<(String, u8, bool)>) {
+        fn cast_type(expr: &Ex) -> Option<(u8, bool)> {
+            let Ex::Cast(ty, _) = expr else { return None };
+            let (width, unsigned) = match *ty {
+                "uint32_t" => (4, true), "uint64_t" => (8, true),
+                "int32_t" => (4, false), "int64_t" => (8, false), _ => return None,
+            };
+            Some((width, unsigned))
+        }
+        fn operand(expr: &Ex) -> Option<(&str, u8, bool)> {
+            let (width, unsigned) = cast_type(expr)?;
+            let Ex::Cast(_, value) = expr else { return None };
+            let Ex::Var(name) = value.as_ref() else { return None };
+            Some((name, width, unsigned))
+        }
+        match expr {
+            Ex::Bin(op, a, b) => {
+                // A full-width unsigned product (MUL / UMULH) preserves
+                // unsigned operand evidence even when its high half is used.
+                // A low-half multiply alone cannot establish signedness.
+                if *op == "*" {
+                    fn widened_operand(expr: &Ex) -> Option<(&str, u8)> {
+                        let Ex::Cast(wide, inner) = expr else { return None };
+                        let Ex::Cast(narrow, value) = inner.as_ref() else { return None };
+                        let width = match (*wide, *narrow) {
+                            ("uint64_t", "uint32_t") => 4,
+                            ("unsigned __int128", "uint64_t") => 8,
+                            _ => return None,
+                        };
+                        let Ex::Var(name) = value.as_ref() else { return None };
+                        Some((name, width))
+                    }
+                    if let (Some((left, width)), Some((right, other))) =
+                        (widened_operand(a), widened_operand(b))
+                    {
+                        if width == other {
+                            hints.push((left.to_string(), width, true));
+                            hints.push((right.to_string(), width, true));
+                        }
+                    }
+                }
+                if matches!(*op, "<" | "<=" | ">" | ">=" | "/" | "%") {
+                    let left = operand(a);
+                    let right = operand(b);
+                    // A sign test against zero is meaningful signed
+                    // evidence even when a later range check uses an
+                    // unsigned comparison after the sign was checked.
+                    if let (Some((name, width, false)), None) = (left, right) {
+                        if matches!((*op, b.as_ref()), ("<" | ">=", Ex::Num(0)) | ("<=" | ">", Ex::Num(-1))) {
+                            hints.push((name.to_string(), width, false));
+                        }
+                    }
+                    if let (None, Some((name, width, false))) = (left, right) {
+                        if matches!((*op, a.as_ref()), (">" | "<=", Ex::Num(0)) | (">=" | "<", Ex::Num(-1))) {
+                            hints.push((name.to_string(), width, false));
+                        }
+                    }
+                    let compatible = match (left, right) {
+                        // Ordered comparisons against a nontrivial literal
+                        // carry the condition code's signedness. Zero and one
+                        // tests can be lowered from equality and are ambiguous.
+                        (Some((_, _, _)), None) if matches!(*op, "<" | "<=" | ">" | ">=")
+                            && matches!(b.as_ref(), Ex::Num(n) if *n > 1) => true,
+                        (None, Some((_, _, _))) if matches!(*op, "<" | "<=" | ">" | ">=")
+                            && matches!(a.as_ref(), Ex::Num(n) if *n > 1) => true,
+                        (Some((_, w, s)), Some((_, w2, s2))) => w == w2 && s == s2,
+                        (Some((_, w, s)), None) => cast_type(b) == Some((w, s)) || (matches!(*op, "/" | "%") && matches!(b.as_ref(), Ex::Num(n) if *n > 1)),
+                        (None, Some((_, w, s))) => cast_type(a) == Some((w, s)) || (matches!(*op, "/" | "%") && matches!(a.as_ref(), Ex::Num(n) if *n > 1)),
+                        _ => false,
+                    };
+                    if compatible {
+                        for (name, width, unsigned) in [left, right].into_iter().flatten() {
+                            hints.push((name.to_string(), width, unsigned));
+                        }
+                    }
+                }
+                if *op == ">>" && matches!(b.as_ref(), Ex::Num(n) if *n > 0) {
+                    if let Ex::Cast(ty, value) = a.as_ref() {
+                        if let Ex::Var(name) = value.as_ref() {
+                            let hint = match *ty {
+                                "uint32_t" => Some((4, true)), "uint64_t" => Some((8, true)),
+                                "int32_t" => Some((4, false)), "int64_t" => Some((8, false)),
+                                _ => None,
+                            };
+                            if let Some((width, unsigned)) = hint {
+                                hints.push((name.clone(), width, unsigned));
+                            }
+                        }
+                    }
+                }
+                visit(a, hints);
+                visit(b, hints);
+            }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) => visit(a, hints),
+            Ex::Call(callee, args) => {
+                visit(callee, hints);
+                for arg in args { visit(arg, hints); }
+            }
+            Ex::Tern(a, b, c) => { visit(a, hints); visit(b, hints); visit(c, hints); }
+            _ => {}
+        }
+    }
+    let spills = unique_entry_spill_sources(outs);
+    let mut evidence = Vec::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit(a, &mut evidence); visit(b, &mut evidence); }
+                Stmt::Expr(e) => visit(e, &mut evidence),
+                _ => {}
+            }
+        }
+        for expr in out.defs.values() { visit(expr, &mut evidence); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &mut evidence);
+                if let Some(v) = value { visit(v, &mut evidence); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } => visit(e, &mut evidence),
+            _ => {}
+        }
+    }
+    let mut hints = HashMap::<String, Option<(u8, bool)>>::new();
+    for (name, width, unsigned) in evidence {
+        let source = spills.get(&name).and_then(Option::as_ref).cloned().unwrap_or(name);
+        hints.entry(source).and_modify(|previous| {
+            if *previous != Some((width, unsigned)) { *previous = None; }
+        }).or_insert(Some((width, unsigned)));
+    }
+    hints.into_iter().filter_map(|(name, hint)| match hint {
+        Some((width, true)) => Some((name, width)),
+        _ => None,
+    }).collect()
+}
+
+/// A sign extension immediately around a narrow load suggests a signed
+/// pointee. Follow only unique entry spills, as for width evidence.
+/// Track identical memory loads across control-flow edges. Conflicting
+/// definitions are discarded at joins.
+fn incoming_memory_loads(outs: &[BlockOut], blocks: &[crate::analysis::Block]) -> Vec<Option<HashMap<String, Ex>>> {
+    // Carry only identical loads across every incoming edge. Other register
+    // definitions invalidate the carried value.
+    let mut incoming = vec![None; outs.len()];
+    if !outs.is_empty() && outs.len() == blocks.len() && outs.len() <= 128 {
+        let indices: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+        incoming[0] = Some(HashMap::<String, Ex>::new());
+        let mut work = vec![0usize];
+        while let Some(i) = work.pop() {
+            let Some(mut state) = incoming[i].clone() else { continue };
+            let before = state.clone();
+            for (reg, value) in &outs[i].defs {
+                let name = reg_name(*reg);
+                let load = match value {
+                    Ex::Deref(..) => Some(value.clone()),
+                    Ex::Var(source) => before.get(source).cloned(),
+                    _ => None,
+                };
+                if let Some(load) = load { state.insert(name, load); }
+                else { state.remove(&name); }
+            }
+            for (target, _) in &blocks[i].succs {
+                let Some(&next) = indices.get(target) else { continue };
+                if next == 0 { continue; }
+                let changed = match &mut incoming[next] {
+                    None => { incoming[next] = Some(state.clone()); true }
+                    Some(previous) => {
+                        let size = previous.len();
+                        previous.retain(|name, value| state.get(name) == Some(value));
+                        previous.len() != size
+                    }
+                };
+                if changed { work.push(next); }
+            }
+        }
+    }
+    incoming
+}
+
+fn signed_narrow_pointees(outs: &[BlockOut], blocks: &[crate::analysis::Block],
+    origins: Option<&[HashMap<String, String>]>) -> HashSet<String> {
+    let incoming = incoming_memory_loads(outs, blocks);
+    fn address_base(expr: &Ex) -> Option<&str> {
+        match expr {
+            Ex::Var(name) => Some(name),
+            Ex::Bin("+" | "-", base, _) => address_base(base),
+            _ => None,
+        }
+    }
+    fn visit(expr: &Ex, signed: &mut HashSet<String>, incoming: &HashMap<String, Ex>) {
+        match expr {
+            Ex::Cast(ty, inner) => {
+                let value = match &**inner {
+                    Ex::Var(name) => incoming.get(name).unwrap_or(inner),
+                    value => value,
+                };
+                if let Ex::Deref(address, size) = value {
+                    if matches!((*ty, *size), ("int8_t", 1) | ("int16_t", 2)) {
+                        if let Some(name) = address_base(address) { signed.insert(name.to_string()); }
+                    }
+                }
+                visit(inner, signed, incoming);
+            }
+            Ex::Deref(a, _) | Ex::Un(_, a) | Ex::CastOwned(_, a) => visit(a, signed, incoming),
+            Ex::Bin(_, a, b) => { visit(a, signed, incoming); visit(b, signed, incoming); }
+            Ex::Call(callee, args) => {
+                visit(callee, signed, incoming);
+                for arg in args { visit(arg, signed, incoming); }
+            }
+            Ex::Tern(a, b, c) => { visit(a, signed, incoming); visit(b, signed, incoming); visit(c, signed, incoming); }
+            _ => {}
+        }
+    }
+    let mut signed = HashSet::new();
+    let empty = HashMap::new();
+    for (index, out) in outs.iter().enumerate() {
+        let state = incoming[index].as_ref().unwrap_or(&empty);
+        let mut local = HashSet::new();
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(lhs, rhs) => { visit(lhs, &mut local, state); visit(rhs, &mut local, state); }
+                Stmt::Expr(expr) => visit(expr, &mut local, state),
+                _ => {}
+            }
+        }
+        for expr in out.defs.values() { visit(expr, &mut local, state); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &mut local, state);
+                if let Some(value) = value { visit(value, &mut local, state); }
+            }
+            Term::Ret(Some(expr)) | Term::Indirect(expr) | Term::Cond { cond: expr, .. } =>
+                visit(expr, &mut local, state),
+            _ => {}
+        }
+        for name in local {
+            let origin = origins.and_then(|maps| maps.get(index)).and_then(|map| map.get(&name));
+            let name = origin.cloned().unwrap_or(name);
+            if !name.starts_with('@') { signed.insert(name); }
+        }
+    }
+    let direct = signed.clone();
+    for (slot, source) in unique_entry_spill_sources(outs) {
+        if direct.contains(&slot) {
+            if let Some(source) = source { signed.insert(source); }
+        }
+    }
+    signed
+}
+
+/// Recover candidate records from distinct, aligned fixed-offset accesses.
+/// Homogeneous contiguous accesses are left as possible arrays.
+/// Track argument addresses and pointer-valued loads at block entries.
+/// Only identical origins survive joins. Calls discard volatile registers.
+fn record_origins_by_block(bin: &Binary, blocks: &[crate::analysis::Block], outs: &[BlockOut],
+    args: &[String], conv: CallConv) -> Vec<Option<HashMap<String, Ex>>> {
+    if blocks.is_empty() || blocks.len() != outs.len() || blocks.len() > 128 {
+        return vec![None; outs.len()];
+    }
+    let pointer_width = (bin.bitness() / 8) as u8;
+    fn resolve(e: &Ex, state: &HashMap<String, Ex>, width: u8) -> Option<Ex> {
+        match e {
+            Ex::Var(name) => state.get(name).cloned(),
+            Ex::Cast(ty, inner) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t")
+                || (width == 8 && matches!(*ty, "uint64_t" | "int64_t")) => resolve(inner, state, width),
+            Ex::CastOwned(ty, inner) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t") =>
+                resolve(inner, state, width),
+            Ex::Bin(op @ ("+" | "-"), base, delta) if matches!(delta.as_ref(), Ex::Num(_)) =>
+                Some(Ex::Bin(op, Box::new(resolve(base, state, width)?), delta.clone())),
+            Ex::Deref(address, size) if *size == width => {
+                let address = resolve(address, state, width)?;
+                // Avoid following a second dereference.
+                if matches!(address, Ex::Deref(..)) { return None; }
+                Some(Ex::Deref(Box::new(address), *size))
+            }
+            _ => None,
+        }
+    }
+    let index: HashMap<u64, usize> = blocks.iter().enumerate().map(|(i, b)| (b.start, i)).collect();
+    let calls: Vec<bool> = blocks.iter().map(|b| b.insns.iter().any(|addr|
+        crate::analysis::decode_info(bin, *addr).is_some_and(|ins|
+            matches!(ins.flow, Flow::Call | Flow::IndirectCall | Flow::CondCall)))).collect();
+    let saved = |reg: u8| {
+        if bin.arch.is_x86() { is_callee_saved(reg, conv) }
+        else { ABI.with(|abi| abi.borrow().as_ref().is_some_and(|abi| abi.callee_saved.contains(&reg))) }
+    };
+    let mut incoming = vec![None; blocks.len()];
+    incoming[0] = Some(args.iter().map(|name| (name.clone(), Ex::Var(format!("@arg:{name}")))).collect::<HashMap<_, _>>());
+    let mut work = vec![0usize];
+    while let Some(i) = work.pop() {
+        let Some(before) = incoming[i].clone() else { continue };
+        let mut after = before.clone();
+        if calls[i] {
+            after.retain(|name, _| reg_by_name(name).is_some_and(&saved));
+        }
+        for (&reg, value) in &outs[i].defs {
+            let name = reg_name(reg);
+            // A call may occur before or after a definition in this block.
+            // Retain untouched saved registers and discard ambiguous writes.
+            let origin = if calls[i] { None } else { resolve(value, &before, pointer_width) };
+            if let Some(origin) = origin { after.insert(name, origin); }
+            else { after.remove(&name); }
+        }
+        for (target, _) in &blocks[i].succs {
+            let Some(&next) = index.get(target) else { continue };
+            if next == 0 { continue; }
+            let changed = match &mut incoming[next] {
+                None => { incoming[next] = Some(after.clone()); true }
+                Some(previous) => {
+                    let len = previous.len();
+                    previous.retain(|name, value| after.get(name) == Some(value));
+                    previous.len() != len
+                }
+            };
+            if changed { work.push(next); }
+        }
+    }
+    incoming
+}
+
+fn inferred_argument_records(outs: &[BlockOut], blocks: &[crate::analysis::Block], args: &[String], function: u64, bin: &Binary, conv: CallConv, dependencies: &mut Vec<crate::types::StructDef>) -> Vec<(String, crate::types::StructDef)> {
+    let wide_align = crate::types::wide_field_alignment(bin);
+    let pointer_width = (bin.bitness() / 8) as u8;
+    let spills = unique_entry_spill_sources(outs);
+    let origins = record_origins_by_block(bin, blocks, outs, args, conv);
+    let mut fields: HashMap<String, BTreeMap<u32, u8>> = HashMap::new();
+    let mut invalid = HashSet::new();
+    let mut interpretations: HashMap<(String, u32), u8> = HashMap::new();
+    fn address_parts<'a>(e: &'a Ex, spills: &'a HashMap<String, Option<String>>) -> Option<(&'a str, i64)> {
+        match e {
+            Ex::Var(name) => Some((name.strip_prefix("@arg:").unwrap_or_else(|| spills.get(name).and_then(Option::as_deref).unwrap_or(name)), 0)),
+            Ex::Cast(ty, inner) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t") =>
+                address_parts(inner, spills),
+            Ex::CastOwned(ty, inner) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t") =>
+                address_parts(inner, spills),
+            Ex::Bin(op @ ("+" | "-"), base, delta) => {
+                let Ex::Num(delta) = &**delta else { return None };
+                let (name, offset) = address_parts(base, spills)?;
+                Some((name, if *op == "+" { offset.checked_add(*delta)? } else { offset.checked_sub(*delta)? }))
+            }
+            _ => None,
+        }
+    }
+    // A stack slot assigned exactly once in the entry block can preserve a
+    // loaded pointer through later blocks. Reject repeated or non-entry writes.
+    let mut slot_loads: HashMap<String, Option<Ex>> = HashMap::new();
+    fn loaded_slot(e: &Ex, spills: &HashMap<String, Option<String>>, args: &[String], width: u8) -> Option<Ex> {
+        match e {
+            Ex::Cast(ty, value) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t")
+                || (width == 8 && matches!(*ty, "uint64_t" | "int64_t")) => loaded_slot(value, spills, args, width),
+            Ex::CastOwned(ty, value) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t")
+                || (width == 8 && matches!(ty.as_str(), "uint64_t" | "int64_t")) => loaded_slot(value, spills, args, width),
+            Ex::Deref(address, size) if *size == width => {
+                let (arg, offset) = address_parts(address, spills)?;
+                if !args.iter().any(|a| a == arg) || !(0..=120).contains(&offset) { return None; }
+                let base = Ex::Var(format!("@arg:{arg}"));
+                let address = if offset == 0 { base } else {
+                    Ex::Bin("+", Box::new(base), Box::new(Ex::Num(offset)))
+                };
+                Some(Ex::Deref(Box::new(address), *size))
+            }
+            _ => None,
+        }
+    }
+    for (block, out) in outs.iter().enumerate() {
+        for (_, stmt) in &out.stmts {
+            if let Stmt::Assign(Ex::Var(dst), rhs) = stmt {
+                if !dst.starts_with("var_") { continue; }
+                let value = if block == 0 { loaded_slot(rhs, &spills, args, pointer_width) } else { None };
+                slot_loads.entry(dst.clone()).and_modify(|v| *v = None).or_insert(value);
+            }
+        }
+    }
+    // A loaded field used as an address is stronger pointer evidence than
+    // its storage width alone. Keep offsets outside the loaded pointer.
+    fn pointer_origin<'a>(e: &'a Ex, spills: &'a HashMap<String, Option<String>>, pointer_width: u8, incoming: &'a HashMap<String, Ex>)
+        -> Option<(&'a str, i64)> {
+        match e {
+            Ex::Cast(ty, inner) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t") =>
+                pointer_origin(inner, spills, pointer_width, incoming),
+            Ex::CastOwned(ty, inner) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t") =>
+                pointer_origin(inner, spills, pointer_width, incoming),
+            Ex::Bin("+" | "-", base, delta) if matches!(delta.as_ref(), Ex::Num(_)) =>
+                pointer_origin(base, spills, pointer_width, incoming),
+            // Only unique loads reaching this block survive the dataflow
+            // merge. They identify the original field without treating
+            // unrelated register values as argument addresses.
+            Ex::Var(name) => incoming.get(name).and_then(|value| match value {
+                Ex::Deref(address, width) if *width == pointer_width => address_parts(address, spills),
+                _ => None,
+            }),
+            Ex::Deref(address, width) if *width == pointer_width => address_parts(address, spills),
+            _ => None,
+        }
+    }
+    // Recover one level of pointee layout only from distinct, nonoverlapping
+    // accesses to a proven pointer field. Keep ambiguous arrays as void pointers.
+    fn nested_address<'a>(e: &'a Ex, spills: &'a HashMap<String, Option<String>>,
+        incoming: &'a HashMap<String, Ex>, width: u8) -> Option<(&'a str, i64, i64)> {
+        match e {
+            Ex::Cast(ty, v) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t" | "uint64_t" | "int64_t") =>
+                nested_address(v, spills, incoming, width),
+            Ex::CastOwned(ty, v) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t") =>
+                nested_address(v, spills, incoming, width),
+            Ex::Bin(op @ ("+" | "-"), base, delta) => {
+                let Ex::Num(delta) = **delta else { return None };
+                let (arg, field, off) = nested_address(base, spills, incoming, width)?;
+                Some((arg, field, if *op == "+" { off.checked_add(delta)? } else { off.checked_sub(delta)? }))
+            }
+            Ex::Var(name) => {
+                let Ex::Deref(address, size) = incoming.get(name)? else { return None };
+                if *size != width { return None; }
+                let (arg, field) = address_parts(address, spills)?;
+                Some((arg, field, 0))
+            }
+            Ex::Deref(address, size) if *size == width => {
+                let (arg, field) = address_parts(address, spills)?;
+                Some((arg, field, 0))
+            }
+            _ => None,
+        }
+    }
+    // Recognize a pointer loaded from a nested record when it is itself
+    // dereferenced. Preserve the field's location without guessing the
+    // second pointee's layout.
+    fn nested_loaded_pointer<'a>(e: &'a Ex, spills: &'a HashMap<String, Option<String>>,
+        incoming: &'a HashMap<String, Ex>, width: u8) -> Option<(&'a str, i64, i64)> {
+        match e {
+            Ex::Cast(ty, value) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t" | "uint64_t" | "int64_t") =>
+                nested_loaded_pointer(value, spills, incoming, width),
+            Ex::CastOwned(ty, value) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t") =>
+                nested_loaded_pointer(value, spills, incoming, width),
+            Ex::Bin("+" | "-", base, delta) if matches!(delta.as_ref(), Ex::Num(_)) =>
+                nested_loaded_pointer(base, spills, incoming, width),
+            Ex::Deref(address, size) if *size == width => nested_address(address, spills, incoming, width),
+            _ => None,
+        }
+    }
+    fn deep_address<'a>(e: &'a Ex, spills: &'a HashMap<String, Option<String>>,
+        incoming: &'a HashMap<String, Ex>, width: u8) -> Option<(&'a str, i64, i64, i64)> {
+        match e {
+            Ex::Cast(ty, v) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t" | "uint64_t" | "int64_t") =>
+                deep_address(v, spills, incoming, width),
+            Ex::CastOwned(ty, v) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t") =>
+                deep_address(v, spills, incoming, width),
+            Ex::Bin(op @ ("+" | "-"), base, delta) => {
+                let Ex::Num(delta) = **delta else { return None };
+                let (arg, root, child, off) = deep_address(base, spills, incoming, width)?;
+                Some((arg, root, child, if *op == "+" { off.checked_add(delta)? } else { off.checked_sub(delta)? }))
+            }
+            Ex::Deref(address, size) if *size == width => {
+                let (arg, root, child) = nested_loaded_pointer(e, spills, incoming, width)?;
+                let _ = address;
+                Some((arg, root, child, 0))
+            }
+            _ => None,
+        }
+    }
+    type Nested = HashMap<(String, u32), BTreeMap<u32, (u8, u8)>>;
+    type Deep = HashMap<(String, u32, u32), BTreeMap<u32, (u8, u8)>>;
+    fn deep_access(deep: &mut Deep, bad: &mut HashSet<(String, u32, u32)>,
+        key: (String, u32, u32), off: u32, size: u8, kind: u8) {
+        if !matches!(size, 1 | 2 | 4 | 8) { bad.insert(key); return; }
+        let entry = deep.entry(key.clone()).or_default().entry(off).or_insert((size, kind));
+        if entry.0 != size || (entry.1 != 0 && kind != 0 && entry.1 != kind) { bad.insert(key); }
+        else if kind != 0 { entry.1 = kind; }
+    }
+    fn visit_nested(e: &Ex, spills: &HashMap<String, Option<String>>, incoming: &HashMap<String, Ex>,
+        args: &[String], width: u8, nested: &mut Nested, bad: &mut HashSet<(String, u32)>,
+        deep: &mut Deep, bad_deep: &mut HashSet<(String, u32, u32)>) {
+        if let Ex::Deref(address, size) = e {
+            if let Some((arg, root, child, off)) = deep_address(address, spills, incoming, width) {
+                if args.iter().any(|a| a == arg) && (0..=120).contains(&root)
+                    && (0..=120).contains(&child) && (0..=120).contains(&off) {
+                    let key = (arg.to_string(), root as u32, child as u32);
+                    let ty = match &**address {
+                        Ex::Cast(ty, _) => Some(*ty),
+                        Ex::CastOwned(ty, _) => Some(ty.as_str()),
+                        _ => None,
+                    };
+                    let kind = match (ty.map(|t| t.replace(' ', "")).as_deref(), *size) {
+                        (Some("float*"), 4) => 4, (Some("double*"), 8) => 8, _ => 0,
+                    };
+                    deep_access(deep, bad_deep, key, off as u32, *size, kind);
+                }
+            }
+        }
+        let signed_load = match e {
+            Ex::Cast(ty, value) => Some((*ty, value.as_ref())),
+            Ex::CastOwned(ty, value) => Some((ty.as_str(), value.as_ref())),
+            _ => None,
+        };
+        if let Some((ty, Ex::Deref(address, size))) = signed_load {
+            let signed_width = matches!((ty, *size), ("int8_t", 1) | ("int16_t", 2)
+                | ("int32_t", 4) | ("int64_t", 8));
+            if signed_width {
+                if let Some((arg, root, child, off)) = deep_address(address, spills, incoming, width) {
+                    if args.iter().any(|a| a == arg) && (0..=120).contains(&root)
+                        && (0..=120).contains(&child) && (0..=120).contains(&off) {
+                        deep_access(deep, bad_deep, (arg.to_string(), root as u32, child as u32),
+                            off as u32, *size, 1);
+                    }
+                }
+                if let Some((arg, field, off)) = nested_address(address, spills, incoming, width) {
+                    if args.iter().any(|a| a == arg) && (0..=120).contains(&field) && (0..=120).contains(&off) {
+                        let key = (arg.to_string(), field as u32);
+                        let entry = nested.entry(key.clone()).or_default().entry(off as u32).or_insert((*size, 1));
+                        if entry.0 != *size || (entry.1 != 0 && entry.1 != 1) { bad.insert(key); }
+                        else { entry.1 = 1; }
+                    }
+                }
+            }
+        }
+        if let Ex::Deref(address, _) = e {
+            if let Some((arg, field, off)) = nested_loaded_pointer(address, spills, incoming, width) {
+                if args.iter().any(|a| a == arg) && (0..=120).contains(&field) && (0..=120).contains(&off) {
+                    let key = (arg.to_string(), field as u32);
+                    let entry = nested.entry(key.clone()).or_default().entry(off as u32).or_insert((width, 16));
+                    if entry.0 != width || (entry.1 != 0 && entry.1 != 16) { bad.insert(key); }
+                    else { entry.1 = 16; }
+                }
+            }
+        }
+        if let Ex::Deref(address, size) = e {
+            if let Some((arg, field, off)) = nested_address(address, spills, incoming, width) {
+                if args.iter().any(|a| a == arg) && (0..=120).contains(&field) && (0..=120).contains(&off) {
+                    let key = (arg.to_string(), field as u32);
+                    if !matches!(size, 1 | 2 | 4 | 8) { bad.insert(key); }
+                    else {
+                        let ty = match &**address {
+                            Ex::Cast(ty, _) => Some(*ty),
+                            Ex::CastOwned(ty, _) => Some(ty.as_str()),
+                            _ => None,
+                        };
+                        let kind = match (ty.map(|t| t.replace(' ', "")).as_deref(), *size) {
+                            (Some("float*"), 4) => 4, (Some("double*"), 8) => 8, _ => 0,
+                        };
+                        let entry = nested.entry(key.clone()).or_default().entry(off as u32).or_insert((*size, kind));
+                        if entry.0 != *size || (entry.1 != 0 && kind != 0 && entry.1 != kind) { bad.insert(key); }
+                        else if kind != 0 { entry.1 = kind; }
+                    }
+                }
+            }
+        }
+        match e {
+            Ex::Deref(v, _) | Ex::Un(_, v) | Ex::Cast(_, v) | Ex::CastOwned(_, v) => visit_nested(v, spills, incoming, args, width, nested, bad, deep, bad_deep),
+            Ex::Bin(_, a, b) => { visit_nested(a, spills, incoming, args, width, nested, bad, deep, bad_deep); visit_nested(b, spills, incoming, args, width, nested, bad, deep, bad_deep); }
+            Ex::Call(c, values) => { visit_nested(c, spills, incoming, args, width, nested, bad, deep, bad_deep);
+                for v in values { visit_nested(v, spills, incoming, args, width, nested, bad, deep, bad_deep); } }
+            Ex::Tern(a, b, c) => { visit_nested(a, spills, incoming, args, width, nested, bad, deep, bad_deep);
+                visit_nested(b, spills, incoming, args, width, nested, bad, deep, bad_deep); visit_nested(c, spills, incoming, args, width, nested, bad, deep, bad_deep); }
+            _ => {}
+        }
+    }
+    // Recognize a single scaled index plus a fixed member displacement.
+    // Keep competing strides separate until all accesses have been checked.
+    type Indexed = HashMap<String, (u32, BTreeMap<u32, (u8, u8)>)>;
+    fn indexed_address(e: &Ex, spills: &HashMap<String, Option<String>>, args: &[String], bits: u8)
+        -> Option<(String, u32, u32)> {
+        fn terms(e: &Ex, sign: i64, parts: &mut Vec<(Ex, i64)>, offset: &mut i64) -> Option<()> {
+            match e {
+                Ex::Num(n) => *offset = offset.checked_add(n.checked_mul(sign)?)?,
+                Ex::Bin("+", a, b) => { terms(a, sign, parts, offset)?; terms(b, sign, parts, offset)?; }
+                Ex::Bin("-", a, b) => { terms(a, sign, parts, offset)?; terms(b, -sign, parts, offset)?; }
+                Ex::Cast(ty, v) if ty.contains('*') || matches!(*ty, "uintptr_t" | "intptr_t" | "uint64_t" | "int64_t") =>
+                    terms(v, sign, parts, offset)?,
+                Ex::CastOwned(ty, v) if ty.contains('*') || matches!(ty.as_str(), "uintptr_t" | "intptr_t") =>
+                    terms(v, sign, parts, offset)?,
+                _ => parts.push((e.clone(), sign)),
+            }
+            Some(())
+        }
+        let mut parts = Vec::new();
+        let mut offset = 0;
+        terms(e, 1, &mut parts, &mut offset)?;
+        if parts.len() != 2 || offset < 0 { return None; }
+        for base_index in 0..2 {
+            let (base, sign) = &parts[base_index];
+            let (index, index_sign) = &parts[1 - base_index];
+            // Descending array traversal uses the same positive record stride.
+            if *sign != 1 || !matches!(*index_sign, -1 | 1) { continue; }
+            let Some((arg, base_off)) = address_parts(base, spills) else { continue };
+            if base_off != 0 || !args.iter().any(|a| a == arg) { continue; }
+            let Some((_, stride)) = scaled_address_index(index, bits) else { continue };
+            if !(2..=4096).contains(&stride) || offset >= stride { continue; }
+            return Some((arg.to_string(), stride as u32, offset as u32));
+        }
+        None
+    }
+    fn visit_indexed(e: &Ex, spills: &HashMap<String, Option<String>>, args: &[String], bits: u8,
+        indexed: &mut Indexed, invalid: &mut HashSet<String>) {
+        let mut access = None;
+        if let Ex::Deref(address, size) = e {
+            // A loaded pointer used as an address is evidence about the
+            // indexed record's field, even when the pointee is unknown.
+            fn pointer_load(e: &Ex, width: u8) -> Option<&Ex> {
+                match e {
+                    Ex::Deref(address, size) if *size == width => Some(address),
+                    Ex::Cast(_, value) | Ex::CastOwned(_, value) => pointer_load(value, width),
+                    _ => None,
+                }
+            }
+            if let Some(inner) = pointer_load(address, bits / 8) {
+                if let Some((arg, stride, off)) = indexed_address(inner, spills, args, bits) {
+                    let entry = indexed.entry(arg.clone()).or_insert_with(|| (stride, BTreeMap::new()));
+                    let field = entry.1.entry(off).or_insert((bits / 8, 16));
+                    if entry.0 != stride || field.0 != bits / 8 || !matches!(field.1, 0 | 16) {
+                        invalid.insert(arg);
+                    } else { field.1 = 16; }
+                }
+            }
+            let ty = match &**address {
+                Ex::Cast(ty, _) => Some(*ty), Ex::CastOwned(ty, _) => Some(ty.as_str()), _ => None,
+            };
+            let kind = match (ty.map(|t| t.replace(' ', "")).as_deref(), *size) {
+                (Some("float*"), 4) => 4, (Some("double*"), 8) => 8, _ => 0,
+            };
+            access = Some((address.as_ref(), *size, kind));
+        }
+        let cast = match e {
+            Ex::Cast(ty, v) => Some((*ty, v.as_ref())),
+            Ex::CastOwned(ty, v) => Some((ty.as_str(), v.as_ref())), _ => None,
+        };
+        if let Some((ty, Ex::Deref(address, size))) = cast {
+            if matches!((ty, *size), ("int8_t", 1) | ("int16_t", 2) | ("int32_t", 4) | ("int64_t", 8)) {
+                access = Some((address.as_ref(), *size, 1));
+            }
+        }
+        if let Some((address, size, kind)) = access {
+            if let Some((arg, stride, off)) = indexed_address(address, spills, args, bits) {
+                if !matches!(size, 1 | 2 | 4 | 8) || off + u32::from(size) > stride {
+                    invalid.insert(arg);
+                } else {
+                    let entry = indexed.entry(arg.clone()).or_insert_with(|| (stride, BTreeMap::new()));
+                    let field = entry.1.entry(off).or_insert((size, kind));
+                    if entry.0 != stride || field.0 != size || (field.1 != 0 && kind != 0 && field.1 != kind) {
+                        invalid.insert(arg);
+                    } else if kind != 0 { field.1 = kind; }
+                }
+            }
+        }
+        match e {
+            Ex::Deref(v, _) | Ex::Un(_, v) | Ex::Cast(_, v) | Ex::CastOwned(_, v) =>
+                visit_indexed(v, spills, args, bits, indexed, invalid),
+            Ex::Bin(_, a, b) => { visit_indexed(a, spills, args, bits, indexed, invalid); visit_indexed(b, spills, args, bits, indexed, invalid); }
+            Ex::Call(c, values) => { visit_indexed(c, spills, args, bits, indexed, invalid);
+                for v in values { visit_indexed(v, spills, args, bits, indexed, invalid); } }
+            Ex::Tern(a, b, c) => { for v in [a, b, c] { visit_indexed(v, spills, args, bits, indexed, invalid); } }
+            _ => {}
+        }
+    }
+    let mut nested = Nested::new();
+    let mut bad_nested = HashSet::new();
+    let mut deep = Deep::new();
+    let mut bad_deep = HashSet::new();
+    let mut indexed = Indexed::new();
+    let mut bad_indexed = HashSet::new();
+    fn visit(e: &Ex, spills: &HashMap<String, Option<String>>, args: &[String],
+        fields: &mut HashMap<String, BTreeMap<u32, u8>>, invalid: &mut HashSet<String>,
+        interpretations: &mut HashMap<(String, u32), u8>, wide_align: u32, pointer_width: u8, incoming: &HashMap<String, Ex>) {
+        let cast = match e {
+            Ex::Cast(ty, value) => Some((*ty, &**value)),
+            Ex::CastOwned(ty, value) => Some((ty.as_str(), &**value)),
+            _ => None,
+        };
+        if let Some((ty, Ex::Deref(address, width))) = cast {
+            let sign = match (ty, *width) {
+                ("int8_t", 1) | ("int16_t", 2) | ("int32_t", 4) | ("int64_t", 8) => 1,
+                ("uint8_t", 1) | ("uint16_t", 2) | ("uint32_t", 4) | ("uint64_t", 8) => 2,
+                _ => 0,
+            };
+            if let Some((name, offset)) = address_parts(address, spills) {
+                if sign != 0 && args.iter().any(|arg| arg == name) {
+                    if let Ok(offset) = u32::try_from(offset) {
+                        *interpretations.entry((name.to_string(), offset)).or_default() |= sign;
+                    }
+                }
+            }
+        }
+        if let Ex::Deref(address, _) = e {
+            if let Some((name, offset)) = pointer_origin(address, spills, pointer_width, incoming)
+                .filter(|(name, offset)| (0..=120).contains(offset) && args.iter().any(|arg| arg == name))
+            {
+                *interpretations.entry((name.to_string(), offset as u32)).or_default() |= 16;
+            }
+        }
+        if let Ex::Deref(address, width) = e {
+            if let Some((name, offset)) = address_parts(address, spills).filter(|(n, _)| args.iter().any(|a| a == n)) {
+                if (0..=120).contains(&offset) && matches!(width, 1 | 2 | 4 | 8) {
+                    let off = offset as u32;
+                    let entry = fields.entry(name.to_string()).or_default();
+                    if entry.insert(off, *width).is_some_and(|old| old != *width) {
+                        invalid.insert(name.to_string());
+                    }
+                    // A typed memory address establishes a floating storage
+                    // view. A value cast to float can instead be a conversion.
+                    let pointer_ty = match &**address {
+                        Ex::Cast(ty, _) => Some(*ty),
+                        Ex::CastOwned(ty, _) => Some(ty.as_str()),
+                        _ => None,
+                    };
+                    let kind = match (pointer_ty.map(|t| t.trim().replace(' ', "" )).as_deref(), *width) {
+                        (Some("float*"), 4) => 4,
+                        (Some("double*"), 8) => 8,
+                        _ => 0,
+                    };
+                    if kind != 0 { *interpretations.entry((name.to_string(), off)).or_default() |= kind; }
+                } else { invalid.insert(name.to_string()); }
+            }
+        }
+        match e {
+            Ex::Deref(a, _) | Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) =>
+                visit(a, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming),
+            Ex::Bin(_, a, b) => { visit(a, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming); visit(b, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming); }
+            Ex::Call(callee, values) => {
+                visit(callee, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming);
+                for value in values { visit(value, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming); }
+            }
+            Ex::Tern(a, b, c) => {
+                visit(a, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming);
+                visit(b, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming);
+                visit(c, spills, args, fields, invalid, interpretations, wide_align, pointer_width, incoming);
+            }
+            _ => {}
+        }
+    }
+    for (index, out) in outs.iter().enumerate() {
+        let mut block_spills = spills.clone();
+        // An argument register may have been overwritten on a predecessor.
+        for arg in args { block_spills.insert(arg.clone(), Some(format!("@unknown:{arg}"))); }
+        let mut incoming: HashMap<String, Ex> = slot_loads.iter().filter_map(|(slot, value)|
+            value.clone().map(|value| (slot.clone(), value))).collect();
+        if let Some(state) = origins.get(index).and_then(Option::as_ref) {
+            for (register, origin) in state {
+                match origin {
+                    Ex::Var(arg) if arg.strip_prefix("@arg:").is_some_and(|a| args.iter().any(|v| v == a)) => { block_spills.insert(register.clone(), Some(arg[5..].to_string())); }
+                    Ex::Deref(..) => { incoming.insert(register.clone(), origin.clone()); }
+                    _ => {}
+                }
+            }
+        }
+        let spills = &block_spills;
+        let bits = bin.bitness() as u8;
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit_indexed(a, spills, args, bits, &mut indexed, &mut bad_indexed);
+                    visit_indexed(b, spills, args, bits, &mut indexed, &mut bad_indexed); }
+                Stmt::Expr(e) => visit_indexed(e, spills, args, bits, &mut indexed, &mut bad_indexed),
+                _ => {}
+            }
+        }
+        for e in out.defs.values() { visit_indexed(e, spills, args, bits, &mut indexed, &mut bad_indexed); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit_indexed(cond, spills, args, bits, &mut indexed, &mut bad_indexed);
+                if let Some(v) = value { visit_indexed(v, spills, args, bits, &mut indexed, &mut bad_indexed); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } =>
+                visit_indexed(e, spills, args, bits, &mut indexed, &mut bad_indexed),
+            _ => {}
+        }
+
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit_nested(a, spills, &incoming, args, pointer_width, &mut nested, &mut bad_nested, &mut deep, &mut bad_deep);
+                    visit_nested(b, spills, &incoming, args, pointer_width, &mut nested, &mut bad_nested, &mut deep, &mut bad_deep); }
+                Stmt::Expr(e) => visit_nested(e, spills, &incoming, args, pointer_width, &mut nested, &mut bad_nested, &mut deep, &mut bad_deep),
+                _ => {}
+            }
+        }
+        for e in out.defs.values() { visit_nested(e, spills, &incoming, args, pointer_width, &mut nested, &mut bad_nested, &mut deep, &mut bad_deep); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit_nested(cond, spills, &incoming, args, pointer_width, &mut nested, &mut bad_nested, &mut deep, &mut bad_deep);
+                if let Some(v) = value { visit_nested(v, spills, &incoming, args, pointer_width, &mut nested, &mut bad_nested, &mut deep, &mut bad_deep); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } =>
+                visit_nested(e, spills, &incoming, args, pointer_width, &mut nested, &mut bad_nested, &mut deep, &mut bad_deep),
+            _ => {}
+        }
+
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit(a, spills, args, &mut fields, &mut invalid, &mut interpretations, wide_align, pointer_width, &incoming); visit(b, spills, args, &mut fields, &mut invalid, &mut interpretations, wide_align, pointer_width, &incoming); }
+                Stmt::Expr(e) => visit(e, spills, args, &mut fields, &mut invalid, &mut interpretations, wide_align, pointer_width, &incoming),
+                _ => {}
+            }
+        }
+        for e in out.defs.values() { visit(e, spills, args, &mut fields, &mut invalid, &mut interpretations, wide_align, pointer_width, &incoming); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, spills, args, &mut fields, &mut invalid, &mut interpretations, wide_align, pointer_width, &incoming);
+                if let Some(value) = value { visit(value, spills, args, &mut fields, &mut invalid, &mut interpretations, wide_align, pointer_width, &incoming); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } =>
+                visit(e, spills, args, &mut fields, &mut invalid, &mut interpretations, wide_align, pointer_width, &incoming),
+            _ => {}
+        }
+    }
+    let mut record_strides = HashMap::new();
+    for (arg, (stride, accesses)) in indexed {
+        if bad_indexed.contains(&arg) { continue; }
+        let mut merged = fields.get(&arg).cloned().unwrap_or_default();
+        let mut conflict = false;
+        for (off, (size, kind)) in accesses {
+            if off + u32::from(size) > stride || merged.insert(off, size).is_some_and(|old| old != size) {
+                conflict = true;
+            }
+            if kind != 0 { *interpretations.entry((arg.clone(), off)).or_default() |= kind; }
+        }
+        if conflict || merged.keys().any(|off| *off >= stride) {
+            invalid.insert(arg); continue;
+        }
+        if merged.len() >= 2 {
+            record_strides.insert(arg.clone(), stride);
+            fields.insert(arg, merged);
+        }
+    }
+    let mut records = Vec::new();
+    for (index, arg) in args.iter().enumerate() {
+        let Some(accesses) = fields.get(arg) else { continue };
+        if invalid.contains(arg) || accesses.len() < 2 { continue; }
+        let mut end = 0u32;
+        let mut alignment = 1u32;
+        let mut packed = false;
+        let mut members = Vec::new();
+        let mut gap = false;
+        let mut widths = HashSet::new();
+        let mut special_fields = 0usize;
+        for (&offset, &width) in accesses {
+            if offset < end { members.clear(); break; }
+            gap |= offset > end;
+            widths.insert(width);
+            let interpretation = interpretations.get(&(arg.clone(), offset)).copied().unwrap_or(0);
+            let signed = interpretation == 1;
+            if matches!((width, interpretation), (4, 4) | (8, 8)) || interpretation == 16 {
+                special_fields += 1;
+            }
+            let ty = match (width, interpretation, signed) {
+                (_, 16, _) => "void *",
+                (4, 4, _) => "float",
+                (8, 8, _) => "double",
+
+                (1, _, true) => "int8_t", (2, _, true) => "int16_t", (4, _, true) => "int32_t", (8, _, true) => "int64_t",
+                (1, _, false) => "uint8_t", (2, _, false) => "uint16_t", (4, _, false) => "uint32_t", (8, _, false) => "uint64_t",
+                _ => unreachable!(),
+            };
+            let mut ty = ty.to_string();
+            let key = (arg.clone(), offset);
+            if interpretation == 16 && !bad_nested.contains(&key) {
+                if let Some(access) = nested.get(&key) {
+                    let widths: HashSet<_> = access.values().map(|(width, _)| *width).collect();
+                    let mut child_end = 0u32;
+                    let mut child_align = 1u32;
+                    let mut child_packed = false;
+                    let mut child_gap = false;
+                    let mut child_fields = Vec::new();
+                    for (&off, &(size, kind)) in access {
+                        if off < child_end { child_fields.clear(); break; }
+                        child_gap |= off > child_end;
+                        let align = u32::from(size).min(wide_align);
+                        child_packed |= off % align != 0;
+                        child_align = child_align.max(align);
+                        let deep_key = (arg.clone(), offset, off);
+                        let mut deep_type = None;
+                        if kind == 16 && !bad_deep.contains(&deep_key) {
+                            if let Some(access) = deep.get(&deep_key) {
+                                let widths: HashSet<_> = access.values().map(|(size, _)| *size).collect();
+                                let mut end = 0u32;
+                                let mut align = 1u32;
+                                let mut packed = false;
+                                let mut gap = false;
+                                let mut fields = Vec::new();
+                                for (&at, &(size, kind)) in access {
+                                    if at < end { fields.clear(); break; }
+                                    gap |= at > end;
+                                    let field_align = u32::from(size).min(wide_align);
+                                    packed |= at % field_align != 0;
+                                    align = align.max(field_align);
+                                    let ty = match (size, kind) {
+                                        (4, 4) => "float", (8, 8) => "double",
+                                        (1, 1) => "int8_t", (2, 1) => "int16_t", (4, 1) => "int32_t", (8, 1) => "int64_t",
+                                        (1, _) => "uint8_t", (2, _) => "uint16_t", (4, _) => "uint32_t", (8, _) => "uint64_t", _ => unreachable!()
+                                    };
+                                    fields.push(crate::types::Field { off: at, name: format!("field_{at:X}"),
+                                        ty: ty.into(), size: u32::from(size), bit_offset: None, bit_width: None });
+                                    end = at + u32::from(size);
+                                }
+                                if fields.len() >= 2 && (widths.len() > 1 || gap) {
+                                    if packed { align = 1; }
+                                    let name = format!("lens_record_{function:X}_{}_field_{offset:X}_field_{off:X}", index + 1);
+                                    dependencies.push(crate::types::StructDef {
+                                        name: name.clone(), fields, size: (end + align - 1) & !(align - 1), alignment: align,
+                                        long_size: if bin.bitness() == 64 && crate::consts::os_of(&bin.format) != crate::consts::Os::Windows { 8 } else { 4 },
+                                        wchar_size: if crate::consts::os_of(&bin.format) == crate::consts::Os::Windows || bin.format == "Raw binary" { 2 } else { 4 },
+                                        is_union: false, is_enum: false, enum_values: vec![], alias_of: None,
+                                    });
+                                    deep_type = Some(format!("struct {name} *"));
+                                }
+                            }
+                        }
+                        let scalar = match (size, kind) { (4, 4) => "float", (8, 8) => "double", (_, 16) => "void *", (1, 1) => "int8_t", (2, 1) => "int16_t", (4, 1) => "int32_t", (8, 1) => "int64_t", (1, _) => "uint8_t", (2, _) => "uint16_t", (4, _) => "uint32_t", (8, _) => "uint64_t", _ => unreachable!() };
+                        child_fields.push(crate::types::Field { off, name: format!("field_{off:X}"), ty: deep_type.unwrap_or_else(|| scalar.into()),
+                            size: u32::from(size), bit_offset: None, bit_width: None });
+                        child_end = off + u32::from(size);
+                    }
+                    if child_fields.len() >= 2 && (widths.len() > 1 || child_gap) {
+                        if child_packed { child_align = 1; }
+                        let child_name = format!("lens_record_{function:X}_{}_field_{offset:X}", index + 1);
+                        dependencies.push(crate::types::StructDef {
+                            name: child_name.clone(), fields: child_fields,
+                            size: (child_end + child_align - 1) & !(child_align - 1), alignment: child_align,
+                            long_size: if bin.bitness() == 64 && crate::consts::os_of(&bin.format) != crate::consts::Os::Windows { 8 } else { 4 },
+                            wchar_size: if crate::consts::os_of(&bin.format) == crate::consts::Os::Windows || bin.format == "Raw binary" { 2 } else { 4 },
+                            is_union: false, is_enum: false, enum_values: vec![], alias_of: None,
+                        });
+                        ty = format!("struct {child_name} *");
+                    }
+                }
+            }
+            members.push(crate::types::Field { off: offset, name: format!("field_{offset:X}"),
+                ty, size: u32::from(width), bit_offset: None, bit_width: None });
+            end = offset + u32::from(width);
+            let field_alignment = u32::from(width).min(wide_align);
+            packed |= offset % field_alignment != 0;
+            alignment = alignment.max(field_alignment);
+        }
+        if record_strides.get(arg).is_some_and(|stride| stride % alignment != 0) { packed = true; }
+        if packed { alignment = 1; }
+        // Contiguous equal-width accesses often describe an array. Distinct
+        // floating and integer views provide additional record evidence.
+        let mixed_views = special_fields > 0 && special_fields < members.len();
+        if members.len() < 2 || (!gap && widths.len() == 1 && !mixed_views) { continue; }
+        let name = format!("lens_record_{function:X}_{}", index + 1);
+        let size = record_strides.get(arg).copied().unwrap_or((end + alignment - 1) & !(alignment - 1));
+        if size < end { continue; }
+        records.push((arg.clone(), crate::types::StructDef {
+            name, fields: members, size, alignment,
+            long_size: if bin.bitness() == 64 && crate::consts::os_of(&bin.format) != crate::consts::Os::Windows { 8 } else { 4 },
+            wchar_size: if crate::consts::os_of(&bin.format) == crate::consts::Os::Windows || bin.format == "Raw binary" { 2 } else { 4 },
+            is_union: false, is_enum: false, enum_values: vec![], alias_of: None,
+        }));
+    }
+    records
+}
+
+/// Track explicit signed and unsigned interpretations of width-matched loads.
+/// Conflicting interpretations leave the pointee at its default type.
+fn unsigned_wide_pointees(outs: &[BlockOut], blocks: &[crate::analysis::Block],
+    origins: Option<&[HashMap<String, String>]>) -> HashSet<String> {
+    let incoming = incoming_memory_loads(outs, blocks);
+    fn base(e: &Ex) -> Option<&str> {
+        match e {
+            Ex::Var(name) => Some(name),
+            Ex::Bin("+" | "-", left, _) => base(left),
+            _ => None,
+        }
+    }
+    fn unsigned_cast(e: &Ex) -> bool {
+        matches!(e, Ex::Cast("uint32_t" | "uint64_t", _) )
+            || matches!(e, Ex::CastOwned(ty, _) if matches!(ty.as_str(), "uint32_t" | "uint64_t"))
+    }
+    fn unsigned_zero_test(op: &str, a: &Ex, b: &Ex) -> bool {
+        // Unsigned comparisons against 0 or 1 can be lowered from == 0
+        // or != 0. They provide no evidence about the source's signedness.
+        (unsigned_cast(a) && matches!((op, b), ("<" | ">=", Ex::Num(1)) | ("<=" | ">", Ex::Num(0))))
+            || (unsigned_cast(b) && matches!((op, a), (">" | "<=", Ex::Num(1)) | (">=" | "<", Ex::Num(0))))
+    }
+    fn visit(e: &Ex, evidence: &mut HashMap<String, u8>, incoming: &HashMap<String, Ex>, equality: bool) {
+        let cast = match e {
+            Ex::Cast(ty, inner) => Some((*ty, &**inner)),
+            Ex::CastOwned(ty, inner) => Some((ty.as_str(), &**inner)),
+            _ => None,
+        };
+        let cast = cast.map(|(ty, value)| {
+            let value = match value {
+                Ex::Var(name) => incoming.get(name).unwrap_or(value),
+                _ => value,
+            };
+            (ty, value)
+        });
+        // Equality does not distinguish signed and unsigned integers of
+        // the same width. Register zero-extension for a test is not evidence.
+        if let Some((ty, Ex::Deref(address, size))) = cast.filter(|_| !equality) {
+            let sign = match (ty, *size) {
+                ("uint32_t", 4) | ("uint64_t", 8) => 1,
+                ("int32_t", 4) | ("int64_t", 8) => 2,
+                _ => 0,
+            };
+            if sign != 0 {
+                if let Some(name) = base(address) {
+                    *evidence.entry(name.to_string()).or_default() |= sign;
+                }
+            }
+        }
+        match e {
+            Ex::Cast(_, a) | Ex::CastOwned(_, a) => visit(a, evidence, incoming, equality),
+            Ex::Deref(a, _) | Ex::Un(_, a) => visit(a, evidence, incoming, false),
+            Ex::Bin(op, a, b) => {
+                let equality = matches!(*op, "==" | "!=") || unsigned_zero_test(op, a, b);
+                visit(a, evidence, incoming, equality); visit(b, evidence, incoming, equality);
+            }
+            Ex::Call(callee, args) => {
+                visit(callee, evidence, incoming, false);
+                for arg in args { visit(arg, evidence, incoming, false); }
+            }
+            Ex::Tern(a, b, c) => { visit(a, evidence, incoming, false); visit(b, evidence, incoming, false); visit(c, evidence, incoming, false); }
+            _ => {}
+        }
+    }
+    let mut evidence: HashMap<String, u8> = HashMap::new();
+    let empty = HashMap::new();
+    for (i, out) in outs.iter().enumerate() {
+        let state = incoming[i].as_ref().unwrap_or(&empty);
+        let mut local = HashMap::new();
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(lhs, rhs) => { visit(lhs, &mut local, state, false); visit(rhs, &mut local, state, false); }
+                Stmt::Expr(e) => visit(e, &mut local, state, false),
+                _ => {}
+            }
+        }
+        for e in out.defs.values() { visit(e, &mut local, state, false); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &mut local, state, false);
+                if let Some(v) = value { visit(v, &mut local, state, false); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } => visit(e, &mut local, state, false),
+            _ => {}
+        }
+        // Interpret a load through a copied address using the origin at this
+        // block's entry. Conflicting origins are deliberately not propagated.
+        for (name, bits) in local {
+            let origin = origins.and_then(|maps| maps.get(i)).and_then(|map| map.get(&name));
+            let name = origin.cloned().unwrap_or(name);
+            if !name.starts_with('@') {
+                *evidence.entry(name).or_default() |= bits;
+            }
+        }
+    }
+    let direct = evidence.clone();
+    for (slot, source) in unique_entry_spill_sources(outs) {
+        if let (Some(bits), Some(source)) = (direct.get(&slot), source) {
+            *evidence.entry(source).or_default() |= *bits;
+        }
+    }
+    evidence.into_iter().filter_map(|(name, bits)| (bits == 1).then_some(name)).collect()
+}
+
+/// Qualify pointer inputs used only for reads. Unknown uses,
+/// stores through the pointer and calls receiving it prevent qualification.
+#[cfg(test)]
+fn readonly_argument_pointees(outs: &[BlockOut], aliases: &HashMap<String, String>) -> HashSet<String> {
+    readonly_argument_pointees_by_block(outs, aliases, None)
+}
+
+fn readonly_argument_pointees_by_block(outs: &[BlockOut], aliases: &HashMap<String, String>,
+    block_origins: Option<&[HashMap<String, String>]>) -> HashSet<String> {
+    if outs.is_empty() { return HashSet::new(); }
+    let spills = unique_entry_spill_sources(outs);
+    fn visit(e: &Ex, address: bool, write: bool, origin: &dyn Fn(&str) -> String,
+        read: &mut HashSet<String>, unsafe_uses: &mut HashSet<String>) {
+        match e {
+            Ex::Var(name) => {
+                let name = origin(name);
+                if address && !write { read.insert(name); }
+                else { unsafe_uses.insert(name); }
+            }
+            Ex::Deref(inner, _) => visit(inner, true, write, origin, read, unsafe_uses),
+            Ex::Bin("+" | "-", base, index) if address => {
+                visit(base, true, write, origin, read, unsafe_uses);
+                visit(index, false, false, origin, read, unsafe_uses);
+            }
+            Ex::Bin(_, a, b) => {
+                visit(a, false, false, origin, read, unsafe_uses);
+                visit(b, false, false, origin, read, unsafe_uses);
+            }
+            Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Un(_, a) =>
+                visit(a, address, write, origin, read, unsafe_uses),
+            Ex::Call(callee, args) if x86_compare_intrinsic(callee).is_some() && args.len() == 4 => {
+                let (two_addresses, _) = x86_compare_intrinsic(callee).unwrap();
+                visit(&args[0], two_addresses, false, origin, read, unsafe_uses);
+                visit(&args[1], true, false, origin, read, unsafe_uses);
+                for arg in &args[2..] { visit(arg, false, false, origin, read, unsafe_uses); }
+            }
+            Ex::Call(callee, args) if x86_lods_intrinsic(callee).is_some() && args.len() == 4 => {
+                visit(&args[0], true, false, origin, read, unsafe_uses);
+                for arg in &args[1..] { visit(arg, false, false, origin, read, unsafe_uses); }
+            }
+            Ex::Call(callee, args) if x86_string_intrinsic(callee).is_some() && args.len() == 4 => {
+                let (copy, _) = x86_string_intrinsic(callee).unwrap();
+                visit(&args[0], true, true, origin, read, unsafe_uses);
+                if copy { visit(&args[1], true, false, origin, read, unsafe_uses); }
+                else { visit(&args[1], false, false, origin, read, unsafe_uses); }
+                for arg in &args[2..] { visit(arg, false, false, origin, read, unsafe_uses); }
+            }
+            Ex::Call(callee, args) => {
+                visit(callee, false, false, origin, read, unsafe_uses);
+                for arg in args { visit(arg, false, false, origin, read, unsafe_uses); }
+            }
+            Ex::Tern(a, b, c) => {
+                for item in [a, b, c] { visit(item, false, false, origin, read, unsafe_uses); }
+            }
+            _ => {}
+        }
+    }
+    fn visit_calls(e: &Ex, origin: &dyn Fn(&str) -> String,
+        read: &mut HashSet<String>, unsafe_uses: &mut HashSet<String>) {
+        match e {
+            Ex::Call(..) => visit(e, false, false, origin, read, unsafe_uses),
+            Ex::Deref(a, _) | Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) =>
+                visit_calls(a, origin, read, unsafe_uses),
+            Ex::Bin(_, a, b) => {
+                visit_calls(a, origin, read, unsafe_uses);
+                visit_calls(b, origin, read, unsafe_uses);
+            }
+            Ex::Tern(a, b, c) => {
+                for value in [a, b, c] { visit_calls(value, origin, read, unsafe_uses); }
+            }
+            _ => {}
+        }
+    }
+    fn visit_condition(e: &Ex, origin: &dyn Fn(&str) -> String,
+        read: &mut HashSet<String>, unsafe_uses: &mut HashSet<String>) {
+        match e {
+            // Comparing an address does not expose it. Loads and calls
+            // inside the condition still need the ordinary checks.
+            Ex::Deref(..) | Ex::Call(..) =>
+                visit(e, false, false, origin, read, unsafe_uses),
+            Ex::Bin(_, a, b) => {
+                visit_condition(a, origin, read, unsafe_uses);
+                visit_condition(b, origin, read, unsafe_uses);
+            }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) =>
+                visit_condition(a, origin, read, unsafe_uses),
+            Ex::Tern(a, b, c) => {
+                for item in [a, b, c] { visit_condition(item, origin, read, unsafe_uses); }
+            }
+            _ => {}
+        }
+    }
+    let mut read = HashSet::new();
+    let mut unsafe_uses = HashSet::new();
+    for (block, out) in outs.iter().enumerate() {
+        let origin = |name: &str| -> String {
+            let source = spills.get(name).and_then(Option::as_ref).map(String::as_str).unwrap_or(name);
+            block_origins.and_then(|maps| maps.get(block)).and_then(|map| map.get(source))
+                .or_else(|| aliases.get(source)).cloned().unwrap_or_else(|| source.to_string())
+        };
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(Ex::Var(slot), Ex::Var(source))
+                    if spills.get(slot).and_then(Option::as_ref) == Some(source) => {}
+                Stmt::Assign(lhs, rhs) => {
+                    if let Ex::Deref(_, _) = lhs { visit(lhs, false, true, &origin, &mut read, &mut unsafe_uses); }
+                    visit(rhs, false, false, &origin, &mut read, &mut unsafe_uses);
+                }
+                Stmt::Expr(e) => visit(e, false, false, &origin, &mut read, &mut unsafe_uses),
+                _ => {}
+            }
+        }
+        // Across blocks, register definitions can carry or expose the pointer.
+        // Treat nontrivial uses conservatively as well as examining statements.
+        if outs.len() > 1 {
+            for (register, value) in &out.defs {
+                // A proven address-register copy or increment stays within
+                // the analysis. Its eventual dereference, store, call or
+                // return is checked separately through the same origin.
+                let destination = reg_name(*register);
+                let (base, offset) = match value {
+                    Ex::Bin("+" | "-", base, offset) => (base.as_ref(), Some(offset.as_ref())),
+                    _ => (value, None),
+                };
+                let base_name = match base {
+                    Ex::Var(name) => Some(name.as_str()),
+                    Ex::Cast("uint64_t" | "int64_t", inner) => match inner.as_ref() {
+                        Ex::Var(name) => Some(name.as_str()), _ => None,
+                    },
+                    _ => None,
+                };
+                if base_name.is_some_and(|name| name == destination
+                    || aliases.get(&destination).is_some_and(|source| *source == origin(name))) {
+                    // The address origin is proven, but an indexed offset can
+                    // itself contain an escaping pointer or a call.
+                    if let Some(offset) = offset {
+                        visit(offset, false, false, &origin, &mut read, &mut unsafe_uses);
+                    }
+                    continue;
+                }
+                visit(value, false, false, &origin, &mut read, &mut unsafe_uses);
+            }
+        } else {
+            for value in out.defs.values() {
+                visit_calls(value, &origin, &mut read, &mut unsafe_uses);
+            }
+        }
+        match &out.term {
+            Term::Ret(Some(e)) | Term::Indirect(e) =>
+                visit(e, false, false, &origin, &mut read, &mut unsafe_uses),
+            Term::Cond { cond, .. } =>
+                visit_condition(cond, &origin, &mut read, &mut unsafe_uses),
+            _ => {}
+        }
+    }
+    read.retain(|name| !unsafe_uses.contains(name));
+    read
+}
+
+/// Collect scalar floating-point accesses through incoming addresses.
+fn floating_argument_pointees(outs: &[BlockOut]) -> HashMap<String, u8> {
+    fn base(expr: &Ex) -> Option<&str> {
+        match expr {
+            Ex::Var(name) => Some(name),
+            Ex::Cast(_, value) | Ex::CastOwned(_, value) | Ex::Un("&", value) => base(value),
+            Ex::Bin("+" | "-", left, _) => base(left),
+            _ => None,
+        }
+    }
+    fn visit(expr: &Ex, found: &mut HashMap<String, u8>) {
+        match expr {
+            Ex::Deref(address, size) => {
+                if matches!(&**address, Ex::Cast("float *", _) | Ex::Cast("double *", _)) {
+                    if let Some(name) = base(address) {
+                        found.entry(name.to_string()).and_modify(|width| {
+                            if width != size { *width = 0; }
+                        }).or_insert(*size);
+                    }
+                }
+                visit(address, found);
+            }
+            Ex::Bin(_, left, right) => { visit(left, found); visit(right, found); }
+            Ex::Un(_, value) | Ex::Cast(_, value) | Ex::CastOwned(_, value) => visit(value, found),
+            Ex::Call(callee, args) => {
+                visit(callee, found);
+                for arg in args { visit(arg, found); }
+            }
+            Ex::Tern(a, b, c) => { visit(a, found); visit(b, found); visit(c, found); }
+            _ => {}
+        }
+    }
+    let mut found = HashMap::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(left, right) => { visit(left, &mut found); visit(right, &mut found); }
+                Stmt::Expr(value) => visit(value, &mut found),
+                _ => {}
+            }
+        }
+        for value in out.defs.values() { visit(value, &mut found); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &mut found);
+                if let Some(value) = value { visit(value, &mut found); }
+            }
+            Term::Ret(Some(value)) | Term::Indirect(value) | Term::Cond { cond: value, .. } =>
+                visit(value, &mut found),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Infer a scalar pointee for direct accesses or explicitly scaled indexing
+/// whose stride matches the access width. Constant field offsets and
+/// mismatched strides remain untyped.
+fn direct_argument_pointee_widths(outs: &[BlockOut]) -> HashMap<String, Option<u8>> {
+    fn base(expr: &Ex) -> Option<&str> {
+        match expr {
+            Ex::Var(name) => Some(name),
+            Ex::Cast(_, inner) | Ex::CastOwned(_, inner) => base(inner),
+            Ex::Bin("+", left, right) if matches!(&**left, Ex::Bin("*" | "<<", _, _))
+                && matches!(&**right, Ex::Var(_)) => base(right),
+            Ex::Bin("+" | "-", left, _) => base(left),
+            _ => None,
+        }
+    }
+    fn visit(expr: &Ex, widths: &mut HashMap<String, Option<u8>>) {
+        fn matching_stride(expr: &Ex, width: u8) -> bool {
+            match expr {
+                Ex::Bin("*", a, b) => match (&**a, &**b) {
+                    (Ex::Num(n), index) | (index, Ex::Num(n)) =>
+                        *n == i64::from(width) && !matches!(index, Ex::Num(_)),
+                    _ => false,
+                },
+                Ex::Bin("<<", index, shift) => match &**shift {
+                    Ex::Num(n) if (0..=3).contains(n) =>
+                        (1u8 << *n as u32) == width && !matches!(**index, Ex::Num(_)),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        match expr {
+            Ex::Deref(address, size) => {
+                if let Some(name) = base(address) {
+                    let mut uncast = &**address;
+                    while let Ex::Cast(_, inner) | Ex::CastOwned(_, inner) = uncast { uncast = inner; }
+                    let scalar_access = match uncast {
+                        Ex::Var(_) => true,
+                        Ex::Bin("+" | "-", base, index) =>
+                            (matches!(**base, Ex::Var(_)) && matching_stride(index, *size))
+                            || (matches!(uncast, Ex::Bin("+", _, _))
+                                && matches!(**index, Ex::Var(_)) && matching_stride(base, *size)),
+                        _ => false,
+                    };
+                    let width = (scalar_access
+                        && matches!(size, 1 | 2 | 4 | 8)).then_some(*size);
+                    // A vector load can read several scalar array elements at
+                    // once. It supplies address evidence, but its transfer
+                    // width must not veto an independently observed scalar
+                    // element width in the loop's remainder.
+                    if *size <= 8 {
+                        widths.entry(name.to_string())
+                            .and_modify(|previous| if *previous != width { *previous = None })
+                            .or_insert(width);
+                    }
+                }
+                visit(address, widths);
+            }
+            Ex::Bin(_, a, b) => { visit(a, widths); visit(b, widths); }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => visit(a, widths),
+            Ex::Call(callee, args) if x86_compare_intrinsic(callee).is_some() && args.len() == 4 => {
+                let (two_addresses, width) = x86_compare_intrinsic(callee).unwrap();
+                for arg in args.iter().take(2).skip(if two_addresses { 0 } else { 1 }) {
+                    if let Some(name) = base(arg) {
+                        widths.entry(name.to_string()).and_modify(|previous| {
+                            if *previous != Some(width) { *previous = None; }
+                        }).or_insert(Some(width));
+                    }
+                }
+                for arg in args { visit(arg, widths); }
+            }
+            Ex::Call(callee, args) if x86_lods_intrinsic(callee).is_some() && args.len() == 4 => {
+                let width = x86_lods_intrinsic(callee).unwrap();
+                if let Some(name) = base(&args[0]) {
+                    widths.entry(name.to_string()).and_modify(|previous| {
+                        if *previous != Some(width) { *previous = None; }
+                    }).or_insert(Some(width));
+                }
+                for arg in args { visit(arg, widths); }
+            }
+            Ex::Call(callee, args) if x86_string_intrinsic(callee).is_some() && args.len() == 4 => {
+                let (copy, width) = x86_string_intrinsic(callee).unwrap();
+                for arg in args.iter().take(if copy { 2 } else { 1 }) {
+                    if let Some(name) = base(arg) {
+                        widths.entry(name.to_string()).and_modify(|previous| {
+                            if *previous != Some(width) { *previous = None; }
+                        }).or_insert(Some(width));
+                    }
+                }
+                for arg in args { visit(arg, widths); }
+            }
+            Ex::Call(callee, args) if matches!(&**callee, Ex::Var(name)
+                if (name == "__atomic_fetch_add" && args.len() == 3)
+                    || (matches!(name.as_str(), "__atomic_exchange_n" | "__atomic_fetch_or" |
+                        "__atomic_fetch_and" | "__atomic_fetch_xor" | "__atomic_fetch_min" |
+                        "__atomic_fetch_max") && args.len() == 3)
+                    || (name == "__atomic_load_n" && args.len() == 2)
+                    || (name == "__atomic_store_n" && args.len() == 3)
+                    || (name == "__atomic_compare_exchange_n" && args.len() == 6)) => {
+                if let Ex::Cast(ty, address) = &args[0] {
+                    let width = match *ty {
+                        "uint8_t *" => Some(1), "uint16_t *" => Some(2),
+                        "uint32_t *" => Some(4), "uint64_t *" => Some(8),
+                        "int8_t *" => Some(1), "int16_t *" => Some(2),
+                        "int32_t *" => Some(4), "int64_t *" => Some(8), _ => None,
+                    };
+                    if let (Some(width), Some(name)) = (width, base(address)) {
+                        widths.entry(name.to_string()).and_modify(|previous| {
+                            if *previous != Some(width) { *previous = None; }
+                        }).or_insert(Some(width));
+                    }
+                }
+                for arg in args { visit(arg, widths); }
+            }
+            Ex::Call(callee, args) => {
+                visit(callee, widths);
+                for arg in args { visit(arg, widths); }
+            }
+            Ex::Tern(a, b, c) => { visit(a, widths); visit(b, widths); visit(c, widths); }
+            _ => {}
+        }
+    }
+    let mut widths = HashMap::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(lhs, rhs) => { visit(lhs, &mut widths); visit(rhs, &mut widths); }
+                Stmt::Expr(expr) => visit(expr, &mut widths),
+                _ => {}
+            }
+        }
+        for expr in out.defs.values() { visit(expr, &mut widths); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &mut widths);
+                if let Some(value) = value { visit(value, &mut widths); }
+            }
+            Term::Ret(Some(expr)) | Term::Indirect(expr) | Term::Cond { cond: expr, .. } =>
+                visit(expr, &mut widths),
+            _ => {}
+        }
+    }
+    // At low optimization levels arguments commonly pass through a stack
+    // slot. Only follow slots with a single entry-block variable assignment.
+    let spills = unique_entry_spill_sources(outs);
+    let direct_widths = widths.clone();
+    for (slot, source) in spills {
+        if let (Some(source), Some(width)) = (source, direct_widths.get(&slot).copied()) {
+            widths.entry(source).and_modify(|previous| {
+                if *previous != width { *previous = None; }
+            }).or_insert(width);
+        }
+    }
+    widths
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndirectPointee {
+    Integer(u8),
+    Signed(u8),
+    Float(u8),
+}
+
+/// Infer a read-only second-level pointee only for direct nested loads.
+/// Any other use of the incoming pointer or its loaded value vetoes it.
+fn readonly_indirect_pointees(outs: &[BlockOut], pointer_size: u8) -> HashSet<String> {
+    fn uncast(mut e: &Ex) -> &Ex {
+        while let Ex::Cast(_, inner) | Ex::CastOwned(_, inner) = e { e = inner; }
+        e
+    }
+    fn visit(e: &Ex, write: bool, pointer_size: u8, reads: &mut HashSet<String>, unsafe_uses: &mut HashSet<String>) {
+        match e {
+            Ex::Deref(address, _) => {
+                if let Ex::Deref(base, width) = uncast(address) {
+                    if *width == pointer_size {
+                        if let Ex::Var(name) = uncast(base) {
+                            if write { unsafe_uses.insert(name.clone()); }
+                            else { reads.insert(name.clone()); }
+                            return;
+                        }
+                    }
+                }
+                visit(address, true, pointer_size, reads, unsafe_uses);
+            }
+            Ex::Var(name) => { unsafe_uses.insert(name.clone()); }
+            Ex::Bin(_, a, b) => {
+                visit(a, false, pointer_size, reads, unsafe_uses);
+                visit(b, false, pointer_size, reads, unsafe_uses);
+            }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => visit(a, write, pointer_size, reads, unsafe_uses),
+            Ex::Call(callee, args) => {
+                visit(callee, false, pointer_size, reads, unsafe_uses);
+                for arg in args { visit(arg, false, pointer_size, reads, unsafe_uses); }
+            }
+            Ex::Tern(a, b, c) => {
+                for item in [a, b, c] { visit(item, false, pointer_size, reads, unsafe_uses); }
+            }
+            _ => {}
+        }
+    }
+    fn visit_calls(e: &Ex, pointer_size: u8, reads: &mut HashSet<String>, unsafe_uses: &mut HashSet<String>) {
+        match e {
+            Ex::Call(..) => visit(e, false, pointer_size, reads, unsafe_uses),
+            Ex::Deref(a, _) | Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) =>
+                visit_calls(a, pointer_size, reads, unsafe_uses),
+            Ex::Bin(_, a, b) => {
+                visit_calls(a, pointer_size, reads, unsafe_uses);
+                visit_calls(b, pointer_size, reads, unsafe_uses);
+            }
+            Ex::Tern(a, b, c) => {
+                for item in [a, b, c] { visit_calls(item, pointer_size, reads, unsafe_uses); }
+            }
+            _ => {}
+        }
+    }
+    let spills = unique_entry_spill_sources(outs);
+    let mut reads = HashSet::new();
+    let mut unsafe_uses = HashSet::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(Ex::Var(slot), Ex::Var(source))
+                    if spills.get(slot).and_then(Option::as_ref) == Some(source) => {}
+                Stmt::Assign(lhs, rhs) => {
+                    if matches!(lhs, Ex::Deref(..)) { visit(lhs, true, pointer_size, &mut reads, &mut unsafe_uses); }
+                    visit(rhs, false, pointer_size, &mut reads, &mut unsafe_uses);
+                }
+                Stmt::Expr(e) => visit(e, false, pointer_size, &mut reads, &mut unsafe_uses),
+                _ => {}
+            }
+        }
+        for value in out.defs.values() {
+            if outs.len() == 1 {
+                // In a single block, return expressions already contain
+                // register values. Only calls have additional side effects.
+                visit_calls(value, pointer_size, &mut reads, &mut unsafe_uses);
+            } else {
+                visit(value, false, pointer_size, &mut reads, &mut unsafe_uses);
+            }
+        }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, false, pointer_size, &mut reads, &mut unsafe_uses);
+                if let Some(value) = value { visit(value, false, pointer_size, &mut reads, &mut unsafe_uses); }
+            }
+            Term::Ret(Some(e)) | Term::Indirect(e) | Term::Cond { cond: e, .. } =>
+                visit(e, false, pointer_size, &mut reads, &mut unsafe_uses),
+            _ => {}
+        }
+    }
+    for (slot, source) in spills {
+        if let Some(source) = source {
+            if reads.contains(&slot) { reads.insert(source.clone()); }
+            if unsafe_uses.contains(&slot) { unsafe_uses.insert(source); }
+        }
+    }
+    reads.retain(|name| !unsafe_uses.contains(name));
+    reads
+}
+
+/// Recover a second pointer level from a pointer-sized load used as an address.
+fn indirect_argument_pointees(outs: &[BlockOut], pointer_size: u8) -> HashMap<String, Option<IndirectPointee>> {
+    fn uncast(mut value: &Ex) -> &Ex {
+        while let Ex::Cast(_, inner) | Ex::CastOwned(_, inner) = value { value = inner; }
+        value
+    }
+    fn pointer_array_base(value: &Ex, pointer_size: u8) -> Option<&str> {
+        let Ex::Var(name) = uncast(value) else {
+            let Ex::Bin("+", base, offset) = uncast(value) else { return None };
+            let Ex::Var(name) = uncast(base) else { return None };
+            let indexed = match uncast(offset) {
+                Ex::Bin("*", index, stride) => matches!(&**stride, Ex::Num(n) if *n == i64::from(pointer_size))
+                    && !matches!(uncast(index), Ex::Num(_)),
+                Ex::Bin("<<", index, shift) => matches!(&**shift, Ex::Num(n) if (0..=3).contains(n) && (1u8 << *n as u32) == pointer_size)
+                    && !matches!(uncast(index), Ex::Num(_)),
+                _ => false,
+            };
+            return indexed.then_some(name.as_str());
+        };
+        Some(name)
+    }
+    fn visit(value: &Ex, pointer_size: u8, found: &mut HashMap<String, Option<IndirectPointee>>) {
+        fn record(found: &mut HashMap<String, Option<IndirectPointee>>, name: &str, pointee: IndirectPointee) {
+            found.entry(name.to_string()).and_modify(|previous| {
+                *previous = match (*previous, pointee) {
+                    (Some(IndirectPointee::Integer(a)), IndirectPointee::Signed(b))
+                    | (Some(IndirectPointee::Signed(a)), IndirectPointee::Integer(b)) if a == b =>
+                        Some(IndirectPointee::Signed(a)),
+                    (Some(old), new) if old == new => Some(old),
+                    _ => None,
+                };
+            }).or_insert(Some(pointee));
+        }
+        if let Ex::Cast(ty, inner) = value {
+            if let Ex::Deref(address, size) = &**inner {
+                if matches!((*ty, *size), ("int8_t", 1) | ("int16_t", 2)) {
+                    if let Ex::Deref(base, width) = uncast(address) {
+                        if *width == pointer_size {
+                            if let Some(name) = pointer_array_base(base, pointer_size) {
+                                record(found, name, IndirectPointee::Signed(*size));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match value {
+            Ex::Deref(address, size) => {
+                if matches!(size, 1 | 2 | 4 | 8) {
+                    if let Ex::Deref(base, width) = uncast(address) {
+                        if *width == pointer_size {
+                            if let Some(name) = pointer_array_base(base, pointer_size) {
+                                let pointee = match &**address {
+                                    Ex::Cast("float *", _) if *size == 4 => IndirectPointee::Float(4),
+                                    Ex::Cast("double *", _) if *size == 8 => IndirectPointee::Float(8),
+                                    _ => IndirectPointee::Integer(*size),
+                                };
+                                record(found, name, pointee);
+                            }
+                        }
+                    }
+                }
+                visit(address, pointer_size, found);
+            }
+            Ex::Bin(_, a, b) => { visit(a, pointer_size, found); visit(b, pointer_size, found); }
+            Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => visit(a, pointer_size, found),
+            Ex::Call(callee, args) => {
+                visit(callee, pointer_size, found);
+                for arg in args { visit(arg, pointer_size, found); }
+            }
+            Ex::Tern(a, b, c) => {
+                visit(a, pointer_size, found); visit(b, pointer_size, found); visit(c, pointer_size, found);
+            }
+            _ => {}
+        }
+    }
+    let mut found = HashMap::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(a, b) => { visit(a, pointer_size, &mut found); visit(b, pointer_size, &mut found); }
+                Stmt::Expr(a) => visit(a, pointer_size, &mut found),
+                _ => {}
+            }
+        }
+        for value in out.defs.values() { visit(value, pointer_size, &mut found); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, pointer_size, &mut found);
+                if let Some(value) = value { visit(value, pointer_size, &mut found); }
+            }
+            Term::Ret(Some(value)) | Term::Indirect(value) | Term::Cond { cond: value, .. } =>
+                visit(value, pointer_size, &mut found),
+            _ => {}
+        }
+    }
+    let direct = found.clone();
+    for (slot, source) in unique_entry_spill_sources(outs) {
+        if let (Some(source), Some(width)) = (source, direct.get(&slot).copied()) {
+            found.entry(source).and_modify(|previous| {
+                if *previous != width { *previous = None; }
+            }).or_insert(width);
+        }
+    }
+    found
+}
+
+/// Find incoming values used as memory addresses without assuming a record layout.
+fn collect_address_inputs(expr: &Ex, inputs: &mut HashSet<String>) {
+    match expr {
+        Ex::Call(callee, args) if matches!(&**callee, Ex::Var(name)
+                if (name == "__atomic_fetch_add" && args.len() == 3)
+                    || (matches!(name.as_str(), "__atomic_exchange_n" | "__atomic_fetch_or" |
+                        "__atomic_fetch_and" | "__atomic_fetch_xor" | "__atomic_fetch_min" |
+                        "__atomic_fetch_max") && args.len() == 3)
+                    || (name == "__atomic_load_n" && args.len() == 2)
+                    || (name == "__atomic_store_n" && args.len() == 3)
+                    || (name == "__atomic_compare_exchange_n" && args.len() == 6)) => {
+            fn base(expr: &Ex) -> Option<&str> {
+                match expr {
+                    Ex::Var(name) => Some(name),
+                    Ex::Cast(_, value) | Ex::CastOwned(_, value) | Ex::Bin("+" | "-", value, _) => base(value),
+                    _ => None,
+                }
+            }
+            if let Some(name) = base(&args[0]) { inputs.insert(name.to_string()); }
+            for arg in args { collect_address_inputs(arg, inputs); }
+        }
+        Ex::Deref(address, _) => {
+            fn address_base(expr: &Ex) -> Option<&String> {
+                match expr {
+                    Ex::Var(name) => Some(name),
+                    Ex::Cast(_, inner) | Ex::CastOwned(_, inner) => address_base(inner),
+                    Ex::Bin("+" | "-", base, _) => address_base(base),
+                    _ => None,
+                }
+            }
+            let base = address_base(address);
+            if let Some(name) = base { inputs.insert(name.clone()); }
+            collect_address_inputs(address, inputs);
+        }
+        Ex::Bin(_, a, b) => { collect_address_inputs(a, inputs); collect_address_inputs(b, inputs); }
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) => collect_address_inputs(a, inputs),
+        Ex::Call(callee, args) if x86_compare_intrinsic(callee).is_some() && args.len() == 4 => {
+            let (two_addresses, _) = x86_compare_intrinsic(callee).unwrap();
+            for arg in args.iter().take(2).skip(if two_addresses { 0 } else { 1 }) {
+                if let Ex::Var(name) = arg { inputs.insert(name.clone()); }
+            }
+            for arg in args { collect_address_inputs(arg, inputs); }
+        }
+        Ex::Call(callee, args) if x86_lods_intrinsic(callee).is_some() && args.len() == 4 => {
+            if let Ex::Var(name) = &args[0] { inputs.insert(name.clone()); }
+            for arg in args { collect_address_inputs(arg, inputs); }
+        }
+        Ex::Call(callee, args) if x86_string_intrinsic(callee).is_some() && args.len() == 4 => {
+            let (copy, _) = x86_string_intrinsic(callee).unwrap();
+            for arg in args.iter().take(if copy { 2 } else { 1 }) {
+                if let Ex::Var(name) = arg { inputs.insert(name.clone()); }
+            }
+            for arg in args { collect_address_inputs(arg, inputs); }
+        }
+        Ex::Call(callee, args) => {
+            collect_address_inputs(callee, inputs);
+            for arg in args { collect_address_inputs(arg, inputs); }
+        }
+        Ex::Tern(a, b, c) => {
+            collect_address_inputs(a, inputs);
+            collect_address_inputs(b, inputs);
+            collect_address_inputs(c, inputs);
+        }
+        _ => {}
+    }
+}
+
+/// Collect concrete pointer requirements from known calls. Only variables
+/// without definitions can use these as type evidence, so register reuse
+/// cannot silently change the type of an unrelated value.
+/// Recover integer memory views for the fixed-width legacy packed operations.
+/// Register moves carry untyped bits, so apply the view only where the value
+/// reaches a known integer operation or is stored from one.
+fn annotate_integer_vector_views(outs: &mut [BlockOut]) {
+    fn packed_result(expr: &Ex) -> bool {
+        matches!(expr, Ex::Call(callee, _) if matches!(callee.as_ref(), Ex::Var(name) if matches!(name.as_str(),
+            "__Paddb" | "__Paddw" | "__Paddd" | "__Paddq" | "__Psubb" | "__Psubw" | "__Psubd" | "__Psubq"
+            | "__Pcmpeqb" | "__Pcmpeqw" | "__Pcmpeqd" | "__Pcmpeqq"
+            | "__Pcmpgtb" | "__Pcmpgtw" | "__Pcmpgtd" | "__Pcmpgtq")))
+    }
+    fn view(expr: &mut Ex) {
+        if let Ex::Deref(address, 16) = expr {
+            if matches!(address.as_ref(), Ex::Cast("__m128i *", _)) { return; }
+            let original = std::mem::replace(address, Box::new(Ex::Num(0)));
+            *address = Box::new(Ex::Cast("__m128i *", original));
+        }
+    }
+    fn visit(expr: &mut Ex) {
+        let packed = packed_result(expr);
+        match expr {
+            Ex::Call(callee, args) => {
+                visit(callee);
+                for arg in args {
+                    visit(arg);
+                    if packed { view(arg); }
+                }
+            }
+            Ex::Bin(_, left, right) => { visit(left); visit(right); }
+            Ex::Un(_, inner) | Ex::Cast(_, inner) | Ex::CastOwned(_, inner)
+            | Ex::Deref(inner, _) | Ex::Member(inner, _) => visit(inner),
+            Ex::Tern(cond, yes, no) => { visit(cond); visit(yes); visit(no); }
+            Ex::Aggregate(_, fields) => { for (_, value) in fields { visit(value); } }
+            _ => (),
+        }
+    }
+    for out in outs {
+        for (_, stmt) in &mut out.stmts {
+            match stmt {
+                Stmt::Assign(left, right) => {
+                    let packed = packed_result(right);
+                    visit(left); visit(right);
+                    if packed { view(left); }
+                }
+                Stmt::Expr(expr) => visit(expr),
+                Stmt::Comment(_) => (),
+            }
+        }
+        for expr in out.defs.values_mut() { visit(expr); }
+        match &mut out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond);
+                if let Some(value) = value { visit(value); }
+            }
+            Term::Ret(Some(expr)) | Term::Indirect(expr) | Term::Cond { cond: expr, .. } => visit(expr),
+            _ => (),
+        }
+    }
+}
+
+/// Find incoming values used as addresses of explicitly typed vector loads.
+/// Conflicting views are left unresolved, and ordinary integer casts alone
+/// do not establish pointer types.
+fn vector_address_hints(outs: &[BlockOut]) -> HashMap<String, Option<&'static str>> {
+    fn visit(expr: &Ex, hints: &mut HashMap<String, Option<&'static str>>) {
+        match expr {
+            Ex::Deref(address, size) => {
+                if let Ex::Cast(ty, inner) = address.as_ref() {
+                    let valid = matches!((*ty, *size), ("__m128i *", 16) | ("__m256i *", 32) | ("__m512i *", 64));
+                    if valid {
+                        if let Ex::Var(name) = inner.as_ref() {
+                            hints.entry(name.clone()).and_modify(|previous| {
+                                if *previous != Some(*ty) { *previous = None; }
+                            }).or_insert(Some(*ty));
+                        }
+                    }
+                }
+                visit(address, hints);
+            }
+            Ex::Bin(_, left, right) => { visit(left, hints); visit(right, hints); }
+            Ex::Un(_, inner) | Ex::Cast(_, inner) | Ex::CastOwned(_, inner) | Ex::Member(inner, _) => visit(inner, hints),
+            Ex::Call(callee, args) => { visit(callee, hints); for arg in args { visit(arg, hints); } }
+            Ex::Tern(cond, yes, no) => { visit(cond, hints); visit(yes, hints); visit(no, hints); }
+            Ex::Aggregate(_, fields) => { for (_, value) in fields { visit(value, hints); } }
+            _ => (),
+        }
+    }
+    let mut hints = HashMap::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(left, right) => { visit(left, &mut hints); visit(right, &mut hints); }
+                Stmt::Expr(expr) => visit(expr, &mut hints),
+                Stmt::Comment(_) => (),
+            }
+        }
+        for expr in out.defs.values() { visit(expr, &mut hints); }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                visit(cond, &mut hints);
+                if let Some(v) = value { visit(v, &mut hints); }
+            }
+            Term::Ret(Some(expr)) | Term::Indirect(expr) | Term::Cond { cond: expr, .. } => visit(expr, &mut hints),
+            _ => (),
+        }
+    }
+    hints
+}
+
+fn collect_call_pointer_hints(
+    expr: &Ex,
+    seeds: &HashMap<String, String>,
+    structs: &[crate::types::StructDef],
+    hints: &mut HashMap<String, Option<String>>,
+) {
+    match expr {
+        Ex::Call(callee, args) => {
+            let proto = match callee.as_ref() {
+                Ex::Var(name) => crate::protos::find(name).or_else(||
+                    seeds.get(name).and_then(|ty| function_pointer_proto_with_aliases(ty, structs))),
+                Ex::Cast(ty, _) => function_pointer_proto_with_aliases(ty, structs),
+                Ex::CastOwned(ty, _) => function_pointer_proto_with_aliases(ty, structs),
+                _ => None,
+            };
+            if let Some(proto) = proto {
+                for (arg, (ty, _)) in args.iter().zip(proto.params.iter()) {
+                    let Ex::Var(name) = arg else { continue };
+                    if parameter_index(name).is_none() && reg_by_name(name).is_none() && !is_generated_temp(name) {
+                        continue;
+                    }
+                    let Some(target) = pointer_target_type(ty, structs) else { continue };
+                    if unqualified_type(&target) == "void" { continue; }
+                    let entry = hints.entry(name.clone()).or_insert_with(|| Some(ty.trim().to_string()));
+                    if entry.as_deref() != Some(ty.trim()) { *entry = None; }
+                }
+            }
+            collect_call_pointer_hints(callee, seeds, structs, hints);
+            for arg in args { collect_call_pointer_hints(arg, seeds, structs, hints); }
+        }
+        Ex::Bin(_, a, b) => {
+            collect_call_pointer_hints(a, seeds, structs, hints);
+            collect_call_pointer_hints(b, seeds, structs, hints);
+        }
+        Ex::Un(_, a) | Ex::Cast(_, a) | Ex::CastOwned(_, a) | Ex::Deref(a, _) =>
+            collect_call_pointer_hints(a, seeds, structs, hints),
+        Ex::Tern(a, b, c) => {
+            collect_call_pointer_hints(a, seeds, structs, hints);
+            collect_call_pointer_hints(b, seeds, structs, hints);
+            collect_call_pointer_hints(c, seeds, structs, hints);
+        }
+        _ => {}
+    }
 }
 
 fn infer_render_types_with_seeds(
@@ -6535,7 +18240,31 @@ fn infer_render_types_with_seeds(
     structs: &[crate::types::StructDef],
     abi: ScalarAbi,
 ) -> HashMap<String, String> {
-    let seeds = types.clone();
+    let mut hints = HashMap::new();
+    for out in outs {
+        for (_, stmt) in &out.stmts {
+            match stmt {
+                Stmt::Assign(lhs, rhs) => {
+                    collect_call_pointer_hints(lhs, &types, structs, &mut hints);
+                    collect_call_pointer_hints(rhs, &types, structs, &mut hints);
+                }
+                Stmt::Expr(expr) => collect_call_pointer_hints(expr, &types, structs, &mut hints),
+                Stmt::Comment(_) => {}
+            }
+        }
+        for expr in out.defs.values() {
+            collect_call_pointer_hints(expr, &types, structs, &mut hints);
+        }
+        match &out.term {
+            Term::CondRet { cond, value, .. } => {
+                collect_call_pointer_hints(cond, &types, structs, &mut hints);
+                if let Some(value) = value { collect_call_pointer_hints(value, &types, structs, &mut hints); }
+            }
+            Term::Ret(Some(expr)) | Term::Indirect(expr) | Term::Cond { cond: expr, .. } =>
+                collect_call_pointer_hints(expr, &types, structs, &mut hints),
+            _ => {}
+        }
+    }
     let mut assignments = Vec::new();
     for out in outs {
         for (_, stmt) in &out.stmts {
@@ -6550,6 +18279,13 @@ fn infer_render_types_with_seeds(
             (reg_name(*register), value.clone())
         }));
     }
+    let defined: HashSet<&str> = assignments.iter().map(|(name, _)| name.as_str()).collect();
+    for (name, hint) in hints {
+        if !defined.contains(name.as_str()) {
+            if let Some(ty) = hint { types.entry(name).or_insert(ty); }
+        }
+    }
+    let seeds = types.clone();
     // Each inference round can only advance types along one assignment edge.
     // Bound the fixed point by the number of destination variables rather
     // than the raw instruction count, which can be much larger in generated
@@ -6565,6 +18301,7 @@ fn infer_render_types_with_seeds(
         let mut conflicts = HashSet::<String>::new();
         let mut zero_assignments = HashSet::<String>::new();
         let mut other_unknown_assignments = HashSet::<String>::new();
+        let mut pending = Vec::new();
         for (name, rhs) in &assignments {
             // Parameters with known prototypes keep their declared type even if
             // the body later assigns to them.
@@ -6575,7 +18312,7 @@ fn infer_render_types_with_seeds(
             if let Some(ty) = ty {
                 if let Some(previous) = candidates.get(name).cloned() {
                     if previous != ty {
-                        if let Some(common) = compatible_scalar_type(&previous, &ty, structs) {
+                        if let Some(common) = merge_assignment_type(&previous, &ty, rhs, structs) {
                             candidates.insert(name.clone(), common);
                         } else {
                             conflicts.insert(name.clone());
@@ -6584,7 +18321,38 @@ fn infer_render_types_with_seeds(
                 } else {
                     candidates.insert(name.clone(), ty);
                 }
-            } else if constant_value(rhs) == Some(Ex::Num(0)) {
+            } else {
+                pending.push((name, rhs));
+            }
+        }
+        for (name, rhs) in pending {
+            // A loop-carried integer update can refer to its own destination
+            // before the next inference round. Use an independently established
+            // integer type only for simple operations with integer literals.
+            let self_update = match rhs {
+                Ex::Bin("+" | "-" | "&" | "|" | "^", left, right) => {
+                    matches!(left.as_ref(), Ex::Var(v) if v == name)
+                        && matches!(constant_value(right), Some(Ex::Num(_)))
+                }
+                _ => false,
+            };
+            let candidate = candidates.get(name).or_else(|| seeds.get(name));
+            let integer_class = candidate.and_then(|ty| scalar_class(ty, structs, 0));
+            let fitting_literal = match (constant_value(rhs), integer_class) {
+                (Some(Ex::Num(value)), Some(ScalarClass::Integer { bits, signed })) => {
+                    if signed {
+                        bits >= 64 || (bits > 0 && value >= -(1i64 << (bits - 1)) && value < (1i64 << (bits - 1)))
+                    } else {
+                        value >= 0 && (bits >= 63 || (value as u64) < (1u64 << bits))
+                    }
+                }
+                _ => false,
+            };
+            if !conflicts.contains(name) && (fitting_literal
+                || (self_update && matches!(integer_class, Some(ScalarClass::Integer { .. })))) {
+                continue;
+            }
+            if constant_value(rhs) == Some(Ex::Num(0)) {
                 zero_assignments.insert(name.clone());
             } else {
                 other_unknown_assignments.insert(name.clone());
@@ -6609,16 +18377,747 @@ fn infer_render_types_with_seeds(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_names_do_not_collide_with_generated_variables() {
+        for name in ["v0", "v123", "t21", "a1"] {
+            assert_eq!(super::debug_local_display_name(name), format!("local_{name}"));
+        }
+        for name in ["value", "total", "v", "v12field", "local_v0"] {
+            assert_eq!(super::debug_local_display_name(name), name);
+        }
+    }
+
+    #[test]
+    fn a64_vector_helpers_recover_storage_and_reduction_widths() {
+        for (helper, expected) in [
+            ("__a64_vector_add_4s", Some("uint8x16_t")),
+            ("__a64_vector_eor_8b", Some("uint8x8_t")),
+            ("__a64_vector_fmla_4s_src1_s2", Some("uint8x16_t")),
+            ("__a64_vector_addv_8h", Some("uint16_t")),
+            ("__a64_vector_saddlv_4s", Some("int64_t")),
+            ("__a64_vector_uaddlv_8b", Some("uint16_t")),
+            ("__a64_vector_smaxv_4s", Some("int32_t")),
+            ("__a64_extract_d", Some("uint64_t")),
+            ("__a64_insert_h", Some("uint8x16_t")),
+            ("__a64_vector_add_999s", None),
+            ("__a64_vector_add_bad", None),
+        ] {
+            assert_eq!(super::a64_vector_helper_type(helper), expected, "{helper}");
+        }
+    }
+    #[test]
+    fn storage_joins_preserve_equivalent_narrow_types() {
+        use super::{infer_render_types_with_seeds, merge_conditional_type, BlockOut, ScalarAbi, Stmt, Term, var};
+        let out = BlockOut {
+            stmts: vec![(0, Stmt::Assign(var("joined"), var("a"))),
+                        (1, Stmt::Assign(var("joined"), var("b")))],
+            defs: Default::default(), uses: Default::default(), term: Term::Stop, term_addr: 2,
+        };
+        let seeds = std::collections::HashMap::from([
+            ("a".into(), "uint16_t".into()), ("b".into(), "unsigned short".into()),
+        ]);
+        let types = infer_render_types_with_seeds(&[out], seeds.clone(), &[], ScalarAbi::default_for_helpers());
+        assert_eq!(types.get("joined").map(String::as_str), Some("uint16_t"));
+        assert_eq!(merge_conditional_type(Some("uint16_t".into()), Some("unsigned short".into()),
+            &var("a"), &var("b"), &[]).as_deref(), Some("int32_t"));
+        let returns = |name| BlockOut {
+            stmts: vec![], defs: Default::default(), uses: Default::default(),
+            term: Term::Ret(Some(var(name))), term_addr: 0,
+        };
+        assert_eq!(super::infer_return_type(&[returns("a"), returns("b")], &seeds, &[],
+            ScalarAbi::default_for_helpers()).as_deref(), Some("uint16_t"));
+    }
+
+    #[test]
+    fn callback_slots_require_allocated_frame_outside_outgoing_area() {
+        use super::callback_slot_survives;
+        assert!(callback_slot_survives("var_10", true, -40, Some(-8), Some(0)));
+        assert!(!callback_slot_survives("var_10", true, -40, Some(-8), None));
+        assert!(!callback_slot_survives("var_10", true, -40, Some(-8), Some(32)));
+        assert!(!callback_slot_survives("var_10", true, -16, Some(-8), Some(0)));
+        assert!(callback_slot_survives("var_20", false, -48, None, Some(16)));
+        assert!(!callback_slot_survives("var_20", false, -48, None, Some(24)));
+        assert!(!callback_slot_survives("var_0", false, -48, None, Some(0)));
+    }
+
+    #[test]
+    fn masking_boolean_results_discards_only_known_zero_bits() {
+        use super::{bin, bits_may_contribute, Ex};
+        let comparison = bin("!=", Ex::Var("x".into()), Ex::Num(0));
+        assert!(!bits_may_contribute(&comparison, 0xff00));
+        assert!(bits_may_contribute(&comparison, 1));
+        assert_eq!(bin("&", comparison.clone(), Ex::Num(0xff)), comparison);
+        let call = Ex::Call(Box::new(Ex::Var("f".into())), vec![]);
+        let effectful = bin("!=", call, Ex::Num(0));
+        assert!(matches!(bin("&", effectful, Ex::Num(0xff00)), Ex::Bin(..)));
+    }
+
+    #[test]
+    fn untyped_self_comparisons_preserve_nan_checks() {
+        use super::{bin, Ex};
+        let value = Ex::Var("x".into());
+        for op in ["==", "!=", "<=", ">=", "-"] {
+            assert!(matches!(bin(op, value.clone(), value.clone()), Ex::Bin(..)), "{op}");
+        }
+    }
+
+    #[test]
+    fn constant_folding_respects_integer_cast_widths_and_effectful_conditions() {
+        use super::{constant_value, tern, Ex};
+        let cast = |ty, value| Ex::Cast(ty, Box::new(Ex::Num(value)));
+        assert_eq!(constant_value(&cast("uint8_t", 256)), Some(Ex::Num(0)));
+        assert_eq!(constant_value(&cast("int8_t", 255)), Some(Ex::Num(-1)));
+        assert_eq!(constant_value(&cast("uint32_t", -1)), Some(Ex::Num(0xffff_ffff)));
+        assert_eq!(constant_value(&cast("uint64_t", -1)), None);
+        assert_eq!(constant_value(&cast("void *", 42)), None);
+        let condition = Ex::Call(Box::new(Ex::Var("check".into())), vec![]);
+        assert!(matches!(tern(condition, Ex::Num(1), Ex::Num(1)), Ex::Tern(..)));
+    }
+
+    #[test]
+    fn nested_member_and_aggregate_evaluations_preserve_effects() {
+        let call = Ex::Call(Box::new(var("make_record")), vec![]);
+        let member = Ex::Member(Box::new(call.clone()), "flag".into());
+        let aggregate = Ex::Aggregate("Record".into(), vec![("field".into(), member.clone())]);
+        let load = Ex::Member(Box::new(Ex::Deref(Box::new(var("p")), 8)), "flag".into());
+        for expression in [member.clone(), aggregate, load] {
+            assert!(!side_effect_free(&expression));
+            assert!(observable_eval(&expression));
+            assert!(matches!(tern(expression, Ex::Num(7), Ex::Num(7)), Ex::Tern(..)));
+        }
+        assert!(side_effect_free(&Ex::Member(Box::new(var("record")), "flag".into())));
+        assert!(side_effect_free(&Ex::Aggregate("Record".into(), vec![("field".into(), var("x"))])));
+    }
+
+    #[test]
+    fn folding_preserves_observable_operands() {
+        use super::{bin, Ex};
+        let call = Ex::Call(Box::new(Ex::Var("f".into())), vec![]);
+        let load = Ex::Deref(Box::new(Ex::Var("p".into())), 4);
+        for value in [call, load] {
+            for (op, constant) in [("*", 0), ("&", 0), ("|", -1), ("%", 1), ("&&", 0), ("||", 1)] {
+                assert!(matches!(bin(op, value.clone(), Ex::Num(constant)), Ex::Bin(..)), "{op}");
+            }
+            for op in ["^", "-", "&", "|"] {
+                assert!(matches!(bin(op, value.clone(), value.clone()), Ex::Bin(..)), "{op}");
+            }
+        }
+        assert_eq!(bin("*", Ex::Var("x".into()), Ex::Num(0)), Ex::Num(0));
+    }
+
+    #[test]
+    fn dead_evaluations_preserve_memory_calls_and_division() {
+        use super::{BlockOut, Ex, Stmt, Term};
+        let var = || Ex::Var("value".into());
+        let mut blocks = [BlockOut {
+            stmts: vec![
+                (0, Stmt::Expr(Ex::Bin("+", Box::new(var()), Box::new(Ex::Num(1))))),
+                (1, Stmt::Expr(Ex::Deref(Box::new(var()), 4))),
+                (2, Stmt::Expr(Ex::Call(Box::new(var()), vec![]))),
+                (3, Stmt::Expr(Ex::Bin("/", Box::new(var()), Box::new(Ex::Num(2))))),
+                (4, Stmt::Expr(Ex::Raw("unknown".into()))),
+            ],
+            defs: Default::default(), uses: Default::default(), term: Term::Stop, term_addr: 0,
+        }];
+        super::remove_cfg_dead_temps(&mut blocks, &[vec![]], &[vec![]]);
+        assert_eq!(blocks[0].stmts.iter().map(|(address, _)| *address).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn readonly_pointee_allows_comparisons_but_checks_condition_calls() {
+        use super::{BlockOut, Ex, Stmt, Term};
+        let condition = |left| Ex::Bin("!=", Box::new(left), Box::new(Ex::Num(0)));
+        let mut out = BlockOut {
+            stmts: vec![(0, Stmt::Expr(Ex::Deref(Box::new(var("a1")), 4)))],
+            defs: Default::default(), uses: Default::default(),
+            term: Term::Cond { cond: condition(var("a1")), taken: 1, fall: 2 }, term_addr: 0,
+        };
+        assert!(super::readonly_argument_pointees(std::slice::from_ref(&out), &HashMap::new()).contains("a1"));
+        out.term = Term::Cond {
+            cond: condition(Ex::Call(Box::new(var("unknown")), vec![var("a1")])), taken: 1, fall: 2,
+        };
+        assert!(!super::readonly_argument_pointees(&[out], &HashMap::new()).contains("a1"));
+    }
+
+    #[test]
+    fn readonly_pointee_follows_proven_indexed_addresses_without_hiding_escape() {
+        use super::{BlockOut, Ex, Stmt, Term};
+        let destination = super::reg_name(0);
+        let indexed = |index: Ex| Ex::Bin("+", Box::new(var("a1")), Box::new(index));
+        let mut blocks = [
+            BlockOut {
+                stmts: vec![], defs: [(0, indexed(Ex::Bin("*", Box::new(var("a2")), Box::new(Ex::Num(4)))))].into_iter().collect(),
+                uses: Default::default(), term: Term::Stop, term_addr: 0,
+            },
+            BlockOut {
+                stmts: vec![(1, Stmt::Expr(Ex::Deref(Box::new(var(&destination)), 4)))],
+                defs: Default::default(), uses: Default::default(), term: Term::Ret(None), term_addr: 1,
+            },
+        ];
+        let aliases = HashMap::from([(destination.clone(), "a1".to_string())]);
+        assert!(super::readonly_argument_pointees(&blocks, &aliases).contains("a1"));
+        blocks[0].defs.insert(0, indexed(Ex::Call(Box::new(var("unknown")), vec![var("a1")])));
+        assert!(!super::readonly_argument_pointees(&blocks, &aliases).contains("a1"));
+        blocks[0].defs.insert(0, indexed(Ex::Num(4)));
+        blocks[1].stmts.push((2, Stmt::Assign(Ex::Deref(Box::new(var(&destination)), 4), Ex::Num(1))));
+        assert!(!super::readonly_argument_pointees(&blocks, &aliases).contains("a1"));
+    }
+
+    #[test]
+    fn readonly_pointee_rejects_calls_in_register_definitions() {
+        use super::{BlockOut, Ex, Stmt, Term};
+        let pointer = || Ex::Var("a1".into());
+        let mut out = BlockOut {
+            stmts: vec![(0, Stmt::Expr(Ex::Deref(Box::new(pointer()), 4)))],
+            defs: Default::default(), uses: Default::default(), term: Term::Ret(None), term_addr: 0,
+        };
+        assert!(super::readonly_argument_pointees(std::slice::from_ref(&out), &HashMap::new()).contains("a1"));
+        out.defs.insert(0, Ex::Bin("+", Box::new(Ex::Num(1)), Box::new(
+            Ex::Call(Box::new(Ex::Var("unknown".into())), vec![pointer()])
+        )));
+        assert!(!super::readonly_argument_pointees(&[out], &HashMap::new()).contains("a1"));
+    }
+
+    #[test]
+    fn readonly_pointee_distinguishes_reused_registers_from_escapes() {
+        use super::{BlockOut, Ex, Stmt, Term};
+        let alias = super::reg_name(0);
+        let aliases = HashMap::from([(alias.clone(), "a1".into())]);
+        let mut blocks = [
+            BlockOut { stmts: vec![(0, Stmt::Expr(Ex::Deref(Box::new(var("a1")), 4)))],
+                defs: Default::default(), uses: Default::default(), term: Term::Stop, term_addr: 0 },
+            BlockOut { stmts: vec![], defs: Default::default(), uses: Default::default(),
+                term: Term::Ret(Some(var(&alias))), term_addr: 1 },
+        ];
+        let mut origins = vec![HashMap::new(), HashMap::from([(alias.clone(), "@unknown".into())])];
+        assert!(super::readonly_argument_pointees_by_block(&blocks, &aliases, Some(&origins)).contains("a1"));
+        origins[1].insert(alias.clone(), "a1".into());
+        blocks[1].term = Term::Ret(Some(Ex::Call(Box::new(var("unknown")), vec![var(&alias)])));
+        assert!(!super::readonly_argument_pointees_by_block(&blocks, &aliases, Some(&origins)).contains("a1"));
+    }
+
+    #[test]
+    fn pointee_signedness_requires_consistent_width_matched_evidence() {
+        use super::{BlockOut, Ex, Stmt, Term};
+        let load = |name: &str, width| Ex::Deref(Box::new(Ex::Var(name.into())), width);
+        let out = BlockOut {
+            stmts: vec![
+                (0, Stmt::Expr(Ex::Cast("uint32_t", Box::new(load("a", 4))))),
+                (1, Stmt::Expr(Ex::Cast("uint32_t", Box::new(load("b", 4))))),
+                (2, Stmt::Expr(Ex::Cast("int32_t", Box::new(load("b", 4))))),
+                (3, Stmt::Expr(Ex::Cast("uint32_t", Box::new(load("c", 8))))),
+                (4, Stmt::Expr(Ex::Bin("!=", Box::new(Ex::Cast("uint32_t", Box::new(load("d", 4)))), Box::new(Ex::Num(0))))),
+                (5, Stmt::Expr(Ex::Bin("<", Box::new(Ex::Cast("uint32_t", Box::new(load("e", 4)))), Box::new(Ex::Num(7))))),
+                (6, Stmt::Expr(Ex::Bin("<", Box::new(Ex::Cast("uint32_t", Box::new(load("f", 4)))), Box::new(Ex::Num(1))))),
+                (7, Stmt::Expr(Ex::Bin("<=", Box::new(Ex::Num(1)), Box::new(Ex::Cast("uint32_t", Box::new(load("g", 4))))))),
+            ],
+            defs: Default::default(), uses: Default::default(), term: Term::Ret(None), term_addr: 0,
+        };
+        let origins = vec![HashMap::from([
+            ("a".to_string(), "a1".to_string()),
+            ("e".to_string(), "@unknown".to_string()),
+        ])];
+        let evidence = super::unsigned_wide_pointees(std::slice::from_ref(&out), &[], Some(&origins));
+        assert_eq!(evidence, std::collections::HashSet::from(["a1".to_string()]));
+        let evidence = super::unsigned_wide_pointees(&[out], &[], None);
+        assert_eq!(evidence, std::collections::HashSet::from(["a".to_string(), "e".to_string()]));
+    }
+
+    #[test]
+    fn signed_narrow_loads_follow_only_identical_incoming_definitions() {
+        use super::{BlockOut, Ex, Term, RAX, reg_name, var};
+        use crate::analysis::{Block, EdgeKind};
+        let block = |start, targets: Vec<u64>| Block {
+            start, end: start + 1, insns: vec![],
+            succs: targets.into_iter().map(|target| (target, EdgeKind::Always)).collect(),
+        };
+        let blocks = vec![block(0, vec![1, 2]), block(1, vec![3]),
+            block(2, vec![3]), block(3, vec![])];
+        let empty = || BlockOut { stmts: vec![], defs: Default::default(), uses: Default::default(),
+            term: Term::Stop, term_addr: 0 };
+        let load = |name| Ex::Deref(Box::new(var(name)), 1);
+        let mut outs = vec![empty(), empty(), empty(), empty()];
+        outs[1].defs.insert(RAX, load("a1"));
+        outs[2].defs.insert(RAX, load("a1"));
+        outs[3].term = Term::Ret(Some(Ex::Cast("int8_t", Box::new(var(&reg_name(RAX))))));
+        assert!(super::signed_narrow_pointees(&outs, &blocks, None).contains("a1"));
+        let mut origins = vec![HashMap::new(); outs.len()];
+        origins[3].insert("a1".into(), "a2".into());
+        assert!(super::signed_narrow_pointees(&outs, &blocks, Some(&origins)).contains("a2"));
+        origins[3].insert("a1".into(), "@unknown".into());
+        assert!(super::signed_narrow_pointees(&outs, &blocks, Some(&origins)).is_empty());
+        outs[2].defs.insert(RAX, load("a2"));
+        assert!(super::signed_narrow_pointees(&outs, &blocks, None).is_empty());
+        outs[2].defs.insert(RAX, Ex::Num(0));
+        assert!(super::signed_narrow_pointees(&outs, &blocks, None).is_empty());
+    }
+
+    #[test]
+    fn variable_names_are_scoped_and_do_not_rewrite_literals() {
+        let mut d = super::Decompiled {
+            opaque_operations: BTreeMap::new(),
+            lines: vec![super::DLine { text: "a1 + value + obj.a1 + \"a1\" // a1".into(), addr: 0, indent: 0, pc_addr: None }],
+            return_type: None,
+            parameter_types: vec![],
+            inferred_records: vec![],
+            inferred_dependencies: vec![],
+            variables: vec![],
+        };
+        let names = std::collections::HashMap::from([
+            ("1000:a1".into(), "value".into()),
+            ("1000:value".into(), "result".into()),
+            ("2000:a1".into(), "other".into()),
+        ]);
+        super::apply_variable_names(&mut d, 0x1000, &names);
+        assert_eq!(d.lines[0].text, "value + result + obj.a1 + \"a1\" // a1");
+    }
+
+    #[test]
+    fn win64_record_size_classification() {
+        for size in 0..=32 {
+            assert_eq!(super::win64_indirect_record(size), size != 0 && ![1, 2, 4, 8].contains(&size));
+        }
+    }
+
+    #[test]
+    fn x64_scalar_argument_locations_follow_each_abi() {
+        let proto = crate::protos::Proto {
+            name: "mixed".into(), ret: "double".into(),
+            params: ["int", "double", "float", "int"].into_iter().map(|ty| (ty.into(), String::new())).collect(),
+            variadic: false, noreturn: false,
+        };
+        assert_eq!(super::x64_scalar_arguments(crate::detect::CallConv::SysV64, &proto), Some(vec![super::X64Argument::Register(7), super::X64Argument::Register(16), super::X64Argument::Register(17), super::X64Argument::Register(6)]));
+        assert_eq!(super::x64_scalar_arguments(crate::detect::CallConv::Win64, &proto), Some(vec![super::X64Argument::Register(1), super::X64Argument::Register(17), super::X64Argument::Register(18), super::X64Argument::Register(9)]));
+        let mut variadic = proto;
+        variadic.variadic = true;
+        assert!(super::x64_scalar_arguments(crate::detect::CallConv::SysV64, &variadic).is_none());
+    }
+
+    #[test]
+    fn x64_scalar_stack_offsets_follow_abi() {
+        use super::X64Argument::{Register, Stack};
+        let proto = crate::protos::Proto {
+            name: "stack".into(), ret: "double".into(),
+            params: ["int", "double", "int", "float", "int", "double", "int", "int", "int", "int"]
+                .into_iter().map(|ty| (ty.into(), String::new())).collect(),
+            variadic: false, noreturn: false,
+        };
+        assert_eq!(super::x64_scalar_arguments(crate::detect::CallConv::Win64, &proto),
+            Some(vec![Register(1), Register(17), Register(8), Register(19),
+                Stack(40), Stack(48), Stack(56), Stack(64), Stack(72), Stack(80)]));
+        assert_eq!(super::x64_scalar_arguments(crate::detect::CallConv::SysV64, &proto),
+            Some(vec![Register(7), Register(16), Register(6), Register(17), Register(2),
+                Register(18), Register(1), Register(8), Register(9), Stack(8)]));
+    }
+
+    #[test]
+    fn direct_pointee_evidence_rejects_mixed_widths_and_offsets() {
+        let load = |name, size| Ex::Deref(Box::new(var(name)), size);
+        let out = BlockOut {
+            stmts: vec![
+                (0, Stmt::Expr(load("a1", 4))),
+                (1, Stmt::Expr(load("a2", 4))),
+                (2, Stmt::Expr(load("a2", 1))),
+                (3, Stmt::Expr(load("a3", 4))),
+                (4, Stmt::Expr(Ex::Deref(Box::new(bin("+", var("a3"), Ex::Num(4))), 4))),
+            ],
+            defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Stop, term_addr: 5,
+        };
+        let widths = direct_argument_pointee_widths(&[out]);
+        assert_eq!(widths.get("a1"), Some(&Some(4)));
+        assert_eq!(widths.get("a2"), Some(&None));
+        assert_eq!(widths.get("a3"), Some(&None));
+    }
+    #[test]
+    fn direct_pointee_evidence_follows_only_unique_spills() {
+        let out = BlockOut {
+            stmts: vec![
+                (0, Stmt::Assign(var("var_8"), var("a1"))),
+                (1, Stmt::Assign(var("var_10"), var("a2"))),
+                (2, Stmt::Assign(var("var_10"), var("a3"))),
+            ],
+            defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(Ex::Bin("+",
+                Box::new(Ex::Deref(Box::new(var("var_8")), 4)),
+                Box::new(Ex::Deref(Box::new(var("var_10")), 2))))), term_addr: 3,
+        };
+        let widths = direct_argument_pointee_widths(&[out]);
+        assert_eq!(widths.get("a1"), Some(&Some(4)));
+        assert!(!widths.contains_key("a2"));
+        assert!(!widths.contains_key("a3"));
+    }
+    #[test]
+    fn indexed_pointee_evidence_requires_matching_stride() {
+        let indexed = |base, stride| Ex::Deref(Box::new(bin("+", var(base),
+            bin("*", var("index"), Ex::Num(stride)))), 4);
+        let out = BlockOut {
+            stmts: vec![
+                (0, Stmt::Expr(indexed("a1", 4))),
+                (1, Stmt::Expr(indexed("a2", 8))),
+                (2, Stmt::Expr(Ex::Deref(Box::new(bin("+",
+                    bin("*", var("index"), Ex::Num(4)), var("a3"))), 4))),
+                (3, Stmt::Expr(Ex::Deref(Box::new(bin("+",
+                    bin("<<", var("index"), Ex::Num(3)), var("a4"))), 4))),
+            ],
+            defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Stop, term_addr: 4,
+        };
+        let widths = direct_argument_pointee_widths(&[out]);
+        assert_eq!(widths.get("a1"), Some(&Some(4)));
+        assert_eq!(widths.get("a2"), Some(&None));
+        assert_eq!(widths.get("a3"), Some(&Some(4)));
+        assert_eq!(widths.get("a4"), Some(&None));
+    }
+    #[test]
+    fn subtraction_zero_flag_compares_width_truncated_operands() {
+        let flags = Flags::IntegerSub { left: var("counter"), right: Ex::Num(1), width: 8 };
+        let expected = Ex::Bin("!=", Box::new(Ex::Cast("uint64_t", Box::new(var("counter")))),
+            Box::new(Ex::Cast("uint64_t", Box::new(Ex::Num(1)))));
+        assert_eq!(cc_expr(ConditionCode::ne, &flags), expected);
+    }
+    #[test]
+    fn adjacent_copy_preserves_stack_stores() {
+        let mut block = BlockOut {
+            stmts: vec![(0, Stmt::Assign(var("var_8"), var("a2")))],
+            defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(var("var_8"))), term_addr: 1,
+        };
+        propagate_adjacent_copy(&mut block, false);
+        assert_eq!(block.stmts.len(), 1);
+        assert!(matches!(block.term, Term::Ret(Some(ref e)) if *e == var("var_8")));
+    }
+    #[test]
+    fn address_evidence_follows_only_unique_entry_spills() {
+        let block = |stmts| BlockOut { stmts, defs: BTreeMap::new(),
+            uses: BTreeSet::new(), term: Term::Stop, term_addr: 0 };
+        let assign = |dst, src| (0, Stmt::Assign(var(dst), var(src)));
+        let outs = vec![
+            block(vec![assign("var_8", "a1"), assign("var_10", "a2")]),
+            block(vec![assign("var_10", "a3")]),
+        ];
+        let mut addresses = HashSet::from(["var_8".into(), "var_10".into()]);
+        propagate_address_spills(&outs, &mut addresses);
+        assert!(addresses.contains("a1"));
+        assert!(!addresses.contains("a2"));
+        assert!(!addresses.contains("a3"));
+    }
+    #[test]
+    fn narrow_return_provenance_requires_all_incoming_paths() {
+        use crate::analysis::{Block, EdgeKind};
+        let block = |start, targets: Vec<u64>| Block {
+            start, end: start + 1, insns: vec![],
+            succs: targets.into_iter().map(|t| (t, EdgeKind::Always)).collect(),
+        };
+        let blocks = vec![block(0, vec![1, 2]), block(1, vec![3]),
+            block(2, vec![3]), block(3, vec![])];
+        let out = |term| BlockOut { stmts: vec![], defs: BTreeMap::new(),
+            uses: BTreeSet::new(), term, term_addr: 0 };
+        let mut outs = vec![out(Term::Stop), out(Term::Stop), out(Term::Stop),
+            out(Term::Ret(Some(Ex::Var(reg_name(8)))))];
+        outs[1].defs.insert(8, Ex::Num(1));
+        outs[2].defs.insert(8, Ex::Num(2));
+        let mut local = HashMap::from([
+            (1, (BTreeSet::from([8]), false)),
+            (2, (BTreeSet::from([8]), false)),
+        ]);
+        assert!(a64_return_zero_extended(&blocks, &outs, &local));
+        local.remove(&2);
+        assert!(!a64_return_zero_extended(&blocks, &outs, &local));
+    }
+    #[test]
+    fn integer_comparisons_use_instruction_width_and_condition_signedness() {
+        let flags = Flags::IntegerCmp { left: var("x"), right: Ex::Num(0), width: 4 };
+        let expected = |op, ty| Ex::Bin(op,
+            Box::new(Ex::Cast(ty, Box::new(var("x")))),
+            Box::new(Ex::Cast(ty, Box::new(Ex::Num(0)))));
+        assert_eq!(cc_expr(ConditionCode::g, &flags), expected(">", "int32_t"));
+        assert_eq!(cc_expr(ConditionCode::a, &flags), expected(">", "uint32_t"));
+    }
+    #[test]
+    fn conditional_pointers_merge_equivalent_integer_spellings() {
+        let a = var("a");
+        let b = var("b");
+        for (left, right) in [
+            ("int *", "const int32_t *"),
+            ("const int32_t *", "int *"),
+        ] {
+            assert_eq!(merge_conditional_type(Some(left.into()), Some(right.into()), &a, &b, &[]).as_deref(),
+                Some("const int32_t *"));
+        }
+        assert!(merge_conditional_type(Some("int *".into()), Some("uint32_t *".into()), &a, &b, &[]).is_none());
+        assert!(merge_conditional_type(Some("int **".into()), Some("int32_t **".into()), &a, &b, &[]).is_none());
+        assert!(merge_conditional_type(Some("long long *".into()), Some("int64_t *".into()), &a, &b, &[]).is_none());
+    }
+
+    #[test]
+    fn pointer_difference_recognizes_equivalent_integer_typedefs() {
+        let alias = crate::types::parse_c("typedef int Count;", 8, &[]).unwrap();
+        let defs = [alias];
+        let difference = |left: &str, right: &str| binary_result_type(
+            "-", Some(left.into()), Some(right.into()), &var("a"), &var("b"), &defs,
+        );
+        assert_eq!(difference("const Count *", "int32_t *").as_deref(), Some("ptrdiff_t"));
+        assert_eq!(difference("int32_t *", "int *").as_deref(), Some("ptrdiff_t"));
+        assert!(difference("int *", "uint32_t *").is_none());
+        assert!(difference("void *", "void *").is_none());
+        assert!(difference("long long *", "int64_t *").is_none());
+    }
+
+    #[test]
+    fn narrow_integer_operands_promote_before_usual_conversions() {
+        for (left, right, expected) in [
+            ("uint8_t", "uint8_t", "int32_t"),
+            ("uint16_t", "int16_t", "int32_t"),
+            ("uint16_t", "int32_t", "int32_t"),
+            ("uint16_t", "uint32_t", "uint32_t"),
+            ("uint32_t", "int64_t", "int64_t"),
+            ("uint64_t", "int64_t", "uint64_t"),
+        ] {
+            assert_eq!(common_scalar_type(left, right, &[]).as_deref(), Some(expected));
+            assert_eq!(common_scalar_type(right, left, &[]).as_deref(), Some(expected));
+        }
+        assert_eq!(
+            merge_conditional_type(Some("uint16_t".into()), Some("uint16_t".into()),
+                &var("a"), &var("b"), &[]).as_deref(),
+            Some("int32_t")
+        );
+    }
+
+    #[test]
+    fn integer_literals_participate_in_arithmetic_and_conditional_conversions() {
+        let value = var("value");
+        for (number, expected) in [
+            (7, "int32_t"), (0x8000_0000, "uint32_t"),
+            (0x1_0000_0000, "int64_t"), (-12, "int32_t"), (-0x10000, "uint64_t"),
+        ] {
+            let literal = Ex::Num(number);
+            assert_eq!(rendered_integer_literal_type(number), expected);
+            assert_eq!(binary_result_type("+", Some("int32_t".into()), None,
+                &value, &literal, &[]).as_deref(), Some(expected));
+            assert_eq!(binary_result_type("|", None, Some("int32_t".into()),
+                &literal, &value, &[]).as_deref(), Some(expected));
+            assert_eq!(merge_conditional_type(Some("int32_t".into()), None,
+                &value, &literal, &[]).as_deref(), Some(expected));
+        }
+        assert_eq!(merge_conditional_type(Some("float".into()), None,
+            &value, &Ex::Num(2), &[]).as_deref(), Some("float"));
+        assert_eq!(merge_conditional_type(None, None, &Ex::Num(1),
+            &Ex::Num(0x1_0000_0000), &[]).as_deref(), Some("int64_t"));
+    }
+
+    #[test]
+    fn return_load_width_does_not_imply_unsigned_source_type() {
+        let load = |address| Ex::Deref(Box::new(var(address)), 4);
+        let out = |address| BlockOut {
+            stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(load(address))), term_addr: 0,
+        };
+        let types = HashMap::from([
+            ("p".to_string(), "void *".to_string()),
+            ("q".to_string(), "uint32_t *".to_string()),
+        ]);
+        let abi = ScalarAbi::default_for_helpers();
+        assert_eq!(infer_return_type(&[out("p")], &types, &[], abi).as_deref(), Some("int32_t"));
+        assert_eq!(infer_return_type(&[out("q")], &types, &[], abi).as_deref(), Some("uint32_t"));
+    }
+    #[test]
+    fn x86_right_shift_preserves_width_and_masks_count() {
+        let value = super::var("value");
+        let count = super::var("count");
+        let logical = super::x86_right_shift(value.clone(), count.clone(), 8, false);
+        assert_eq!(logical, super::bin(">>",
+            super::Ex::Cast("uint64_t", Box::new(value.clone())),
+            super::bin("&", count.clone(), super::Ex::Num(63))));
+        let arithmetic = super::x86_right_shift(value.clone(), count.clone(), 1, true);
+        assert_eq!(arithmetic, super::bin(">>",
+            super::Ex::Cast("int8_t", Box::new(value)),
+            super::bin("&", count, super::Ex::Num(31))));
+    }
     use super::*;
     use crate::analysis::{analyze, Settings};
     use crate::loader::{raw_binary, Arch, RawSpec};
+
+    #[test]
+    fn atomic_value_types_preserve_scalar_and_pointer_targets() {
+        assert!(super::scalar_class("_Atomic(unsigned int)", &[], 0)
+            == super::scalar_class("unsigned int", &[], 0));
+        assert_eq!(super::pointer_target_type("_Atomic(int *)", &[]).as_deref(), Some("int"));
+        assert!(!super::arithmetic_scalar_type("_Atomic(int *)", &[], 0));
+        assert!(super::arithmetic_scalar_type("_Atomic(int)", &[], 0));
+    }
+
+    #[test]
+    fn signed_multiply_reduction_does_not_infer_unsigned_from_shift_cast() {
+        let shifted = Ex::Bin("<<", Box::new(Ex::Cast("uint32_t", Box::new(var("x")))), Box::new(Ex::Num(1)));
+        let value = Ex::Bin("+", Box::new(
+            Ex::Bin("+", Box::new(var("x")), Box::new(shifted.clone()))), Box::new(Ex::Num(5)));
+        let out = BlockOut { stmts: vec![], defs: Default::default(), uses: Default::default(),
+            term: Term::Ret(Some(value)), term_addr: 0 };
+        let signed = HashMap::from([("x".into(), "int32_t".into())]);
+        let unsigned = HashMap::from([("x".into(), "uint32_t".into())]);
+        assert!(signed_i32_arithmetic_returns(std::slice::from_ref(&out), &signed));
+        assert!(!signed_i32_arithmetic_returns(&[out], &unsigned));
+    }
+
+    #[test]
+    fn a64_entry_return_requires_every_path_to_preserve_x0() {
+        use crate::analysis::{Block, EdgeKind};
+        let bin = raw_binary(&RawSpec {
+            path: "identity".into(), name: "identity".into(), arch: Arch::Arm64, big: false,
+            segs: vec![(0x1000, vec![0x00, 0x00, 0x00, 0x94])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let block = |start, targets: Vec<u64>| Block {
+            start, end: start + 4, insns: vec![],
+            succs: targets.into_iter().map(|target| (target, EdgeKind::Always)).collect(),
+        };
+        let mut blocks = vec![block(0x1000, vec![0x1010, 0x1020, 0x1040]),
+            block(0x1010, vec![0x1030]), block(0x1020, vec![0x1030]),
+            block(0x1030, vec![]), block(0x1040, vec![])];
+        let make_outs = || (0..5).map(|i| BlockOut {
+            stmts: vec![], defs: Default::default(), uses: Default::default(),
+            term: match i { 3 => Term::Ret(None), 4 => Term::Ret(Some(Ex::Num(1))), _ => Term::Stop },
+            term_addr: 0,
+        }).collect::<Vec<_>>();
+        let mut clean = make_outs();
+        recover_a64_entry_returns(&bin, &blocks, &mut clean);
+        assert!(matches!(&clean[3].term, Term::Ret(Some(Ex::Var(name))) if name == "x0"));
+        let mut modified = make_outs();
+        modified[1].defs.insert(0, Ex::Num(42));
+        recover_a64_entry_returns(&bin, &blocks, &mut modified);
+        assert!(matches!(modified[3].term, Term::Ret(None)));
+        let mut called = make_outs();
+        blocks[2].insns.push(0x1000);
+        recover_a64_entry_returns(&bin, &blocks, &mut called);
+        assert!(matches!(called[3].term, Term::Ret(None)));
+    }
     use std::sync::{atomic::AtomicU32, Arc};
+
+    #[test]
+    fn signed_arithmetic_return_ignores_register_zero_extension() {
+        let out = |value| BlockOut {
+            stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(value)), term_addr: 0,
+        };
+        let types = HashMap::from([("a".into(), "int32_t".into()), ("b".into(), "int32_t".into()),
+            ("u".into(), "uint32_t".into())]);
+        let sum = |right| Ex::Bin("+", Box::new(var("a")), Box::new(right));
+        assert!(signed_i32_arithmetic_returns(&[out(sum(Ex::Cast("uint32_t", Box::new(var("b")))))], &types));
+        assert!(!signed_i32_arithmetic_returns(&[out(sum(var("u")))], &types));
+    }
+
+    #[test]
+    fn merges_compatible_forwarded_record_fields() {
+        let full = crate::types::parse_c("struct Example { uint16_t a; uint32_t b; double c; };", 8, &[]).unwrap();
+        let mut local = full.clone();
+        local.name = "lens_record_local".into();
+        local.fields.truncate(2);
+        local.size = 8;
+        local.alignment = 4;
+        let mut callee = full.clone();
+        callee.fields.retain(|field| field.off == 8);
+        let merged = super::merge_inferred_layouts(&local, &callee).unwrap();
+        assert_eq!(merged.name, local.name);
+        assert_eq!(merged.fields.len(), 3);
+        assert_eq!(merged.size, 16);
+        callee.fields[0].off = 4;
+        assert!(super::merge_inferred_layouts(&local, &callee).is_none());
+    }
+
+    #[test]
+    fn callee_parameter_hints_follow_direct_forwarding() {
+        let call = Ex::Call(Box::new(var("callee")), vec![var("arg")]);
+        let out = BlockOut { stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(call)), term_addr: 0 };
+        let summaries = HashMap::from([(function_parameter_summary_key("callee", 0), "uint32_t".into())]);
+        assert_eq!(callee_summary_arguments(std::slice::from_ref(&out), &summaries, &[]).get("arg").map(String::as_str), Some("uint32_t"));
+        let summaries = HashMap::from([(function_parameter_summary_key("callee", 0), "const double *".into())]);
+        assert_eq!(callee_summary_arguments(&[out], &summaries, &[]).get("arg").map(String::as_str), Some("const double *"));
+        assert!(super::summary_scalar_pointer("const uint32_t *"));
+        assert!(!super::summary_scalar_pointer("struct Foo *"));
+        assert!(!super::summary_scalar_pointer("uint32_t **"));
+    }
+
+    #[test]
+    fn logical_shift_hints_follow_unique_spills_and_reject_mixed_shifts() {
+        let shift = |name: &str, ty| Ex::Bin(">>",
+            Box::new(Ex::Cast(ty, Box::new(var(name)))), Box::new(Ex::Num(3)));
+        let out = |stmts, term| BlockOut {
+            stmts, term, defs: BTreeMap::new(), uses: BTreeSet::new(), term_addr: 0,
+        };
+        let spill = out(vec![(0, Stmt::Assign(var("var_8"), var("arg")))], Term::Fall(1));
+        let logical = out(vec![], Term::Ret(Some(shift("var_8", "uint32_t"))));
+        assert_eq!(unsigned_scalar_inputs(&[spill, logical]).get("arg"), Some(&4));
+        let mixed = out(vec![(0, Stmt::Expr(shift("arg", "int32_t")))],
+            Term::Ret(Some(shift("arg", "uint32_t"))));
+        assert!(unsigned_scalar_inputs(&[mixed]).is_empty());
+    }
+
+    #[test]
+    fn ordered_literal_comparisons_supply_scalar_evidence() {
+        let cmp = |name: &str, ty, literal| Ex::Bin("<",
+            Box::new(Ex::Cast(ty, Box::new(var(name)))), Box::new(Ex::Num(literal)));
+        let out = BlockOut { stmts: vec![
+            (0, Stmt::Expr(cmp("unsigned", "uint32_t", 100))),
+            (1, Stmt::Expr(cmp("signed", "int32_t", 100))),
+            (2, Stmt::Expr(cmp("zero", "uint32_t", 0))),
+            (3, Stmt::Expr(cmp("one", "uint32_t", 1))),
+        ], defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Stop, term_addr: 0 };
+        assert_eq!(unsigned_scalar_inputs(&[out]), HashMap::from([("unsigned".into(), 4)]));
+    }
+
+    #[test]
+    fn unsigned_cast_arithmetic_formats_matching_integer_widths() {
+        let types = HashMap::from([("x".into(), "int64_t".into()),
+            ("small".into(), "int32_t".into()), ("f".into(), "double".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(),
+            big_endian: false, rename: &rename, types: &types, structs: &[] };
+        let cast = |name| Ex::Cast("uint64_t", Box::new(Ex::Bin("-",
+            Box::new(var(name)), Box::new(Ex::Num(8)))));
+        assert!(fmt.at(&cast("x"), 99).contains("(uint64_t)x"));
+        assert!(!fmt.at(&cast("small"), 99).contains("(uint64_t)small"));
+        assert!(!fmt.at(&cast("f"), 99).contains("(uint64_t)f"));
+    }
+
+    #[test]
+    fn widened_unsigned_products_supply_scalar_evidence() {
+        let operand = |name: &str| Ex::Cast("unsigned __int128", Box::new(
+            Ex::Cast("uint64_t", Box::new(var(name)))));
+        let product = Ex::Bin("*", Box::new(operand("left")), Box::new(operand("right")));
+        let out = BlockOut { stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(product)), term_addr: 0 };
+        let hints = unsigned_scalar_inputs(&[out]);
+        assert_eq!(hints.get("left"), Some(&8));
+        assert_eq!(hints.get("right"), Some(&8));
+    }
+
+    #[test]
+    fn conditional_returns_contribute_both_type_evidence_paths() {
+        let shift = |name: &str| Ex::Bin(">>",
+            Box::new(Ex::Cast("uint32_t", Box::new(var(name)))), Box::new(Ex::Num(3)));
+        let out = BlockOut {
+            stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(), term_addr: 0,
+            term: Term::CondRet { cond: shift("flag"), value: Some(shift("result")), fall: 4 },
+        };
+        let hints = unsigned_scalar_inputs(&[out]);
+        assert_eq!(hints.get("flag"), Some(&4));
+        assert_eq!(hints.get("result"), Some(&4));
+    }
 
     #[test]
     fn sparc_dwarf_frame_pointer_registers_map_to_the_frame_register() {
         for arch in [Arch::Sparc32, Arch::Sparc64] {
             assert_eq!(dwarf_register_name(arch, 30).as_deref(), Some("fp"));
             assert_eq!(dwarf_frame_register(arch), Some(30));
+        }
+    }
+
+    #[test]
+    fn x64_dwarf_register_numbers_follow_the_abi() {
+        use crate::loader::Arch;
+        for (number, name) in [(0, "rax"), (1, "rdx"), (2, "rcx"), (3, "rbx"),
+            (4, "rsi"), (5, "rdi"), (6, "rbp"), (7, "rsp"), (8, "r8"), (15, "r15"), (17, "xmm0")] {
+            assert_eq!(dwarf_register_name(Arch::X64, number).as_deref(), Some(name));
         }
     }
 
@@ -6637,8 +19136,7 @@ mod tests {
         let constants = HashMap::from([(String::from("Color"), HashMap::from([(1_i64, String::from("One")), (2_i64, String::from("Two"))]))]);
         let params = HashMap::from([(String::from("a1"), String::from("Color"))]);
         let switches = HashMap::new();
-        let switch_case_indices = HashMap::new();
-        let emit = Emit { f: &function, outs: &outs, mat: vec![], idx: HashMap::new(), fmt: Fmt { rename: &empty, types: &empty, structs: &[] }, lines: vec![], labels: HashSet::new(), suppress: HashSet::new(), suppressed_stmts: HashSet::new(), suppressed_mat: HashSet::new(), open: HashSet::new(), loops: HashMap::new(), done: HashSet::new(), switches: &switches, switch_case_indices: &switch_case_indices, enum_constants: &constants, enum_return: None, enum_vars: params };
+        let emit = Emit { f: &function, outs: &outs, mat: vec![], idx: HashMap::new(), fmt: Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty, structs: &[] }, lines: vec![], labels: HashSet::new(), suppress: HashSet::new(), suppressed_stmts: HashSet::new(), suppressed_mat: HashSet::new(), open: HashSet::new(), loops: HashMap::new(), done: HashSet::new(), switches: &switches, switch_bases: &HashMap::new(), enum_constants: &constants, enum_return: None, enum_vars: params };
         let expression = emit.enumize(Ex::Bin("==", Box::new(Ex::Cast("int", Box::new(Ex::Var("a1".into())))), Box::new(Ex::Num(1))));
         assert_eq!(emit.fmt.show(&expression), "(int)a1 == Color::One");
         let flags = emit.enumize(Ex::Bin("==", Box::new(Ex::Var("a1".into())), Box::new(Ex::Num(3))));
@@ -6652,15 +19150,15 @@ mod tests {
         let remainder = emit.enumize(Ex::Bin("==", Box::new(Ex::Var("a1".into())), Box::new(Ex::Bin("%", Box::new(Ex::Num(5)), Box::new(Ex::Num(3))))));
         assert_eq!(emit.fmt.show(&remainder), "a1 == Color::Two");
         let shifted_member = emit.enumize(Ex::Bin("==", Box::new(Ex::Bin("+", Box::new(Ex::Var("a1".into())), Box::new(Ex::Num(1)))), Box::new(Ex::Num(2))));
-        assert_eq!(emit.fmt.show(&shifted_member), "a1 + Color::One == Color::Two");
+        assert_eq!(emit.fmt.show(&shifted_member), "a1 + 1 == 2");
         let flag_member = emit.enumize(Ex::Bin("==", Box::new(Ex::Bin("|", Box::new(Ex::Var("a1".into())), Box::new(Ex::Num(1)))), Box::new(Ex::Num(3))));
         assert_eq!(emit.fmt.show(&flag_member), "(a1 | Color::One) == (Color::Two | Color::One)");
         let shifted_flag = emit.enumize(Ex::Bin("==", Box::new(Ex::Bin("<<", Box::new(Ex::Var("a1".into())), Box::new(Ex::Num(1)))), Box::new(Ex::Num(2))));
-        assert_eq!(emit.fmt.show(&shifted_flag), "a1 << Color::One == Color::Two");
+        assert_eq!(emit.fmt.show(&shifted_flag), "a1 << 1 == 2");
         let conditional_member = emit.enumize(Ex::Bin("==", Box::new(Ex::Tern(Box::new(Ex::Var("cond".into())), Box::new(Ex::Var("a1".into())), Box::new(Ex::Var("a1".into())))), Box::new(Ex::Num(1))));
         assert_eq!(emit.fmt.show(&conditional_member), "(a1) == Color::One");
         let inverted_member = emit.enumize(Ex::Bin("==", Box::new(Ex::Un("~", Box::new(Ex::Var("a1".into())))), Box::new(Ex::Num(1))));
-        assert_eq!(emit.fmt.show(&inverted_member), "~a1 == Color::One");
+        assert_eq!(emit.fmt.show(&inverted_member), "~a1 == 1");
         let logical_member = emit.enumize(Ex::Bin("==", Box::new(Ex::Var("a1".into())), Box::new(Ex::Bin("&&", Box::new(Ex::Num(1)), Box::new(Ex::Num(1))))));
         assert_eq!(emit.fmt.show(&logical_member), "a1 == Color::One");
         let not_member = emit.enumize(Ex::Bin("==", Box::new(Ex::Var("a1".into())), Box::new(Ex::Un("!", Box::new(Ex::Num(0))))));
@@ -6672,7 +19170,7 @@ mod tests {
         let unary_constant = emit.enumize(Ex::Bin("==", Box::new(Ex::Un("+", Box::new(Ex::Var("a1".into())))), Box::new(Ex::Num(1))));
         assert_eq!(emit.fmt.show(&unary_constant), "+a1 == Color::One");
         let negated_value = emit.enumize(Ex::Bin("==", Box::new(Ex::Un("-", Box::new(Ex::Var("a1".into())))), Box::new(Ex::Num(1))));
-        assert_eq!(emit.fmt.show(&negated_value), "-a1 == Color::One");
+        assert_eq!(emit.fmt.show(&negated_value), "-a1 == 1");
     }
 
     #[test]
@@ -6695,7 +19193,7 @@ mod tests {
         assert!(!vars.contains_key("v2"));
         assert_eq!(vars.get("v3").map(String::as_str), Some("Color"));
         assert_eq!(vars.get("v4").map(String::as_str), Some("Color"));
-        assert_eq!(vars.get("v5").map(String::as_str), Some("Color"));
+        assert!(!vars.contains_key("v5"));
         assert_eq!(vars.get("v6").map(String::as_str), Some("Color"));
     }
 
@@ -6715,13 +19213,13 @@ mod tests {
     #[test]
     fn dereference_formatter_preserves_pointer_pointees() {
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &empty, structs: &[] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty, structs: &[] };
         let call = Ex::Deref(Box::new(Ex::Call(Box::new(var("strdup")), vec![])), 1);
         assert_eq!(fmt.show(&call), "*(char*)strdup()");
         let cast = Ex::Deref(Box::new(Ex::CastOwned("uint32_t *".into(), Box::new(var("p")))), 4);
         assert_eq!(fmt.show(&cast), "*(uint32_t*)p");
         let types = HashMap::from([(String::from("p"), String::from("char *"))]);
-        let copied = Fmt { rename: &empty, types: &types, structs: &[] };
+        let copied = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[] };
         let read = Ex::Deref(Box::new(var("p")), 1);
         assert_eq!(copied.show(&read), "*(char*)p");
     }
@@ -6862,7 +19360,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_sse_registers_get_float_declarations() {
+    fn scalar_sse_inputs_get_float_declarations() {
         let bin = raw_binary(&RawSpec {
             path: "sse".into(), name: "sse".into(), arch: Arch::X64, big: false,
             segs: vec![(0x1000, vec![0xF3, 0x0F, 0x58, 0xC1, 0xF3, 0x0F, 0x11, 0x05, 0, 0, 0, 0, 0xC3])], entry: Some(0x1000), format: "test".into(),
@@ -6870,7 +19368,103 @@ mod tests {
         let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
         let f = an.functions.get(&0x1000).unwrap();
         let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
-        assert!(text.contains("float xmm0;") || text.contains("float xmm1;"), "unexpected pseudocode:\n{text}");
+        assert!(text.contains("float a1, float a2") && text.contains("a1 + a2")
+            && text.contains("*(float*)"), "unexpected pseudocode:\n{text}");
+    }
+
+    #[test]
+    fn legacy_packed_add_keeps_destination_source() {
+        let bin = raw_binary(&RawSpec {
+            path: "paddd".into(), name: "paddd".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0x66, 0x0F, 0xFE, 0xC1, 0x66, 0x0F, 0x7E, 0xC0, 0xC3])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        let f = an.functions.get(&0x1000).unwrap();
+        let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
+        let call = text.split("__Paddd(").nth(1).expect("packed add");
+        assert!(call.split(')').next().unwrap().contains(','), "missing destination source:\n{text}");
+    }
+
+    #[test]
+    fn evex_scalar_masks_preserve_low_element_and_conditional_memory() {
+        let bin = raw_binary(&RawSpec {
+            path: "scalar_mask".into(), name: "scalar_mask".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0xc5,0xf8,0x92,0xcf,0x62,0xf1,0x76,0x89,0x58,0x16,
+                0x62,0xf1,0xef,0x09,0x59,0x1a,0x62,0xf1,0xff,0x09,0x11,0x19,0xc3])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        let f = an.functions.get(&0x1000).unwrap();
+        let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
+        assert!(text.contains("__x86_mask_scalar_load32(") && text.contains("__x86_mask_scalar_load64(")
+            && text.contains("__x86_mask_scalar_store64("), "{text}");
+        assert!(text.contains("& 1"), "{text}");
+    }
+
+    #[test]
+    fn evex_broadcast_memory_preserves_scalar_access() {
+        let bin = raw_binary(&RawSpec {
+            path: "broadcast".into(), name: "broadcast".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0xc5,0xf8,0x92,0xcf,0x62,0xe1,0x7c,0xd1,0x58,0x0e,
+                0x62,0xe1,0xf5,0x50,0x58,0x12,0x62,0xe1,0x7c,0x48,0x11,0x11,0xc3])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        let f = an.functions.get(&0x1000).unwrap();
+        let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
+        assert!(text.contains("__x86_mask_broadcast_load32(") && text.contains("__x86_broadcast_load64("), "{text}");
+    }
+
+    #[test]
+    fn evex_masked_memory_uses_conditional_accesses() {
+        // kmovw k1, edi; vmovdqu32 zmm16{k1}{z}, [rsi];
+        // vmovdqu32 [rdx]{k1}, zmm16; ret
+        let bin = raw_binary(&RawSpec {
+            path: "masked_move".into(), name: "masked_move".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0xc5,0xf8,0x92,0xcf,0x62,0xe1,0x7e,0xc9,0x6f,0x06,
+                0x62,0xe1,0x7e,0x49,0x7f,0x02,0xc3])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        let f = an.functions.get(&0x1000).unwrap();
+        let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
+        assert!(text.contains("__x86_mask_load32(") && text.contains("__x86_mask_store32("), "{text}");
+        assert!(text.contains("__x86_mask_zero32("), "{text}");
+    }
+
+    #[test]
+    fn evex_upper_registers_and_masks_remain_distinct() {
+        assert_ne!(super::reg_index(Register::ZMM16), super::reg_index(Register::ZMM0));
+        assert_eq!(super::reg_index(Register::XMM19), super::reg_index(Register::ZMM19));
+        assert_eq!(super::reg_name(super::reg_index(Register::K1).unwrap()), "k1");
+        assert_eq!(super::reg_name(super::reg_index(Register::ZMM19).unwrap()), "xmm19");
+        // kmovw k1, edi; vpaddd zmm18{k1}, zmm16, zmm17;
+        // vpaddd zmm19{k1}{z}, zmm16, zmm18; vmovups [rsi], zmm19; ret
+        let bin = raw_binary(&RawSpec {
+            path: "evex".into(), name: "evex".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0xc5,0xf8,0x92,0xcf,0x62,0xa1,0x7d,0x41,0xfe,0xd1,
+                0x62,0xa1,0x7d,0xc1,0xfe,0xda,0x62,0xe1,0x7c,0x48,0x11,0x1e,0xc3])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        let f = an.functions.get(&0x1000).unwrap();
+        let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
+        assert!(text.contains("__x86_mask_merge32(") && text.contains("__x86_mask_zero32("), "{text}");
+        assert!(text.contains("xmm16") && text.contains("xmm17"), "{text}");
+    }
+
+    #[test]
+    fn integer_vector_types_follow_register_width() {
+        assert!(super::x86_integer_vector_op(Mnemonic::Paddd));
+        assert!(super::x86_integer_vector_op(Mnemonic::Vpaddq));
+        assert!(!super::x86_integer_vector_op(Mnemonic::Vaddps));
+        assert!(!super::x86_integer_vector_op(Mnemonic::Vmovdqa));
+        assert_eq!(super::x86_integer_vector_type(Register::XMM0), Some("__m128i"));
+        assert_eq!(super::x86_integer_vector_type(Register::YMM0), Some("__m256i"));
+        assert_eq!(super::x86_integer_vector_type(Register::ZMM0), Some("__m512i"));
+        assert_eq!(super::x86_integer_vector_type(Register::RAX), None);
+        assert_eq!(super::call_return_type(&var("__Paddd")).as_deref(), Some("__m128i"));
     }
 
     #[test]
@@ -6894,7 +19488,20 @@ mod tests {
         let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
         let f = an.functions.get(&0x1000).unwrap();
         let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
-        assert!(text.contains("__wide_dividend") && text.contains("/"), "unexpected pseudocode:\n{text}");
+        assert!(text.contains("unsigned __int128") && text.contains("/"), "unexpected pseudocode:\n{text}");
+    }
+
+    #[test]
+    fn byte_division_uses_ax_and_packs_quotient_and_remainder() {
+        let bin = raw_binary(&RawSpec {
+            path: "div8".into(), name: "div8".into(), arch: Arch::X64, big: false,
+            segs: vec![(0x1000, vec![0x66, 0x89, 0xF8, 0x40, 0xF6, 0xFE, 0xC3])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        let text = render_text(&decompile(&bin, &an, &an.names, an.functions.get(&0x1000).unwrap(), crate::detect::CallConv::SysV64, ""));
+        assert!(text.contains(" / ") && text.contains(" % ") && text.contains("int16_t")
+            && !text.contains("__wide_dividend"), "unexpected pseudocode:\n{text}");
     }
 
     #[test]
@@ -6917,7 +19524,7 @@ mod tests {
         let def = crate::types::parse_c("struct Pair { int first; int second; }", 8, &[]).unwrap();
         let types = HashMap::from([(String::from("p"), String::from("struct Pair *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[def] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[def] };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(4)))), 4);
         assert_eq!(fmt.show(&expression), "p->second");
     }
@@ -7055,6 +19662,52 @@ mod tests {
     }
 
     #[test]
+    fn propagates_constants_through_chains_and_loop_invariants() {
+        use crate::analysis::{Block, EdgeKind, FuncKind};
+        let block = |start, targets: Vec<u64>| Block {
+            start, end: start + 1, insns: vec![],
+            succs: targets.into_iter().map(|target| (target, EdgeKind::Always)).collect(),
+        };
+        let f = Function {
+            start: 0x1000, end: 0x1004,
+            blocks: vec![block(0x1000, vec![0x1001]), block(0x1001, vec![0x1002]),
+                block(0x1002, vec![0x1003]), block(0x1003, vec![0x1002])],
+            insn_count: 0, kind: FuncKind::Normal, noreturn: false, calls: vec![], has_symbol: false, thunk_target: None,
+        };
+        let make = |stmts, term| BlockOut { stmts, term, defs: BTreeMap::new(), uses: BTreeSet::new(), term_addr: 0 };
+        let mut outs = vec![
+            make(vec![(0, Stmt::Assign(var("v1"), Ex::Num(7))), (0, Stmt::Assign(var("v2"), Ex::Num(0)))], Term::Jmp(0x1001)),
+            make(vec![], Term::Jmp(0x1002)),
+            make(vec![], Term::Ret(Some(bin("+", var("v1"), var("v2"))))),
+            make(vec![(0, Stmt::Assign(var("v2"), bin("+", var("v2"), Ex::Num(1))))], Term::Jmp(0x1002)),
+        ];
+        assert!(propagate_cfg_constants(&mut outs, &f));
+        assert_eq!(outs[2].term, Term::Ret(Some(Ex::Bin("+", Box::new(Ex::Num(7)), Box::new(var("v2"))))));
+    }
+
+    #[test]
+    fn propagates_all_equal_constants_at_loop_headers() {
+        use crate::analysis::{Block, EdgeKind, FuncKind};
+        let block = |start, succs| Block { start, end: start + 1, insns: vec![], succs };
+        let f = Function {
+            start: 0x1000, end: 0x1003,
+            blocks: vec![block(0x1000, vec![(0x1001, EdgeKind::Always)]),
+                block(0x1001, vec![(0x1002, EdgeKind::Always)]),
+                block(0x1002, vec![(0x1001, EdgeKind::Always)])],
+            insn_count: 0, kind: FuncKind::Normal, noreturn: false, calls: vec![], has_symbol: false, thunk_target: None,
+        };
+        let make = |stmts, term| BlockOut { stmts, term, defs: BTreeMap::new(), uses: BTreeSet::new(), term_addr: 0 };
+        let assignments = || vec![(0, Stmt::Assign(var("v1"), Ex::Num(7))),
+            (0, Stmt::Assign(var("v2"), Ex::Num(11))), (0, Stmt::Assign(var("v3"), Ex::Num(3)))];
+        let mut back = assignments();
+        back.push((0, Stmt::Assign(var("v3"), Ex::Num(4))));
+        let mut outs = vec![make(assignments(), Term::Jmp(0x1001)),
+            make(vec![], Term::Ret(Some(bin("+", var("v2"), var("v3"))))), make(back, Term::Jmp(0x1001))];
+        assert!(propagate_convergent_constant(&mut outs, &f));
+        assert_eq!(outs[1].term, Term::Ret(Some(Ex::Bin("+", Box::new(Ex::Num(11)), Box::new(var("v3"))))));
+    }
+
+    #[test]
     fn propagates_identical_copies_through_merge_block() {
         let f = Function {
             start: 0x1000, end: 0x1004,
@@ -7070,6 +19723,96 @@ mod tests {
         propagate_convergent_copy(&mut outs, &f);
         assert!(matches!(&outs[2].stmts[0].1, Stmt::Assign(Ex::Var(dst), Ex::Var(src)) if dst == "x" && src == "a1"));
         assert!(matches!(&outs[2].term, Term::Ret(Some(Ex::Var(v))) if v == "a1"));
+    }
+
+    #[test]
+    fn propagates_multiple_independent_copies_at_a_merge() {
+        let f = Function {
+            start: 0x1000, end: 0x1004,
+            blocks: vec![
+                crate::analysis::Block { start: 0x1000, end: 0x1001, insns: vec![], succs: vec![(0x1002, crate::analysis::EdgeKind::Taken)] },
+                crate::analysis::Block { start: 0x1001, end: 0x1002, insns: vec![], succs: vec![(0x1002, crate::analysis::EdgeKind::NotTaken)] },
+                crate::analysis::Block { start: 0x1002, end: 0x1004, insns: vec![], succs: vec![] },
+            ],
+            insn_count: 0, kind: crate::analysis::FuncKind::Normal, noreturn: false, calls: vec![], has_symbol: false, thunk_target: None,
+        };
+        let predecessor = || BlockOut {
+            stmts: vec![
+                (0, Stmt::Assign(var("v1"), var("a1"))),
+                (1, Stmt::Assign(var("v2"), var("a2"))),
+            ],
+            defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Jmp(0x1002), term_addr: 1,
+        };
+        let mut outs = vec![predecessor(), predecessor(), BlockOut {
+            stmts: vec![(2, Stmt::Assign(var("result"), bin("+", var("v1"), var("v2"))))],
+            defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Ret(Some(var("v2"))), term_addr: 3,
+        }];
+        assert!(propagate_convergent_copy(&mut outs, &f));
+        assert!(matches!(&outs[2].stmts[0].1, Stmt::Assign(_, Ex::Bin(_, a, b)) if **a == var("a1") && **b == var("a2")));
+        assert!(matches!(&outs[2].term, Term::Ret(Some(v)) if *v == var("a2")));
+    }
+
+    #[test]
+    fn propagates_conditional_value_when_one_edge_jumps_to_merge() {
+        use crate::analysis::{Block, EdgeKind};
+        let f = Function {
+            start: 0x1000, end: 0x1003,
+            blocks: vec![
+                Block { start: 0x1000, end: 0x1001, insns: vec![], succs: vec![(0x1002, EdgeKind::Taken), (0x1001, EdgeKind::NotTaken)] },
+                Block { start: 0x1001, end: 0x1002, insns: vec![], succs: vec![(0x1002, EdgeKind::Always)] },
+                Block { start: 0x1002, end: 0x1003, insns: vec![], succs: vec![] },
+            ],
+            insn_count: 0, kind: crate::analysis::FuncKind::Normal, noreturn: false, calls: vec![], has_symbol: false, thunk_target: None,
+        };
+        let mut outs = vec![
+            BlockOut { stmts: vec![(0, Stmt::Assign(var("v1"), var("a1")))], defs: BTreeMap::new(), uses: BTreeSet::new(),
+                term: Term::Cond { cond: var("a3"), taken: 0x1002, fall: 0x1001 }, term_addr: 0 },
+            BlockOut { stmts: vec![(1, Stmt::Assign(var("v1"), var("a2")))], defs: BTreeMap::new(), uses: BTreeSet::new(),
+                term: Term::Jmp(0x1002), term_addr: 1 },
+            BlockOut { stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Ret(Some(var("v1"))), term_addr: 2 },
+        ];
+        assert!(propagate_diamond_value(&mut outs, &f));
+        assert!(matches!(&outs[2].term, Term::Ret(Some(Ex::Tern(c, yes, no)))
+            if **c == var("a3") && **yes == var("a1") && **no == var("a2")));
+        // A later write changes the value of an arm input. The original
+        // temporary must survive instead of re-reading the changed input.
+        outs[2].term = Term::Ret(Some(var("v1")));
+        outs[2].stmts.push((2, Stmt::Assign(var("a1"), Ex::Num(9))));
+        assert!(!propagate_diamond_value(&mut outs, &f));
+        assert!(matches!(&outs[2].term, Term::Ret(Some(value)) if *value == var("v1")));
+        outs[2].stmts.clear();
+        outs[2].term = Term::Ret(Some(var("v1")));
+        outs[1].stmts.push((1, Stmt::Assign(var("a3"), Ex::Num(0))));
+        assert!(!propagate_diamond_value(&mut outs, &f));
+    }
+
+    #[test]
+    fn propagates_equal_values_through_multiple_predecessor_blocks() {
+        use crate::analysis::{Block, EdgeKind};
+        let edges = [vec![1, 3], vec![2], vec![5], vec![4], vec![5], vec![]];
+        let f = Function {
+            start: 0x1000, end: 0x1006,
+            blocks: edges.iter().enumerate().map(|(i, targets)| Block {
+                start: 0x1000 + i as u64, end: 0x1001 + i as u64, insns: vec![],
+                succs: targets.iter().map(|&target| (0x1000 + target as u64, EdgeKind::Always)).collect(),
+            }).collect(),
+            insn_count: 0, kind: crate::analysis::FuncKind::Normal, noreturn: false,
+            calls: vec![], has_symbol: false, thunk_target: None,
+        };
+        let empty = || BlockOut { stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Stop, term_addr: 0 };
+        let mut outs: Vec<_> = (0..6).map(|_| empty()).collect();
+        for arm in [1, 3] {
+            outs[arm].stmts.push((0, Stmt::Assign(var("v1"), var("a1"))));
+        }
+        outs[5].term = Term::Ret(Some(var("v1")));
+        assert!(propagate_convergent_copy(&mut outs, &f));
+        assert!(matches!(&outs[5].term, Term::Ret(Some(value)) if *value == var("a1")));
+
+        outs[4].stmts.push((1, Stmt::Assign(var("a1"), Ex::Num(9))));
+        outs[5].term = Term::Ret(Some(var("v1")));
+        assert!(!propagate_convergent_copy(&mut outs, &f));
+        assert!(matches!(&outs[5].term, Term::Ret(Some(value)) if *value == var("v1")));
     }
 
     #[test]
@@ -7130,9 +19873,9 @@ mod tests {
         assert_eq!(bin("&", bits.clone(), Ex::Num(-1)), bits);
         assert_eq!(bin("|", var("bits"), Ex::Num(-1)), Ex::Num(-1));
         let value = var("value");
-        assert_eq!(bin("==", value.clone(), value.clone()), Ex::Num(1));
-        assert_eq!(bin("!=", value.clone(), value.clone()), Ex::Num(0));
-        assert_eq!(bin("<=", value.clone(), value.clone()), Ex::Num(1));
+        for op in ["==", "!=", "<="] {
+            assert!(matches!(bin(op, value.clone(), value.clone()), Ex::Bin(..)));
+        }
         assert_eq!(bin(">", value.clone(), value), Ex::Num(0));
         let condition = var("condition");
         assert_eq!(bin("&&", condition.clone(), condition.clone()), bin("!=", var("condition"), Ex::Num(0)));
@@ -7140,6 +19883,24 @@ mod tests {
         let value = var("value");
         assert_eq!(bin("||", value.clone(), Ex::Un("!", Box::new(value.clone()))), Ex::Num(1));
         assert_eq!(bin("&&", value.clone(), Ex::Un("!", Box::new(value))), Ex::Num(0));
+    }
+
+    #[test]
+    fn normalizes_masked_bitfield_shifts_without_duplicating_operands() {
+        let value = var("word");
+        for op in [">>", ">>>"] {
+            let masked = Ex::Bin("&", Box::new(value.clone()), Box::new(Ex::Num(0xff00)));
+            assert_eq!(bin(op, masked, Ex::Num(8)),
+                Ex::Bin("&", Box::new(Ex::Bin(op, Box::new(value.clone()), Box::new(Ex::Num(8)))),
+                    Box::new(Ex::Num(0xff))));
+        }
+        let masked = Ex::Bin("&", Box::new(value.clone()), Box::new(Ex::Num(0xff01)));
+        assert!(matches!(bin(">>", masked, Ex::Num(8)), Ex::Bin(">>", ..)));
+        let call = Ex::Call(Box::new(var("read_word")), vec![]);
+        let masked = Ex::Bin("&", Box::new(call.clone()), Box::new(Ex::Num(0xff00)));
+        let shifted = bin(">>", masked, Ex::Num(8));
+        assert_eq!(shifted, Ex::Bin("&", Box::new(Ex::Bin(">>", Box::new(call), Box::new(Ex::Num(8)))),
+            Box::new(Ex::Num(0xff))));
     }
 
     #[test]
@@ -7185,7 +19946,7 @@ mod tests {
     #[test]
     fn renders_identical_ternary_branches_once() {
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &empty, structs: &[] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty, structs: &[] };
         let expression = Ex::Tern(Box::new(var("condition")), Box::new(var("value")), Box::new(var("value")));
         assert_eq!(fmt.show(&expression), "value");
     }
@@ -7201,10 +19962,150 @@ mod tests {
     }
 
     #[test]
+    fn recovers_scaled_switch_index_instead_of_dispatch_address() {
+        let index = var("index");
+        let address = bin("+", var("table"), bin("*", index.clone(), Ex::Num(4)));
+        let load = Ex::Deref(Box::new(address), 4);
+        let dispatch = bin("+", var("table"), Ex::Cast("int32_t", Box::new(load)));
+        assert_eq!(switch_table_selector(&dispatch), Some(index.clone()));
+        let unscaled = Ex::Deref(Box::new(var("table")), 4);
+        assert_eq!(switch_table_selector(&unscaled), None);
+        let byte_load = Ex::Deref(Box::new(bin("+", Ex::Num(0x1000), index.clone())), 1);
+        assert_eq!(switch_table_selector(&bin("<<", byte_load, Ex::Num(2))), Some(index));
+        let ambiguous = Ex::Deref(Box::new(bin("+", var("table"), var("index"))), 1);
+        assert_eq!(switch_table_selector(&ambiguous), None);
+    }
+
+    #[test]
+    fn masks_discard_irrelevant_shifted_bits_without_dropping_calls() {
+        let value = var("x");
+        let left = bin("<<", value.clone(), Ex::Num(29));
+        let right = bin(">>", value, Ex::Num(3));
+        assert_eq!(bin("&", bin("|", right.clone(), left.clone()), Ex::Num(31)),
+            bin("&", right, Ex::Num(31)));
+        let call = Ex::Call(Box::new(var("f")), vec![]);
+        let masked = bin("&", bin("<<", call, Ex::Num(29)), Ex::Num(31));
+        assert!(matches!(masked, Ex::Bin("&", _, _)));
+        assert_eq!(bin("&", bin("&", var("x"), Ex::Num(255)), Ex::Num(31)),
+            bin("&", var("x"), Ex::Num(31)));
+    }
+
+    #[test]
+    fn renders_vector_loads_with_transfer_width_and_byte_offsets() {
+        let types = HashMap::from([(String::from("p"), String::from("int32_t *"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[] };
+        let address = Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(16)));
+        let rendered = fmt.show(&Ex::Deref(Box::new(address), 16));
+        assert!(rendered.contains("__m128*"), "{rendered}");
+        assert!(rendered.contains("(uintptr_t)p + 0x10"), "{rendered}");
+        let scalar = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(8)))), 4);
+        assert_eq!(fmt.show(&scalar), "p[2]");
+    }
+
+    #[test]
+    fn renders_conditional_byte_offsets_as_pointers() {
+        let types = HashMap::from([(String::from("p"), String::from("int32_t *"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[] };
+        let offset = Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(4)));
+        let choice = Ex::Tern(Box::new(var("flag")), Box::new(offset), Box::new(var("p")));
+        assert_eq!(fmt.show(&choice), "flag ? (int32_t *)((uintptr_t)p + 4) : p");
+    }
+
+    #[test]
+    fn merges_typedef_pointer_conditional_qualifiers() {
+        let pointer = crate::types::parse_c("typedef int *IntPtr;", 8, &[]).unwrap();
+        let readonly = crate::types::parse_c("typedef const int *ConstIntPtr;", 8, &[pointer.clone()]).unwrap();
+        let chain = crate::types::parse_c("typedef ConstIntPtr ReadPtr;", 8, &[pointer.clone(), readonly.clone()]).unwrap();
+        let defs = [pointer, readonly, chain];
+        let yes = var("p");
+        let no = var("q");
+        assert_eq!(merge_conditional_type(Some("IntPtr".into()), Some("ReadPtr".into()), &yes, &no, &defs).as_deref(), Some("const int *"));
+        assert_eq!(merge_conditional_type(Some("ReadPtr".into()), Some("IntPtr".into()), &no, &yes, &defs).as_deref(), Some("const int *"));
+        assert!(merge_conditional_type(Some("IntPtr".into()), Some("float *".into()), &yes, &no, &defs).is_none());
+    }
+
+    #[test]
+    fn callback_merges_equivalent_typedefs_without_erasing_qualifiers() {
+        let alias = crate::types::parse_c("typedef int Count;", 8, &[]).unwrap();
+        let defs = [alias];
+        let merge = |left: &str, right: &str| merge_conditional_type(
+            Some(left.into()), Some(right.into()), &var("a"), &var("b"), &defs);
+        let left = "int (*)(const Count *, unsigned int)";
+        let right = "int32_t (*)(const int32_t *, uint32_t)";
+        assert_eq!(merge(left, right).as_deref(), Some(left));
+        assert_eq!(merge(right, left).as_deref(), Some(right));
+        assert!(merge(left, "int32_t (*)(int32_t *, uint32_t)").is_none());
+        assert!(merge(left, "int32_t (*)(const int32_t *, int32_t)").is_none());
+        assert!(merge(left, "int32_t (*)(const int32_t *, uint32_t, ...)").is_none());
+    }
+
+    #[test]
+    fn merges_pointer_qualifiers_across_return_blocks() {
+        let out = |name| BlockOut {
+            stmts: vec![], defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(var(name))), term_addr: 0,
+        };
+        let types = HashMap::from([
+            ("p".into(), "int *".into()), ("q".into(), "const int *".into()),
+            ("r".into(), "float *".into()),
+        ]);
+        let abi = ScalarAbi::default_for_helpers();
+        assert_eq!(infer_return_type(&[out("p"), out("q")], &types, &[], abi).as_deref(), Some("const int *"));
+        assert_eq!(infer_return_type(&[out("q"), out("p")], &types, &[], abi).as_deref(), Some("const int *"));
+        assert!(infer_return_type(&[out("p"), out("r")], &types, &[], abi).is_none());
+    }
+
+    #[test]
+    fn merges_pointer_qualifiers_for_joined_variables() {
+        let out = |first, second| BlockOut {
+            stmts: vec![(0, Stmt::Assign(var("joined"), var(first))),
+                        (1, Stmt::Assign(var("joined"), var(second)))],
+            defs: BTreeMap::new(), uses: BTreeSet::new(), term: Term::Ret(Some(var("joined"))), term_addr: 2,
+        };
+        let seeds = HashMap::from([
+            ("p".into(), "int *".into()), ("q".into(), "const int *".into()),
+            ("r".into(), "float *".into()),
+        ]);
+        let abi = ScalarAbi::default_for_helpers();
+        for (first, second) in [("p", "q"), ("q", "p")] {
+            let types = infer_render_types_with_seeds(&[out(first, second)], seeds.clone(), &[], abi);
+            assert_eq!(types.get("joined").map(String::as_str), Some("const int *"));
+        }
+        let types = infer_render_types_with_seeds(&[out("p", "r")], seeds, &[], abi);
+        assert!(!types.contains_key("joined"));
+    }
+
+    #[test]
+    fn renders_pointer_to_array_index_with_element_offset() {
+        let types = HashMap::from([(String::from("p"), String::from("const int (*)[4]"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[] };
+        let row = Ex::Bin("<<", Box::new(var("i")), Box::new(Ex::Num(4)));
+        let address = Ex::Bin("+", Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(row))), Box::new(Ex::Num(8)));
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(address), 4)), "p[i][2]");
+    }
+
+    #[test]
+    fn expression_layout_uses_target_pointer_and_long_widths() {
+        let empty = HashMap::new();
+        let fmt = |pointer_bits, long_bits| Fmt { lookup_table: None,
+            abi: ScalarAbi { pointer_bits: Some(pointer_bits), long_bits: Some(long_bits), windows: false },
+            big_endian: false, rename: &empty, types: &empty, structs: &[],
+        };
+        assert_eq!(fmt(32, 32).type_size("int *"), Some(4));
+        assert_eq!(fmt(32, 32).type_size("long"), Some(4));
+        assert_eq!(fmt(64, 32).type_size("long"), Some(4));
+        assert_eq!(fmt(64, 64).type_size("long"), Some(8));
+        assert_eq!(fmt(64, 64).type_size("int *"), Some(8));
+    }
+
+    #[test]
     fn renders_known_scalar_pointer_index() {
         let types = HashMap::from([(String::from("p"), String::from("uint32_t *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[] };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(8)))), 4);
         assert_eq!(fmt.show(&expression), "p[2]");
     }
@@ -7213,7 +20114,7 @@ mod tests {
     fn renders_variable_scalar_pointer_index() {
         let types = HashMap::from([(String::from("p"), String::from("uint32_t *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[] };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Bin("*", Box::new(var("i")), Box::new(Ex::Num(4)))))), 4);
         assert_eq!(fmt.show(&expression), "p[i]");
         let reversed = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Bin("*", Box::new(Ex::Num(4)), Box::new(var("i")))))), 4);
@@ -7225,12 +20126,198 @@ mod tests {
     }
 
     #[test]
+    fn resolves_big_endian_bitfield_extractions() {
+        let bits = crate::types::parse_c("struct Bits { unsigned char a:3; unsigned char b:5; };", 8, &[]).unwrap();
+        let types = HashMap::from([("p".into(), "struct Bits *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: true,
+            rename: &rename, types: &types, structs: &[bits] };
+        let load = Ex::Deref(Box::new(var("p")), 1);
+        let high = bin(">>", load.clone(), Ex::Num(5));
+        assert_eq!(fmt.bitfield_field(&high, &Ex::Num(7), false).as_deref(), Some("p->a"));
+        assert_eq!(fmt.bitfield_field(&load, &Ex::Num(31), false).as_deref(), Some("p->b"));
+        assert!(fmt.bitfield_field(&high, &Ex::Num(31), false).is_none());
+    }
+
+    #[test]
+    fn renders_exact_bitfield_updates() {
+        let bits = crate::types::parse_c("struct Bits { unsigned int a:3; int b:5; };", 8, &[]).unwrap();
+        let types = HashMap::from([("p".into(), "struct Bits *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &types, structs: &[bits] };
+        let load = Ex::Deref(Box::new(var("p")), 4);
+        let kept = bin("&", load.clone(), Ex::Num(!0xf8));
+        let inserted = bin("<<", bin("&", var("v"), Ex::Num(31)), Ex::Num(3));
+        let update = bin("|", kept.clone(), inserted);
+        assert_eq!(fmt.bitfield_assignment(&load, &update).as_deref(), Some("p->b = v;"));
+        let mask = bin("&", load.clone(), Ex::Num(!7));
+        let unsigned_update = bin("|", mask, bin("&", var("v"), Ex::Num(7)));
+        assert_eq!(fmt.bitfield_assignment(&load, &unsigned_update).as_deref(), Some("p->a = v;"));
+        let invalid = bin("|", kept, bin("<<", var("v"), Ex::Num(3)));
+        assert!(fmt.bitfield_assignment(&load, &invalid).is_none());
+        let other = Ex::Deref(Box::new(var("q")), 4);
+        assert!(fmt.bitfield_assignment(&other, &update).is_none());
+    }
+
+    #[test]
+    fn printf_formats_expand_promoted_arguments() {
+        assert_eq!(printf_argument_types("%% %*.*f %lld %zu %s %p %hhd").unwrap(),
+            ["int32_t", "int32_t", "double", "long long", "size_t", "const char *", "void *", "int32_t"]);
+        assert_eq!(printf_argument_types("%3$*1$.*2$f %4$d %4$i").unwrap(),
+            ["int32_t", "int32_t", "double", "int32_t"]);
+        assert_eq!(printf_argument_types("%hhn %ln").unwrap(), ["signed char *", "long *"]);
+        assert_eq!(printf_argument_types("%2$ls %1$lc").unwrap(), ["wint_t", "const wchar_t *"]);
+        for format in ["%2$d", "%1$d %d", "%*2$d", "%1$d %1$f", "%0$d", "%65$d", "%Lf", "%", "%q"] {
+            assert!(printf_argument_types(format).is_none(), "{format}");
+        }
+    }
+
+    #[test]
+    fn scanf_formats_expand_destination_types() {
+        assert_eq!(scanf_argument_types("%% %*d %3hhd %lf %f %7[^]] %zu %p %n").unwrap(),
+            ["signed char *", "double *", "float *", "char *", "size_t *", "void **", "int *"]);
+        assert_eq!(scanf_argument_types("%2$lf %1$d %*3s").unwrap(), ["int *", "double *"]);
+        assert_eq!(scanf_argument_types("%ms %8m[^ ] %mls %*ms").unwrap(),
+            ["char **", "char **", "wchar_t **"]);
+        for format in ["%2$d", "%1$d %d", "%1$d %1$f", "%0$d", "%1$*d", "%md", "%m%s", "%[abc", "%", "%q"] {
+            assert!(scanf_argument_types(format).is_none(), "{format}");
+        }
+    }
+
+    #[test]
+    fn resolves_union_members_by_exact_unsigned_width() {
+        let union = crate::types::parse_c("union Word { uint32_t word; uint16_t half; uint8_t byte; };", 8, &[]).unwrap();
+        let ambiguous = crate::types::parse_c("union Ambiguous { uint32_t a; unsigned int b; };", 8, &[]).unwrap();
+        let records = [union, ambiguous];
+        let types = HashMap::from([("p".into(), "union Word *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &types, structs: &records };
+        assert_eq!(fmt.resolve_struct_path_sized(&records[0], 0, Some(2), 0).as_deref(), Some("half"));
+        assert!(fmt.resolve_struct_path_sized(&records[1], 0, Some(4), 0).is_none());
+        assert!(fmt.resolve_struct_path_sized(&records[0], 1, Some(1), 0).is_none());
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(var("p")), 4)), "p->word");
+    }
+
+    #[test]
+    fn resolves_only_unique_union_pointer_members() {
+        let pointer = crate::types::parse_c("union Pointer { void *ptr; uint32_t small; };", 8, &[]).unwrap();
+        let ambiguous = crate::types::parse_c("union Ambiguous { void *ptr; uint64_t bits; };", 8, &[]).unwrap();
+        let records = [pointer, ambiguous];
+        let types = HashMap::from([("p".into(), "union Pointer *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi { pointer_bits: Some(64), ..ScalarAbi::default_for_helpers() },
+            big_endian: false, rename: &rename, types: &types, structs: &records };
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(var("p")), 8)), "p->ptr");
+        assert!(fmt.union_scalar_member(&records[1], 0, 8).is_some_and(|field| field.name == "bits"));
+        let unknown = Fmt { abi: ScalarAbi::default_for_helpers(), ..fmt };
+        assert!(unknown.union_scalar_member(&records[0], 0, 8).is_none());
+    }
+
+    #[test]
+    fn resolves_signed_union_load_only_with_matching_cast() {
+        let union = crate::types::parse_c("union Signed { int8_t signed_byte; uint8_t raw_byte; int32_t signed_word; uint32_t raw_word; };", 8, &[]).unwrap();
+        let records = [union];
+        let types = HashMap::from([("p".into(), "union Signed *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &types, structs: &records };
+        let load = Ex::Deref(Box::new(var("p")), 1);
+        assert_eq!(fmt.signed_union_load("int8_t", &load).as_deref(), Some("(int8_t)p->signed_byte"));
+        assert!(fmt.signed_union_load("int32_t", &load).is_none());
+        assert!(fmt.signed_union_load("uint8_t", &load).is_none());
+    }
+
+    #[test]
+    fn resolves_float_union_bit_reinterpretations() {
+        let union = crate::types::parse_c("union Floating { float f; uint32_t bits; double d; uint64_t raw; };", 8, &[]).unwrap();
+        let records = [union];
+        let types = HashMap::from([("p".into(), "union Floating *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &types, structs: &records };
+        let load = Ex::Deref(Box::new(var("p")), 4);
+        assert_eq!(fmt.float_union_load("float", &Ex::Cast("uint32_t", Box::new(load.clone()))).as_deref(), Some("p->f"));
+        assert!(fmt.float_union_load("double", &load).is_none());
+        assert!(fmt.float_union_load("float", &Ex::Cast("int32_t", Box::new(load))).is_none());
+    }
+
+    #[test]
+    fn resolves_signed_bitfield_through_truncation_and_extension() {
+        let bits = crate::types::parse_c("struct Cross { unsigned short a:3; signed short b:9; unsigned short c:4; };", 8, &[]).unwrap();
+        let types = HashMap::from([("p".into(), "struct Cross *".into())]);
+        let rename = HashMap::new();
+        let records = [bits];
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false,
+            rename: &rename, types: &types, structs: &records };
+        let load = Ex::Deref(Box::new(var("p")), 2);
+        let shifted = bin("<<", Ex::Cast("uint32_t", Box::new(load)), Ex::Num(4));
+        let narrow = Ex::Cast("int16_t", Box::new(Ex::Cast("uint16_t", Box::new(shifted))));
+        let wide = Ex::Cast("int32_t", Box::new(narrow.clone()));
+        let signed = Ex::Cast("int32_t", Box::new(Ex::Cast("uint32_t", Box::new(wide))));
+        assert_eq!(fmt.signed_bitfield_extract(&signed, &Ex::Num(7)).as_deref(), Some("p->b"));
+        let zero_extended = Ex::Cast("int32_t", Box::new(Ex::Cast("uint16_t", Box::new(narrow))));
+        assert!(fmt.signed_bitfield_extract(&zero_extended, &Ex::Num(7)).is_none());
+    }
+
+    #[test]
+    fn renders_nested_bitfield_masks() {
+        let inner = crate::types::parse_c("struct Inner { unsigned char a:3; signed char b:5; };", 8, &[]).unwrap();
+        let outer = crate::types::parse_c("struct Outer { unsigned char pad; struct Inner item[2]; };", 8, std::slice::from_ref(&inner)).unwrap();
+        let records = [inner, outer];
+        let types = HashMap::from([("p".into(), "struct Outer *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &types, structs: &records };
+        let load = Ex::Deref(Box::new(var("p")), 8);
+        assert_eq!(fmt.bitfield_extract(&bin(">>", load.clone(), Ex::Num(16)), &Ex::Num(7)).as_deref(), Some("p->item[1].a"));
+        let signed = Ex::Cast("int16_t", Box::new(Ex::Deref(Box::new(var("p")), 2)));
+        assert_eq!(fmt.signed_bitfield_extract(&signed, &Ex::Num(11)).as_deref(), Some("p->item[0].b"));
+        let shifted = Ex::Cast("int32_t", Box::new(bin("<<", Ex::Deref(Box::new(bin("+", var("p"), Ex::Num(1))), 1), Ex::Num(24))));
+        assert_eq!(fmt.signed_bitfield_extract(&shifted, &Ex::Num(27)).as_deref(), Some("p->item[0].b"));
+        assert!(fmt.signed_bitfield_extract(&shifted, &Ex::Num(26)).is_none());
+        let adjusted = Ex::Deref(Box::new(bin("+", var("p"), Ex::Num(2))), 1);
+        assert_eq!(fmt.bitfield_extract(&adjusted, &Ex::Num(7)).as_deref(), Some("p->item[1].a"));
+        let through_unsigned = Ex::Cast("int8_t", Box::new(Ex::Cast("uint8_t", Box::new(adjusted.clone()))));
+        assert_eq!(fmt.signed_bitfield_extract(&through_unsigned, &Ex::Num(3)).as_deref(), Some("p->item[1].b"));
+        let widened_unsigned = Ex::Cast("int16_t", Box::new(Ex::Cast("uint8_t", Box::new(adjusted.clone()))));
+        assert!(fmt.signed_bitfield_extract(&widened_unsigned, &Ex::Num(3)).is_none());
+        let signed_adjusted = Ex::Cast("int8_t", Box::new(adjusted));
+        assert_eq!(fmt.signed_bitfield_extract(&signed_adjusted, &Ex::Num(3)).as_deref(), Some("p->item[1].b"));
+        let indexed = bin("+", bin("+", var("p"), bin("*", var("i"), Ex::Num(3))), Ex::Num(2));
+        let indexed_load = Ex::Deref(Box::new(indexed), 1);
+        assert_eq!(fmt.bitfield_extract(&indexed_load, &Ex::Num(7)).as_deref(), Some("p[i].item[1].a"));
+        let signed_indexed = Ex::Cast("int8_t", Box::new(indexed_load));
+        assert_eq!(fmt.signed_bitfield_extract(&signed_indexed, &Ex::Num(3)).as_deref(), Some("p[i].item[1].b"));
+        let wrong_stride = bin("+", var("p"), bin("*", var("i"), Ex::Num(4)));
+        assert!(fmt.bitfield_extract(&Ex::Deref(Box::new(wrong_stride), 1), &Ex::Num(7)).is_none());
+    }
+
+    #[test]
+    fn renders_only_matching_unsigned_bitfield_masks() {
+        let bits = crate::types::parse_c("struct Bits { unsigned int a:3; int b:5; };", 8, &[]).unwrap();
+        let types = HashMap::from([("p".into(), "struct Bits *".into())]);
+        let rename = HashMap::new();
+        let load = || Ex::Deref(Box::new(var("p")), 1);
+        let mask = |value| Ex::Bin("&", Box::new(value), Box::new(Ex::Num(7)));
+        let little = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &types, structs: std::slice::from_ref(&bits) };
+        assert_eq!(little.show(&mask(load())), "p->a");
+        let big = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: true, rename: &rename, types: &types, structs: std::slice::from_ref(&bits) };
+        assert_ne!(big.show(&mask(load())), "p->a");
+        let shifted = Ex::Bin(">>", Box::new(load()), Box::new(Ex::Num(5)));
+        assert_eq!(big.show(&mask(shifted)), "p->a");
+        let volatile = HashMap::from([("p".into(), "volatile struct Bits *".into())]);
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &volatile, structs: std::slice::from_ref(&bits) };
+        assert_ne!(fmt.show(&mask(load())), "p->a");
+        let signed_load = Ex::Cast("int8_t", Box::new(load()));
+        let signed = Ex::Bin(">>", Box::new(signed_load), Box::new(Ex::Num(3)));
+        assert_eq!(little.show(&signed), "p->b");
+        assert_ne!(big.show(&signed), "p->b");
+    }
+
+    #[test]
     fn renders_struct_field_from_typed_call_return() {
         crate::protos::set_user("struct Pair *make_pair(void);");
         let def = crate::types::parse_c("struct Pair { uint32_t first; uint32_t second; }", 8, &[]).unwrap();
         let empty_types = HashMap::new();
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &empty_types, structs: &[def] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty_types, structs: &[def] };
         let call = Ex::Call(Box::new(var("make_pair")), vec![]);
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(call), Box::new(Ex::Num(4)))), 4);
         assert_eq!(fmt.show(&expression), "make_pair()->second");
@@ -7243,9 +20330,9 @@ mod tests {
         let empty_types = HashMap::new();
         let empty = HashMap::new();
         let defs = [base, alias];
-        let fmt = Fmt { rename: &empty, types: &empty_types, structs: &defs };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty_types, structs: &defs };
         let call = Ex::CastOwned("PairPtr const".into(), Box::new(Ex::Call(Box::new(var("unknown")), vec![])));
-        assert_eq!(fmt.pointee_type(&call, 4), "struct Pair");
+        assert_eq!(fmt.pointee_type(&call, 4), int_type(4));
     }
 
     #[test]
@@ -7253,11 +20340,11 @@ mod tests {
         let def = crate::types::parse_c("struct Pair { uint32_t first; uint32_t second; }", 8, &[]).unwrap();
         let empty_types = HashMap::new();
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &empty_types, structs: &[def] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty_types, structs: &[def] };
         let callee = Ex::CastOwned("struct Pair *(*)(void)".into(), Box::new(var("fp")));
         let call = Ex::Call(Box::new(callee), vec![]);
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(call), Box::new(Ex::Num(4)))), 4);
-        assert_eq!(fmt.show(&expression), "(*(struct Pair *(*)(void))fp)()->second");
+        assert_eq!(fmt.show(&expression), "(*((struct Pair *(*)(void))fp))()->second");
     }
 
     #[test]
@@ -7265,10 +20352,10 @@ mod tests {
         let def = crate::types::parse_c("struct Pair { uint32_t first; uint32_t second; }", 8, &[]).unwrap();
         let empty_types = HashMap::new();
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &empty_types, structs: &[def] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty_types, structs: &[def] };
         let call = Ex::CastOwned("struct Pair *".into(), Box::new(Ex::Call(Box::new(var("malloc")), vec![])));
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(call), Box::new(Ex::Num(4)))), 4);
-        assert_eq!(fmt.show(&expression), "(struct Pair *)malloc()->second");
+        assert_eq!(fmt.show(&expression), "((struct Pair *)malloc())->second");
     }
 
     #[test]
@@ -7279,6 +20366,8 @@ mod tests {
         let normalized = function_pointer_proto("fn(const char *, int) -> int *").unwrap();
         assert_eq!(normalized.params.len(), 2);
         assert_eq!(normalized.ret, "int");
+        assert_eq!(function_pointer_proto("fn(int) -> struct Pair * *").unwrap().ret, "struct Pair *");
+        assert!(function_pointer_proto("fn(int) -> int **").is_none());
     }
 
     #[test]
@@ -7303,7 +20392,7 @@ mod tests {
         let def = crate::types::parse_c("struct Pair { uint32_t first; uint32_t second; }", 8, &[]).unwrap();
         let empty_types = HashMap::new();
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &empty_types, structs: &[def] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &empty_types, structs: &[def] };
         let call = Ex::Tern(
             Box::new(Ex::Var("condition".into())),
             Box::new(Ex::Call(Box::new(var("make_pair")), vec![])),
@@ -7334,11 +20423,23 @@ mod tests {
     }
 
     #[test]
+    fn renders_aligned_pointer_steps_only() {
+        let types = HashMap::from([(String::from("p"), String::from("const int32_t *"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[] };
+        let step = |op, n| Ex::Bin(op, Box::new(var("p")), Box::new(Ex::Num(n)));
+        assert_eq!(fmt.pointer_step(&var("p"), &step("+", 4)).as_deref(), Some("p++;"));
+        assert_eq!(fmt.pointer_step(&var("p"), &step("-", 8)).as_deref(), Some("p -= 2;"));
+        assert_eq!(fmt.pointer_step(&var("p"), &step("+", 3)), None);
+        assert_eq!(fmt.pointer_step(&var("q"), &step("+", 4)), None);
+    }
+
+    #[test]
     fn renders_known_struct_array_field_index() {
         let def = crate::types::parse_c("struct Packet { uint32_t tag; uint16_t items[4]; }", 8, &[]).unwrap();
         let types = HashMap::from([(String::from("p"), String::from("struct Packet *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[def] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[def] };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(6)))), 2);
         assert_eq!(fmt.show(&expression), "p->items[1]");
     }
@@ -7348,7 +20449,7 @@ mod tests {
         let def = crate::types::parse_c("struct Packet { uint16_t items[4]; }", 8, &[]).unwrap();
         let types = HashMap::from([(String::from("p"), String::from("struct Packet *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[def] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[def] };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(0)))), 2);
         assert_eq!(fmt.show(&expression), "p->items[0]");
     }
@@ -7359,9 +20460,13 @@ mod tests {
         let outer = crate::types::parse_c("struct Outer { struct Inner inner; }", 8, &[inner.clone()]).unwrap();
         let types = HashMap::from([(String::from("p"), String::from("struct Outer *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[inner, outer] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[inner, outer] };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(4)))), 4);
         assert_eq!(fmt.show(&expression), "p->inner.value");
+        let first = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(0)))), 4);
+        assert_eq!(fmt.show(&first), "p->inner.tag");
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(var("p")), 4)), "p->inner.tag");
+        assert!(fmt.member_load_type(&var("p"), 8).is_none());
     }
 
     #[test]
@@ -7370,7 +20475,7 @@ mod tests {
         let outer = crate::types::parse_c("struct Batch { struct Item items[2]; }", 8, &[inner.clone()]).unwrap();
         let types = HashMap::from([(String::from("p"), String::from("struct Batch *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[inner, outer] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[inner, outer] };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(12)))), 4);
         assert_eq!(fmt.show(&expression), "p->items[1].value");
     }
@@ -7380,7 +20485,7 @@ mod tests {
         let item = crate::types::parse_c("struct Item { uint32_t id; uint32_t value; }", 8, &[]).unwrap();
         let types = HashMap::from([(String::from("p"), String::from("struct Item *"))]);
         let empty = HashMap::new();
-        let fmt = Fmt { rename: &empty, types: &types, structs: &[item] };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[item] };
         let scaled = Ex::Bin("*", Box::new(var("i")), Box::new(Ex::Num(8)));
         let address = Ex::Bin("+", Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(scaled))), Box::new(Ex::Num(4)));
         let expression = Ex::Deref(Box::new(address), 4);
@@ -7395,6 +20500,208 @@ mod tests {
     }
 
     #[test]
+    fn renders_variable_multidimensional_member_indices() {
+        let def = crate::types::parse_c("struct Grid { uint32_t cells[2][3]; };", 8, &[]).unwrap();
+        let types = HashMap::from([(String::from("p"), String::from("struct Grid *"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[def] };
+        let access = |stride, offset| {
+            let scaled = Ex::Bin("*", Box::new(var("i")), Box::new(Ex::Num(stride)));
+            let base = Ex::Bin("+", Box::new(var("p")), Box::new(scaled));
+            Ex::Deref(Box::new(Ex::Bin("+", Box::new(base), Box::new(Ex::Num(offset)))), 4)
+        };
+        assert_eq!(fmt.show(&access(12, 8)), "p->cells[i][2]");
+        assert_eq!(fmt.show(&access(4, 12)), "p->cells[1][i]");
+        assert!(fmt.multidimensional_member(&fmt.structs[0], 0, &[(var("i"), 8)], 0).is_none());
+        let row = Ex::Bin("*", Box::new(var("i")), Box::new(Ex::Num(12)));
+        let col = Ex::Bin("*", Box::new(var("j")), Box::new(Ex::Num(4)));
+        let address = Ex::Bin("+", Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(row))), Box::new(col));
+        assert!(fmt.variable_struct_field(&address, 1).is_none());
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(address), 4)), "p->cells[i][j]");
+    }
+
+    #[test]
+    fn only_drops_guarded_unsigned_divisions_of_plain_values() {
+        let a = Ex::Cast("uint32_t", Box::new(var("a")));
+        let b = Ex::Cast("uint32_t", Box::new(var("b")));
+        let division = bin("/", a.clone(), b.clone());
+        assert!(!observable_eval(&tern(bin("==", b.clone(), Ex::Num(0)), Ex::Num(0), division.clone())));
+        assert!(observable_eval(&division));
+        assert!(observable_eval(&tern(bin("==", a, Ex::Num(0)), Ex::Num(0), division)));
+        let call = Ex::Call(Box::new(var("read_value")), vec![]);
+        let numerator = Ex::Cast("uint32_t", Box::new(call));
+        assert!(observable_eval(&tern(bin("==", b.clone(), Ex::Num(0)), Ex::Num(0), bin("/", numerator, b))));
+    }
+
+    #[test]
+    fn dereference_inference_respects_machine_load_width() {
+        let types = HashMap::from([
+            ("wide".into(), "uint64_t *".into()),
+            ("callback_slot".into(), "int **".into()),
+        ]);
+        let rename = HashMap::new();
+        let abi = ScalarAbi::default_for_helpers();
+        let fmt = Fmt { lookup_table: None, abi, big_endian: false, rename: &rename, types: &types, structs: &[] };
+        for (name, width, expected) in [
+            ("wide", 8, "uint64_t"),
+            ("wide", 4, "uint32_t"),
+            ("callback_slot", 1, "uint8_t"),
+        ] {
+            let expression = Ex::Deref(Box::new(var(name)), width);
+            assert_eq!(fmt.expression_type(&expression).as_deref(), Some(expected));
+            assert_eq!(render_expression_type(&expression, &types, &[], abi).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn folds_boolean_comparisons_and_short_circuit_values() {
+        let condition = bin(">", var("a"), Ex::Num(0));
+        let arm = bin("<", Ex::Call(Box::new(var("read_value")), vec![]), Ex::Num(5));
+        assert_eq!(bin("!=", condition.clone(), Ex::Num(0)), condition);
+        assert_eq!(bin("==", condition.clone(), Ex::Num(0)), un("!", condition.clone()));
+        assert_eq!(bin("==", Ex::Num(1), condition.clone()), condition);
+        assert_eq!(bin("!=", Ex::Num(1), condition.clone()), un("!", condition.clone()));
+        assert_eq!(tern(condition.clone(), arm.clone(), Ex::Num(0)),
+            bin("&&", condition.clone(), arm.clone()));
+        assert_eq!(tern(condition.clone(), Ex::Num(1), arm.clone()),
+            bin("||", condition.clone(), arm.clone()));
+        assert_eq!(tern(condition.clone(), Ex::Num(0), arm.clone()),
+            bin("&&", un("!", condition.clone()), arm.clone()));
+        assert_eq!(tern(condition.clone(), arm.clone(), Ex::Num(1)),
+            bin("||", un("!", condition), arm));
+        // An arbitrary integer arm must retain its value, even when nonzero.
+        assert!(matches!(tern(var("a"), var("b"), Ex::Num(0)), Ex::Tern(..)));
+    }
+
+    #[test]
+    fn factors_signed_address_indices_without_crossing_narrow_arithmetic() {
+        let signed = Ex::Cast("int32_t", Box::new(var("i")));
+        let triple = Ex::Bin("+", Box::new(signed.clone()),
+            Box::new(Ex::Bin("*", Box::new(signed.clone()), Box::new(Ex::Num(2)))));
+        let scaled = |v| Ex::Bin("*", Box::new(v), Box::new(Ex::Num(4)));
+        let (index, stride) = super::scaled_address_index(&scaled(triple.clone()), 64).unwrap();
+        assert_eq!(stride, 12);
+        assert_eq!(index, Ex::Cast("int64_t", Box::new(signed)));
+        let wrapped = Ex::Cast("uint32_t", Box::new(triple));
+        let (_, stride) = super::scaled_address_index(&scaled(wrapped), 64).unwrap();
+        assert_eq!(stride, 4);
+    }
+
+    #[test]
+    fn renders_record_array_with_indexed_matrix_member() {
+        let def = crate::types::parse_c("struct Grid { uint32_t cells[2][3]; uint32_t end; };", 8, &[]).unwrap();
+        let types = HashMap::from([(String::from("p"), String::from("struct Grid *"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &[def] };
+        let scaled = |name, stride| Ex::Bin("*", Box::new(var(name)), Box::new(Ex::Num(stride)));
+        let base = Ex::Bin("+", Box::new(var("p")), Box::new(scaled("i", 28)));
+        let row = Ex::Bin("+", Box::new(base), Box::new(scaled("j", 12)));
+        let address = Ex::Bin("+", Box::new(row), Box::new(scaled("k", 4)));
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(address.clone()), 4)), "p[i].cells[j][k]");
+        assert!(fmt.variable_struct_field(&address, 2).is_none());
+    }
+
+    #[test]
+    fn indexed_loads_preserve_machine_access_width() {
+        let types = HashMap::from([("p".into(), "int32_t *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false,
+            rename: &rename, types: &types, structs: &[] };
+        let address = Ex::Bin("+", Box::new(var("p")),
+            Box::new(Ex::Bin("*", Box::new(var("i")), Box::new(Ex::Num(4)))));
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(address.clone()), 4)), "p[i]");
+        let byte = fmt.show(&Ex::Deref(Box::new(address), 1));
+        assert!(byte.contains("int8_t") && !byte.contains("p[i]"), "{byte}");
+    }
+
+    #[test]
+    fn flexible_array_indices_preserve_machine_access_width() {
+        let def = crate::types::parse_c("struct Flex { int count; int values[]; };", 8, &[]).unwrap();
+        let types = HashMap::from([("p".into(), "struct Flex *".into())]);
+        let rename = HashMap::new();
+        let definitions = [def];
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false,
+            rename: &rename, types: &types, structs: &definitions };
+        let index = Ex::Bin("*", Box::new(var("i")), Box::new(Ex::Num(4)));
+        let base = Ex::Bin("+", Box::new(var("p")), Box::new(index));
+        let address = Ex::Bin("+", Box::new(base), Box::new(Ex::Num(4)));
+        assert_eq!(fmt.variable_struct_field(&address, 4).as_deref(), Some("p->values[i]"));
+        assert!(fmt.variable_struct_field(&address, 1).is_none());
+    }
+
+    #[test]
+    fn flexible_record_array_checks_nested_field_width() {
+        let pair = crate::types::parse_c("struct Pair { int x; int y; };", 8, &[]).unwrap();
+        let flex = crate::types::parse_c("struct Flex { int count; struct Pair values[]; };", 8, &[pair.clone()]).unwrap();
+        let definitions = [pair, flex];
+        let types = HashMap::from([("p".into(), "struct Flex *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false,
+            rename: &rename, types: &types, structs: &definitions };
+        let index = Ex::Bin("*", Box::new(var("i")), Box::new(Ex::Num(8)));
+        let base = Ex::Bin("+", Box::new(var("p")), Box::new(index));
+        let address = Ex::Bin("+", Box::new(base), Box::new(Ex::Num(8)));
+        assert_eq!(fmt.variable_struct_field(&address, 4).as_deref(), Some("p->values[i].y"));
+        assert!(fmt.variable_struct_field(&address, 1).is_none());
+    }
+
+    #[test]
+    fn resolves_array_typedefs_for_frame_recovery() {
+        let row = crate::types::parse_c("typedef int Row[3];", 8, &[]).unwrap();
+        let matrix = crate::types::parse_c("typedef Row Matrix[2];", 8, &[row.clone()]).unwrap();
+        let definitions = [row, matrix];
+        assert_eq!(super::fixed_scalar_array("Row", &definitions, 8), Some((vec![3], 3, 4)));
+        // A nested array typedef retains its element spelling until expanded.
+        assert_eq!(super::fixed_scalar_array("Matrix", &definitions, 8), Some((vec![2, 3], 6, 4)));
+        assert_eq!(super::expanded_array_shape("Row[2]", &definitions), Some(("int".into(), vec![2, 3])));
+        let types = HashMap::from([("p".into(), "Matrix *".into())]);
+        let rename = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &types, structs: &definitions };
+        let scaled = |name, stride| Ex::Bin("*", Box::new(var(name)), Box::new(Ex::Num(stride)));
+        let address = Ex::Bin("+", Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(scaled("i", 24)))), Box::new(scaled("j", 12)));
+        let address = Ex::Bin("+", Box::new(address), Box::new(scaled("k", 4)));
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(address), 4)), "p[i][j][k]");
+        let grid = crate::types::parse_c("struct Grid { Matrix cells; };", 8, &definitions).unwrap();
+        let types = HashMap::from([("g".into(), "struct Grid".into())]);
+        let defs = [definitions[0].clone(), definitions[1].clone(), grid];
+        let member = |path| Ex::Member(Box::new(var("g")), path);
+        assert_eq!(super::render_expression_type(&member("cells[1]".into()), &types, &defs,
+            ScalarAbi::default_for_helpers()).as_deref(), Some("int[3]"));
+        assert_eq!(super::render_expression_type(&member("cells[1][2]".into()), &types, &defs,
+            ScalarAbi::default_for_helpers()).as_deref(), Some("int"));
+    }
+
+    #[test]
+    fn recovers_exact_nested_member_load_types() {
+        let inner = crate::types::parse_c("struct Inner { float value; int *next; };", 8, &[]).unwrap();
+        let outer = crate::types::parse_c("struct Outer { struct Inner items[2]; };", 8, &[inner.clone()]).unwrap();
+        let defs = [inner, outer];
+        let types = HashMap::from([(String::from("p"), String::from("struct Outer *"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &defs };
+        let load = |offset, size| Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(offset)))), size);
+        assert_eq!(fmt.expression_type(&load(16, 4)).as_deref(), Some("float"));
+        let address = Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(16)));
+        let cast = Ex::Cast("float *", Box::new(address.clone()));
+        assert_eq!(fmt.show(&Ex::Deref(Box::new(cast.clone()), 4)), "p->items[1].value");
+        assert_eq!(fmt.member_load_type(&cast, 4).as_deref(), Some("float"));
+        assert!(fmt.typed_member_address(&Ex::Cast("uint32_t *", Box::new(address)), 4).is_none());
+        assert_eq!(fmt.expression_type(&load(24, 8)).as_deref(), Some("int*"));
+        assert_ne!(fmt.expression_type(&load(24, 4)).as_deref(), Some("int*"));
+        let out = BlockOut {
+            stmts: vec![(0, Stmt::Assign(var("next"), load(24, 8))),
+                        (1, Stmt::Assign(var("value"), Ex::Deref(Box::new(var("next")), 4)))],
+            defs: BTreeMap::new(), uses: BTreeSet::new(),
+            term: Term::Ret(Some(var("value"))), term_addr: 2,
+        };
+        let inferred = infer_render_types_with_seeds(&[out], types.clone(), &defs, ScalarAbi::default_for_helpers());
+        assert_eq!(inferred.get("next").map(String::as_str), Some("int*"));
+        assert_eq!(inferred.get("value").map(String::as_str), Some("int"));
+        let chained = Ex::Deref(Box::new(load(24, 8)), 4);
+        assert_eq!(render_expression_type(&chained, &types, &defs, ScalarAbi::default_for_helpers()).as_deref(), Some("int"));
+    }
+
+    #[test]
     fn resolves_struct_field_through_typedef_alias() {
         let base = crate::types::parse_c("struct Inner { uint32_t value; }", 8, &[]).unwrap();
         let alias = crate::types::parse_c("typedef struct Inner InnerAlias;", 8, &[base.clone()]).unwrap();
@@ -7403,9 +20710,9 @@ mod tests {
         let outer_alias = crate::types::parse_c("typedef struct Outer OuterAlias;", 8, &[base.clone(), alias.clone(), outer.clone()]).unwrap();
         let empty = HashMap::new();
         let defs = vec![base, alias, outer, outer_alias];
-        let fmt = Fmt { rename: &empty, types: &types, structs: &defs };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &defs };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(0)))), 4);
-        assert_eq!(fmt.show(&expression), "p->inner");
+        assert_eq!(fmt.show(&expression), "p->inner.value");
     }
 
     #[test]
@@ -7415,7 +20722,7 @@ mod tests {
         let types = HashMap::from([(String::from("p"), String::from("OuterPtr"))]);
         let empty = HashMap::new();
         let defs = vec![outer, pointer];
-        let fmt = Fmt { rename: &empty, types: &types, structs: &defs };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &defs };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(0)))), 4);
         assert_eq!(fmt.show(&expression), "p->value");
     }
@@ -7428,9 +20735,69 @@ mod tests {
         let types = HashMap::from([(String::from("p"), String::from("OuterPtr"))]);
         let empty = HashMap::new();
         let defs = vec![outer, named, pointer];
-        let fmt = Fmt { rename: &empty, types: &types, structs: &defs };
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &empty, types: &types, structs: &defs };
         let expression = Ex::Deref(Box::new(Ex::Bin("+", Box::new(var("p")), Box::new(Ex::Num(0)))), 4);
         assert_eq!(fmt.show(&expression), "p->value");
+    }
+
+    #[test]
+    fn pointer_typedef_pointees_keep_their_pointer_level() {
+        let record = crate::types::parse_c("struct Outer { uint32_t value; }", 8, &[]).unwrap();
+        let pointer = crate::types::parse_c("typedef struct Outer *OuterPtr;", 8, &[record.clone()]).unwrap();
+        let alias = crate::types::parse_c("typedef OuterPtr OtherPtr;", 8, &[record.clone(), pointer.clone()]).unwrap();
+        let defs = vec![record, pointer, alias];
+        assert_eq!(pointer_target_type("OtherPtr", &defs).as_deref(), Some("struct Outer"));
+        let target = pointer_target_type("OtherPtr *", &defs).unwrap();
+        assert!(is_pointer_type(&target, &defs), "{target}");
+        assert_eq!(pointer_target_type(&target, &defs).as_deref(), Some("struct Outer"));
+        let types = HashMap::from([(String::from("p"), String::from("OtherPtr *"))]);
+        let empty = HashMap::new();
+        let fmt = Fmt { lookup_table: None, abi: ScalarAbi { pointer_bits: Some(64), ..ScalarAbi::default_for_helpers() }, big_endian: false,
+            rename: &empty, types: &types, structs: &defs };
+        let pointer_load = Ex::Deref(Box::new(var("p")), 8);
+        assert!(fmt.expression_type(&pointer_load).is_some_and(|ty| is_pointer_type(&ty, &defs)));
+        let value = Ex::Deref(Box::new(pointer_load), 4);
+        assert_eq!(fmt.expression_type(&value).as_deref(), Some("uint32_t"));
+    }
+
+    #[test]
+    fn x86_byte_swap_uses_the_operand_width() {
+        for (width, builtin, ty) in [(2, "__builtin_bswap16", "uint16_t"),
+            (4, "__builtin_bswap32", "uint32_t"), (8, "__builtin_bswap64", "uint64_t")] {
+            assert_eq!(x86_byte_swap(var("value"), width),
+                Ex::Call(Box::new(var(builtin)), vec![Ex::Cast(ty, Box::new(var("value")))]));
+        }
+    }
+
+    #[test]
+    fn x86_bit_counts_replace_only_defined_flags() {
+        use iced_x86::ConditionCode as C;
+        let count = Flags::X86BitCount { zero: var("zero"), carry: Some(var("carry")), clear_others: false };
+        assert_eq!(cc_expr(C::e, &count), var("zero"));
+        assert_eq!(cc_expr(C::b, &count), var("carry"));
+        assert!(matches!(cc_expr(C::s, &count), Ex::Raw(_)));
+        let scan = Flags::X86BitCount { zero: var("zero"), carry: None, clear_others: false };
+        assert_eq!(cc_expr(C::e, &scan), var("zero"));
+        assert!(matches!(cc_expr(C::b, &scan), Ex::Raw(_)));
+        let pop = Flags::X86BitCount { zero: var("zero"), carry: Some(Ex::Num(0)), clear_others: true };
+        assert_eq!(cc_expr(C::b, &pop), Ex::Num(0));
+        assert_eq!(cc_expr(C::s, &pop), Ex::Num(0));
+        assert_eq!(cc_expr(C::np, &pop), Ex::Num(1));
+        assert_eq!(cc_expr(C::le, &pop), var("zero"));
+    }
+
+    #[test]
+    fn x86_accumulator_sign_extensions_are_lifted() {
+        let bin = raw_binary(&RawSpec {
+            path: "sign-extend".into(), name: "sign-extend".into(), arch: Arch::X64, big: false,
+            // mov rax, rdi; cbw; cwde; cdqe; ret
+            segs: vec![(0x1000, vec![0x48, 0x89, 0xF8, 0x66, 0x98, 0x98, 0x48, 0x98, 0xC3])],
+            entry: Some(0x1000), format: "test".into(),
+        });
+        let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        let text = render_text(&decompile(&bin, &an, &an.names, an.functions.get(&0x1000).unwrap(), crate::detect::CallConv::SysV64, ""));
+        assert!(text.contains("int8_t") && text.contains("int16_t") && !text.contains("// cbw") && !text.contains("// cwde"),
+            "unexpected sign extension:\n{text}");
     }
 
     #[test]
@@ -7442,7 +20809,7 @@ mod tests {
         let an = analyze(&bin, &Settings { min_string_len: 5, extra_functions: vec![], data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
         let f = an.functions.get(&0x1000).unwrap();
         let text = render_text(&decompile(&bin, &an, &an.names, f, crate::detect::CallConv::SysV64, ""));
-        assert!(text.contains("__sign_extend_high"), "unexpected pseudocode:\n{text}");
+        assert!(text.contains("/") && !text.contains("__wide_dividend"), "unexpected pseudocode:\n{text}");
     }
 
     #[test]
@@ -7501,16 +20868,15 @@ mod tests {
         let enum_constants = HashMap::new();
         let rename = HashMap::from([(String::from("rax"), String::from("i"))]);
         let switches = HashMap::new();
-        let switch_case_indices = HashMap::new();
         let mut emit = Emit {
             f: &function, outs: &outs,
             mat: vec![vec![], vec![], vec![], vec![(RAX, Ex::Bin("+", Box::new(var("rax")), Box::new(Ex::Num(1))))], vec![]],
             idx: (0..5).map(|i| (0x1000 + i as u64, i)).collect(),
-            fmt: Fmt { rename: &rename, types: &empty, structs: &[] },
+            fmt: Fmt { lookup_table: None, abi: ScalarAbi::default_for_helpers(), big_endian: false, rename: &rename, types: &empty, structs: &[] },
             lines: vec![], labels: HashSet::new(), suppress: HashSet::new(),
             suppressed_stmts: HashSet::new(), suppressed_mat: HashSet::new(), open: HashSet::new(), loops: HashMap::new(),
-            done: HashSet::new(), switches: &switches,
-            switch_case_indices: &switch_case_indices, enum_constants: &enum_constants,
+            done: HashSet::new(), switches: &switches, switch_bases: &HashMap::new(),
+            enum_constants: &enum_constants,
             enum_return: None, enum_vars: HashMap::new(),
         };
 

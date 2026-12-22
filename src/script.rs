@@ -414,7 +414,9 @@ pub fn run(src: &str, snap: Snap, hook: Option<&str>) -> Output {
             let values: Array = t.enum_values.iter().map(|v| {
                 let mut value = Map::new();
                 value.insert("name".into(), Dynamic::from(v.name.clone()));
-                value.insert("value".into(), Dynamic::from(v.value as INT));
+                value.insert("value".into(), if let Ok(number) = INT::try_from(v.value) {
+                    Dynamic::from(number)
+                } else { Dynamic::from(v.value.to_string()) });
                 Dynamic::from_map(value)
             }).collect();
             m.insert("values".into(), Dynamic::from(values));
@@ -449,6 +451,8 @@ pub fn run(src: &str, snap: Snap, hook: Option<&str>) -> Output {
             let mut m = Map::new();
             m.insert("addr".into(), Dynamic::from(item.addr as INT));
             m.insert("name".into(), Dynamic::from(item.name.clone()));
+            if let Some(target) = &item.forwarder { m.insert("forwarder".into(), Dynamic::from(target.clone())); }
+            if let Some(ordinal) = item.ordinal { m.insert("ordinal".into(), Dynamic::from(ordinal as INT)); }
             Dynamic::from_map(m)
         }).collect()
     });
@@ -576,8 +580,9 @@ impl LensApp {
         for (target, sources) in &xrefs {
             for source in sources { out_xrefs.entry(*source).or_default().push(*target); }
         }
+        let mut callee_cache = crate::decomp::CalleeSummaryCache::default();
         let pseudocode = l.an.functions.values().filter(|f| f.kind != FuncKind::Import).map(|f| {
-            let d = crate::decomp::decompile_with_variable_types(&l.bin, &l.an, &l.names, f, l.det.conv, "", &l.ann.structs, &l.ann.var_types);
+            let d = crate::decomp::decompile_with_cached_callees(&l.bin, &l.an, &l.names, f, l.det.conv, "", &l.ann.structs, &l.ann.var_types, &mut callee_cache);
             (f.start, crate::decomp::render_text(&d))
         }).collect();
         let mut applied_types: HashMap<u64, String> = l.ann.applied.iter().cloned().collect();

@@ -62,19 +62,31 @@ impl LensApp {
         let mut refonts = false;
         let mut dirty = false;
         let mut zoom = self.prefs.zoom;
-        egui::Window::new("Settings").open(&mut open).default_width(560.0).default_height(520.0).show(ctx, |ui| {
-            ui.horizontal(|ui| {
+        let center = ctx.content_rect().center();
+        egui::Window::new("Settings").open(&mut open).collapsible(false)
+            .default_pos(center - egui::vec2(280.0, 220.0))
+            .default_width(560.0).default_height(440.0).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 for (i, t) in ["General", "Fonts", "Keys", "Assistants", "Updates"].iter().enumerate() {
-                    if ui.selectable_label(self.sui.tab == i, RichText::new(*t).strong()).clicked() {
+                    let selected = self.sui.tab == i;
+                    let text = RichText::new(*t).strong().color(if selected { p.accent } else { p.muted });
+                    let button = egui::Button::new(text)
+                        .fill(if selected { p.accent_soft } else { p.panel_alt })
+                        .stroke(Stroke::new(1.0, if selected { p.accent } else { p.border }))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(egui::vec2(0.0, 28.0));
+                    if ui.add(button).clicked() {
                         self.sui.tab = i;
                     }
                 }
             });
+            ui.add_space(4.0);
             ui.separator();
             let head = |ui: &mut egui::Ui, t: &str| {
                 ui.add_space(8.0);
-                ui.label(RichText::new(t).strong().color(p.muted));
-                ui.add_space(2.0);
+                ui.label(RichText::new(t).strong().color(p.accent));
+                ui.add_space(4.0);
             };
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.sui.tab {
                 0 => {
@@ -181,8 +193,14 @@ impl LensApp {
                     if ui.button("Reset all keys").clicked() { self.prefs.keys.clear(); dirty = true; }
                 }
                 3 => {
-                    ui.label(RichText::new("Chat about the open program with Claude Code, Codex or any command-line tool. The question and the current function go to the command on standard input; its answer appears in the chat panel. Claude Code and Codex use their own signed-in CLI accounts, so Lens does not need a separate AI API key. Lens gives Claude Code and Codex its own analysis tools, so they can look around the program, move your view and edit your notes (Cmd+Z undoes). Claude gets no other tools; Codex runs in a read-only sandbox. Check sign-in verifies the CLI; Send test prompt makes one short live request and may use your account usage. Sign in with `claude auth login` or `codex login`. Lens also includes a local MCP server for using binary analysis tools directly from Codex or Claude Code; see the README for setup.").color(p.muted));
-                    ui.add_space(6.0);
+                    head(ui, "Assistant integrations");
+                    ui.label(RichText::new("Configure the command-line assistants available in the chat panel.").color(p.muted));
+                    ui.collapsing("Sign-in, permissions and usage", |ui| {
+                        ui.label(RichText::new("Sign in with claude auth login or codex login. Each CLI uses its own account. Test checks the installation and sign-in. Send test prompt makes a live request that may use account usage.").color(p.muted));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Claude Code and Codex can use Lens analysis tools and edit local notes. Claude has no other tools. Codex runs in a read-only sandbox. Custom commands receive the prompt on standard input. See the README for MCP setup.").color(p.muted));
+                    });
+                    ui.add_space(8.0);
                     let mut remove: Option<usize> = None;
                     for (i, it) in self.prefs.integrations.iter_mut().enumerate() {
                         egui::Frame::new().fill(p.panel_alt).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -343,7 +361,6 @@ impl LensApp {
                 if let Some(command) = custom::with_lens_tools(&it.command, &exe.to_string_lossy(), &args) {
                     it.command = command;
                     self.ai.bridge = Some(bridge);
-                    self.sync_bridge();
                     tools = true;
                 }
             }
@@ -386,7 +403,7 @@ impl LensApp {
                 }
             }
         }
-        self.sync_bridge();
+        self.sync_bridge(ctx);
         if let Some(result) = finished {
             self.ai.bridge = None;
             let index = self.ai.streaming_message.take();

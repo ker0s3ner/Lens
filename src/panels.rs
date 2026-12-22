@@ -11,6 +11,50 @@ use eframe::egui::{
 };
 use std::sync::atomic::Ordering;
 
+pub const WORKSPACE_MENUS: [&str; 7] = ["File", "Edit", "View", "Navigate", "Analysis", "Assistant", "Help"];
+
+fn visible_menu_count(widths: &[f32], more_width: f32, available: f32) -> usize {
+    if widths.iter().sum::<f32>() <= available { return widths.len(); }
+    let mut remaining = available - more_width;
+    widths.iter().take_while(|width| {
+        if **width > remaining { return false; }
+        remaining -= **width;
+        true
+    }).count()
+}
+
+fn workspace_section(menu: &str, item: &str) -> Option<&'static str> {
+    Some(match (menu, item) {
+        ("File", "Hex to Code…") => "CONVERSION",
+        ("File", "Show in folder") => "FILE LOCATION",
+        ("File", "Close program") => "CLOSE",
+        ("View", "Outline") => "WORKSPACE PANELS",
+        ("Navigate", "Commands…") => "WORKSPACE",
+        ("Navigate", "Annotate") => "EDIT AT CURSOR",
+        ("Navigate", "Sidebar") => "PANELS",
+        ("Analysis", "Debugger…") => "DEBUGGING & PATCHES",
+        ("Analysis", "Script…") => "EXTENSIONS",
+        ("Analysis", "Learn signatures…") => "SIGNATURES",
+        ("Analysis", "Re-analyse") => "REFRESH",
+        ("Help", "All releases") => "RELEASES & FEEDBACK",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod menu_width_tests {
+    use super::visible_menu_count;
+
+    #[test]
+    fn reserves_space_for_overflow_only_when_needed() {
+        let widths = [50.0, 60.0, 80.0];
+        assert_eq!(visible_menu_count(&widths, 55.0, 190.0), 3);
+        assert_eq!(visible_menu_count(&widths, 55.0, 189.0), 2);
+        assert_eq!(visible_menu_count(&widths, 55.0, 100.0), 0);
+        assert_eq!(visible_menu_count(&[], 55.0, 0.0), 0);
+    }
+}
+
 impl LensApp {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
@@ -47,9 +91,13 @@ impl LensApp {
                     .collect(),
                 Side::Strings => (0..l.an.strings.len()).filter(|i| m(&l.an.strings[*i].text)).collect(),
                 Side::Imports => (0..l.bin.imports.len())
-                    .filter(|i| m(&l.bin.imports[*i].name) || m(&l.bin.imports[*i].library))
+                    .filter(|i| m(&l.bin.imports[*i].name) || m(&l.bin.imports[*i].library)
+                        || l.bin.imports[*i].version.as_deref().is_some_and(m))
                     .collect(),
-                Side::Exports => (0..l.bin.exports.len()).filter(|i| m(&l.bin.exports[*i].name)).collect(),
+                Side::Exports => (0..l.bin.exports.len()).filter(|i| m(&l.bin.exports[*i].name)
+                    || l.bin.exports[*i].version.as_deref().is_some_and(m)
+                    || l.bin.exports[*i].forwarder.as_deref().is_some_and(m)
+                    || l.bin.exports[*i].ordinal.is_some_and(|ordinal| m(&format!("#{ordinal}")))).collect(),
                 Side::Segments => (0..l.bin.segments.len()).filter(|i| m(&l.bin.segments[*i].name)).collect(),
                 Side::Names => (0..l.name_list.len())
                     .filter(|i| {
@@ -103,11 +151,22 @@ impl LensApp {
                     }
                     Side::Imports => {
                         let im = &l.bin.imports[i];
-                        (im.slot, im.name.clone(), p.import_name, short_lib(&im.library))
+                        (im.slot, im.name.clone(), p.import_name, match &im.version {
+                            Some(version) => format!("{} · {version}", short_lib(&im.library)),
+                            None => short_lib(&im.library),
+                        })
                     }
                     Side::Exports => {
                         let e = &l.bin.exports[i];
-                        (e.addr, analysis::display_symbol(&e.name), p.func_name, format!("{:X}", e.addr))
+                        let name = if let Some(target) = &e.forwarder {
+                            format!("{} → {target}", analysis::display_symbol(&e.name))
+                        } else { match (&e.version, e.default_version) {
+                            (Some(version), Some(true)) => format!("{}@@{version}", analysis::display_symbol(&e.name)),
+                            (Some(version), _) => format!("{}@{version}", analysis::display_symbol(&e.name)),
+                            _ => analysis::display_symbol(&e.name),
+                        } };
+                        let name = match e.ordinal { Some(ordinal) => format!("{name}  #{ordinal}"), None => name };
+                        (e.addr, name, p.func_name, format!("{:X}", e.addr))
                     }
                     Side::Names => {
                         let a = l.name_list[i];
@@ -162,6 +221,8 @@ impl LensApp {
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
+        self.active_debug_variables = None;
+        self.active_debug_variable_indices.clear();
         let State::Ready(l) = &self.state else { return };
         let cur = self.nav.cursor;
         let project = self.project.clone();
@@ -201,6 +262,9 @@ impl LensApp {
                 }
             };
             if let Some(f) = l.an.function_containing(cur) {
+                if self.debug_variable_requested.is_some_and(|(start, _)| start != f.start) {
+                    self.debug_variable_requested = None;
+                }
                 let name = l.name(f.start).unwrap_or("?").to_string();
                 ui.label(RichText::new("FUNCTION OUTLINE").small().strong().color(p.muted));
                 ui.add(egui::Label::new(RichText::new(&name).size(17.0).strong().color(p.func_name)).truncate());
@@ -242,6 +306,82 @@ impl LensApp {
                         row(ui, "Returns", "never".into());
                     }
                 });
+                let mut debug_vars: Vec<_> = l.bin.debug_variables.iter()
+                    .filter(|variable| variable.function == f.start).collect();
+                if !debug_vars.is_empty() {
+                    debug_vars.sort_by(|a, b| (&a.name, a.parameter).cmp(&(&b.name, b.parameter)));
+                    let requested = self.debug_variables_requested.take()
+                        .filter(|(function, _)| *function == f.start).map(|(_, open)| open);
+                    ui.add_space(10.0);
+                    let response = egui::CollapsingHeader::new(format!("Debug variables · {}", debug_vars.len()))
+                        .id_salt(("debug-variables", f.start)).default_open(false).open(requested).show(ui, |ui| {
+                        ui.label(RichText::new("Source types and recorded storage locations")
+                            .small().color(p.muted));
+                        for (index, variable) in debug_vars.iter().enumerate() {
+                            let available = variable.locations.iter().any(|location|
+                                location.range.is_none_or(|(start, end)| start <= cur && cur < end));
+                            let label = format!("{} · {} · {}{}", variable.name, variable.ty, variable.source,
+                                if variable.parameter { " · parameter" } else { "" });
+                            let requested = if self.debug_variable_requested == Some((f.start, index)) {
+                                self.debug_variable_requested = None;
+                                Some(true)
+                            } else { None };
+                            let response = egui::CollapsingHeader::new(label).id_salt((f.start, index))
+                                .default_open(false).open(requested).show(ui, |ui| {
+                                if !available {
+                                    ui.label(RichText::new("No recorded location at the cursor.").small().color(p.faint));
+                                }
+                                for location in &variable.locations {
+                                    use crate::dwarf::DebugLocalLocation as L;
+                                    let storage = match location.storage {
+                                        L::Register(register) => crate::dwarf::display_register_name(l.bin.arch, register)
+                                            .unwrap_or_else(|| format!("DWARF register {register}")),
+                                        L::EntryRegister(register) => format!("entry value of {}",
+                                            crate::dwarf::display_register_name(l.bin.arch, register)
+                                                .unwrap_or_else(|| format!("DWARF register {register}"))),
+                                        L::EntryRegisterOffset { .. } => crate::dwarf::display_local_location(l.bin.arch, location.storage),
+                                        L::Constant { .. } => crate::dwarf::display_local_location(l.bin.arch, location.storage),
+                                        L::Stack(offset) => format!("stack {offset:+}"),
+                                        L::CfaStack(offset) => format!("CFA {offset:+}"),
+                                        L::CodeViewVirtualFrame(offset) => format!("CodeView VFRAME {offset:+}"),
+                                        L::FrameStack { register, offset } => {
+                                            let base = crate::dwarf::display_register_name(l.bin.arch, register)
+                                                .unwrap_or_else(|| format!("reg{register}"));
+                                            format!("{base} {offset:+}")
+                                        }
+                                        L::Composite => location.pieces.iter().map(|piece| {
+                                            let base = piece.storage.map(|s| crate::dwarf::display_local_location(l.bin.arch, s))
+                                                .unwrap_or_else(|| "unavailable".into());
+                                            let offset = piece.bit_offset.map(|n| format!(", source bit {n}")).unwrap_or_default();
+                                            format!("{base} ({}{offset} bits)", piece.size_bits)
+                                        }).collect::<Vec<_>>().join(" | "),
+                                    };
+                                    let here = location.range.is_none_or(|(start, end)| start <= cur && cur < end);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(storage).monospace()
+                                            .color(if here { p.accent } else { p.muted }));
+                                        if let Some((start, end)) = location.range {
+                                            let response = ui.small_button(format!("{start:X}–{end:X}"))
+                                                .on_hover_text("Go to the start of this location range");
+                                            if response.clicked() && l.an.function_containing(start).is_some_and(|g| g.start == f.start) {
+                                                acts.push(Action::Goto(start));
+                                            }
+                                        } else {
+                                            ui.label(RichText::new("No explicit range").small().color(p.faint));
+                                        }
+                                    });
+                                }
+                            });
+                            if egui::collapsing_header::CollapsingState::load(ui.ctx(), response.header_response.id)
+                                .is_some_and(|state| state.is_open()) {
+                                self.active_debug_variable_indices.push(index);
+                            }
+                        }
+                    });
+                    let open = egui::collapsing_header::CollapsingState::load(ui.ctx(), response.header_response.id)
+                        .is_some_and(|state| state.is_open());
+                    self.active_debug_variables = Some((f.start, open));
+                }
                 let callers = l.an.xrefs_to.get(&f.start).cloned().unwrap_or_default();
                 section(ui, &format!("Called from · {}", callers.len()));
                 if callers.is_empty() {
@@ -346,8 +486,378 @@ impl LensApp {
         self.actions.extend(acts);
     }
 
+    fn menu_disabled_reason(&self, action: &Action, needs_file: bool) -> Option<&'static str> {
+        let loaded = self.loaded();
+        if needs_file && loaded.is_none() { return Some("Open a program first."); }
+        if matches!(action, Action::SetView(View::Graph | View::Pseudo | View::Calls) | Action::ToggleGraph)
+            && !loaded.is_some_and(|l| l.an.function_containing(self.nav.cursor).is_some())
+        { return Some("Move the cursor into a function first."); }
+        match action {
+            Action::Undo if !self.undo.can_undo() => Some("There is no change to undo."),
+            Action::Redo if !self.undo.can_redo() => Some("There is no change to redo."),
+            Action::Back if self.hist_pos == 0 => Some("There is no previous location."),
+            Action::Forward if self.hist_pos + 1 >= self.history.len() => Some("There is no next location."),
+            _ => None,
+        }
+    }
+
+    fn workspace_menu_groups(&self) -> Vec<(&'static str, Vec<(&'static str, Action, bool)>)> {
+        let cursor = self.nav.cursor;
+        [
+            ("File", vec![
+                ("Open…", Action::OpenDialog, false), ("Save project…", Action::SaveProject, true),
+                ("Add file to project…", Action::AddProjectFile, true), ("Hex to Code…", Action::HexTool, false),
+                ("Export", Action::ExportC, true), ("Import names and notes…", Action::Import, true), ("Show in folder", Action::Reveal, true),
+                ("Copy SHA-256", Action::CopyHash, true), ("Close program", Action::Close, true),
+            ]),
+            ("Edit", vec![("Undo", Action::Undo, true), ("Redo", Action::Redo, true),
+                ("Rename", Action::Rename(cursor), true), ("Add note", Action::Comment(cursor), true)]),
+            ("View", vec![("Listing / Graph", Action::ToggleGraph, true),
+                ("Pseudocode", Action::SetView(View::Pseudo), true), ("Hex", Action::SetView(View::Hex), true),
+                ("Call graph", Action::SetView(View::Calls), true), ("Function map", Action::SetView(View::Map), true),
+                ("Overview", Action::SetView(View::Overview), true), ("Outline", Action::ToggleInspector, true),
+                ("Messages", Action::ToggleLog, false),
+                (if self.prefs.dark { "Switch to light mode" } else { "Switch to dark mode" }, Action::ToggleTheme, false)]),
+            ("Navigate", vec![("Go to…", Action::Jump, true), ("Back", Action::Back, true),
+                ("Forward", Action::Forward, true), ("Search…", Action::Search, true),
+                ("Commands…", Action::Palette, false), ("Who uses this", Action::Xrefs(cursor), true),
+                ("Annotate", Action::Rename(cursor), true),
+                ("Define", Action::MakeFunction(cursor), true),
+                ("Sidebar", Action::SetSide(Side::Functions), true)]),
+            ("Analysis", vec![("Types…", Action::Structs, true), ("Prototypes…", Action::Protos, true),
+                ("Lists…", Action::Lists, true), ("Compare programs…", Action::Diff, true),
+                ("Debugger…", Action::Debugger, true), ("Patch bytes…", Action::Patches, true),
+                ("Toggle breakpoint", Action::ToggleBreakpoint(cursor), true), ("Script…", Action::Script, true),
+                ("Plugins", Action::Script, true),
+                ("Learn signatures…", Action::LearnSigs, true), ("Recognise functions", Action::ApplySigs, true),
+                ("Re-analyse", Action::Reanalyze, true)]),
+            ("Assistant", vec![("Assistant panel…", Action::Assistant, false),
+                ("Ask about this function", Action::Assistant, true),
+                ("Assistant settings…", Action::SettingsTab(3), false)]),
+            ("Help", vec![("Documentation", Action::OpenUrl("https://ker0s3ner.github.io/Lens/docs.html".into()), false),
+                ("What's new", Action::ReleaseNotes, false), ("Settings…", Action::Settings, false),
+                ("Check for updates", Action::CheckUpdate, false),
+                ("All releases", Action::OpenUrl("https://github.com/ker0s3ner/Lens/releases".into()), false),
+                ("Version history", Action::OpenUrl("https://ker0s3ner.github.io/Lens/releases.html".into()), false),
+                ("Roadmap", Action::OpenUrl("https://github.com/ker0s3ner/Lens/blob/main/ROADMAP.md".into()), false),
+                ("Report a problem", Action::OpenUrl("https://github.com/ker0s3ner/Lens/issues".into()), false)]),
+        ].into_iter().collect()
+    }
+
+    /// Shared submenu definitions keep the visible menu and agent action paths aligned.
+    fn workspace_submenu(&self, menu: &str, label: &str) -> Option<(&'static str, Vec<(&'static str, Action, Option<&'static str>)>)> {
+        use crate::ida::ExportKind;
+        let cursor = self.nav.cursor;
+        Some(match (menu, label) {
+            ("Navigate", "Annotate") => ("Annotate", vec![
+                ("Rename…", Action::Rename(cursor), Some("rename")),
+                ("Add note…", Action::Comment(cursor), Some("comment")),
+                ("Bookmark", Action::Mark(cursor), Some("mark")),
+            ]),
+            ("Navigate", "Define") => ("Define", vec![
+                ("Function", Action::MakeFunction(cursor), Some("make_func")),
+                ("Data", Action::DefineData(cursor, crate::app::DataDef::Cycle), Some("data")),
+                ("Pointer", Action::DefineData(cursor, crate::app::DataDef::Pointer), Some("pointer")),
+                ("Pointer table", Action::DefinePointerTable(cursor), Some("table")),
+                ("Inferred array", Action::DefineArray(cursor), Some("array")),
+                ("String", Action::DefineData(cursor, crate::app::DataDef::Str), Some("ascii")),
+                ("Undefine", Action::DefineData(cursor, crate::app::DataDef::Undefine), Some("undef")),
+            ]),
+            ("Navigate", "Sidebar") => ("Sidebar", vec![
+                ("Functions", Action::SetSide(Side::Functions), Some("side_funcs")),
+                ("Strings", Action::SetSide(Side::Strings), Some("side_strings")),
+                ("Imports", Action::SetSide(Side::Imports), Some("side_imports")),
+                ("Exports", Action::SetSide(Side::Exports), Some("side_exports")),
+                ("Sections", Action::SetSide(Side::Segments), Some("side_segs")),
+                ("Names", Action::SetSide(Side::Names), Some("side_names")),
+                ("Bookmarks", Action::SetSide(Side::Marks), Some("side_marks")),
+            ]),
+            ("File", "Export") => ("Export", vec![
+                ("Names and notes…", Action::ExportNotes, None),
+                ("Pseudocode…", Action::ExportC, None),
+                ("Listing (.asm)…", Action::Export(ExportKind::Asm), None),
+                ("Database (JSON)…", Action::Export(ExportKind::Json), None),
+                ("Map file…", Action::Export(ExportKind::Map), None),
+                ("Call graph (.dot)…", Action::Export(ExportKind::Dot), None),
+                ("IDA script (.idc)…", Action::Export(ExportKind::Idc), None),
+                ("Ghidra script (.py)…", Action::Export(ExportKind::Ghidra), None),
+            ]),
+            _ => return None,
+        })
+    }
+
+    /// Resolve the same actions shown in the workspace menus for the window bridge.
+    pub(crate) fn workspace_menu_actions(&self, menu: &str) -> Vec<(String, Action, bool)> {
+        let mut actions = Vec::new();
+        if let Some((_, group)) = self.workspace_menu_groups().into_iter().find(|(name, _)| *name == menu) {
+            for (label, action, needs_file) in group {
+                if (menu, label) == ("Assistant", "Ask about this function") {
+                    for (index, integration) in self.prefs.integrations.iter().enumerate().filter(|(_, i)| i.enabled) {
+                        actions.push((format!("{label} / {}", integration.name), Action::AskAi(index), true));
+                    }
+                    continue;
+                }
+                if (menu, label) == ("Analysis", "Plugins") {
+                    for (name, _) in crate::script::list_plugins() {
+                        actions.push((format!("{label} / {name}"), Action::RunPlugin(name), true));
+                    }
+                    continue;
+                }
+                if let Some((heading, entries)) = self.workspace_submenu(menu, label) {
+                    for (name, action, _) in entries {
+                        actions.push((format!("{heading} / {name}"), action, true));
+                    }
+                } else {
+                    actions.push((label.to_string(), action, needs_file));
+                }
+            }
+        }
+        actions
+    }
+
+    pub(crate) fn workspace_menu_reason(&self, action: &Action, needs_file: bool) -> Option<&'static str> {
+        if matches!(action, Action::AskAi(_))
+            && !self.loaded().is_some_and(|l| l.an.function_containing(self.nav.cursor).is_some())
+        { return Some("Move the cursor into a function first."); }
+        self.menu_disabled_reason(action, needs_file)
+    }
+
+    pub(crate) fn workspace_menu_presentation(&self, action: &Action) -> (Option<String>, bool) {
+        let binding = crate::custom::action_binding(action)
+            .map(|id| crate::custom::spec(&self.prefs.keys, id))
+            .filter(|spec| !spec.is_empty())
+            .or_else(|| match action {
+                Action::Undo => Some("Cmd+Z".into()),
+                Action::Redo => Some("Cmd+Shift+Z".into()),
+                _ => None,
+            });
+        let selected = match action {
+            Action::SetView(view) => self.nav.view == *view,
+            Action::SetSide(side) => self.nav.side == *side,
+            Action::ToggleGraph => matches!(self.nav.view, View::Graph | View::Text),
+            Action::ToggleInspector => self.outline_visible(),
+            Action::ToggleLog => self.show_log,
+            _ => false,
+        };
+        (binding, selected)
+    }
+
+    /// In-window menus, available alongside the native macOS menu bar.
+    fn workspace_menu(&mut self, ui: &mut egui::Ui, preview: Option<&str>) {
+        self.active_workspace_menu = None;
+        self.active_workspace_submenu = None;
+        let requested_submenu = self.submenu_requested.clone();
+        let loaded = self.loaded().is_some();
+        let cursor = self.nav.cursor;
+        let groups = self.workspace_menu_groups();
+        let menu_text = self.p.text;
+        let menu_palette = self.p;
+        let focus_requested = self.menu_item_focus_requested.clone();
+        let mut focused_item = None;
+        let mut entry = |ui: &mut egui::Ui, menu: &str, path: &str, label: &str,
+                         shortcut: Option<&str>, enabled: bool, selected: bool, reason: Option<&str>| {
+            let key = (menu.to_string(), path.to_string());
+            let request = focus_requested.as_ref() == Some(&key);
+            let (clicked, focused) = crate::theme::menu_entry_with_focus(
+                ui, &menu_palette, label, shortcut, enabled, selected, reason, request);
+            if focused { focused_item = Some(key); }
+            clicked
+        };
+        let mut render_group = |ui: &mut egui::Ui, title: &str, items: Vec<(&str, Action, bool)>| {
+                let nested = egui::containers::menu::is_in_menu(ui);
+                let menu = ui.menu_button(egui::RichText::new(title).size(14.0).color(self.p.text), |ui| {
+                    let viewport = ui.ctx().viewport_rect();
+                    let height = (viewport.bottom() - ui.cursor().top() - 12.0)
+                        .min(viewport.height() * 0.72).max(100.0);
+                    // Popup areas initially inherit egui's 400-point height.
+                    // Expand long menus before laying out their scroll area.
+                    let sections = items.iter().filter(|(label, ..)| workspace_section(title, label).is_some()).count();
+                    let content_height = items.len() as f32 * 36.0 + 90.0 + sections as f32 * 43.0;
+                    // A popup's initial available rectangle can be shorter
+                    // than even a small menu. Reserve its content height so
+                    // the last row is fully visible after layout.
+                    ui.set_min_height(content_height.min(height));
+                    let scrollbars = if content_height > height {
+                        crate::theme::menu_scroll_style(ui, &menu_palette);
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
+                    egui::ScrollArea::vertical().max_height(height).scroll_bar_visibility(scrollbars)
+                        .auto_shrink([true, true]).show(ui, |ui| {
+                    ui.set_min_width(268.0);
+                    let heading = match title {
+                        "File" => "PROJECT FILES",
+                        "Edit" => "EDIT HISTORY & NOTES",
+                        "View" => "WORKSPACE VIEWS",
+                        "Navigate" => "LOCATIONS & DEFINITIONS",
+                        "Analysis" => "ANALYSIS TOOLS",
+                        "Assistant" => "ASSISTANT TOOLS",
+                        "Help" => "LENS HELP",
+                        _ => title,
+                    };
+                    crate::theme::menu_heading(ui, &self.p, heading);
+                    ui.separator();
+                    for (label, action, needs_file) in items {
+                        if let Some(section) = workspace_section(title, label) {
+                            ui.separator();
+                            crate::theme::menu_heading(ui, &self.p, section);
+                        }
+                        if let Some((heading, entries)) = self.workspace_submenu(title, label) {
+                            let requested = requested_submenu.as_ref().is_some_and(|(menu, sub)| menu == title && sub == heading);
+                            let rows = entries.len();
+                            let open = crate::theme::menu_submenu_requested(ui, &menu_palette, heading, requested, rows, |ui| {
+                                for (name, action, binding) in entries {
+                                    let shortcut = binding.map(|id| crate::custom::spec(&self.prefs.keys, id));
+                                    let reason = self.workspace_menu_reason(&action, true);
+                                    let (_, selected) = self.workspace_menu_presentation(&action);
+                                    if entry(ui, title, &format!("{heading} / {name}"), name, shortcut.as_deref(),
+                                        reason.is_none(), selected, reason) {
+                                        self.actions.push(action); ui.close();
+                                    }
+                                }
+                            });
+                            if open { self.active_workspace_submenu = Some(heading.to_string()); }
+                            continue;
+                        }
+                        if title == "Assistant" && label == "Ask about this function" {
+                            let in_function = self.loaded().is_some_and(|l| l.an.function_containing(cursor).is_some());
+                            ui.add_enabled_ui(loaded, |ui| {
+                                let requested = requested_submenu.as_ref().is_some_and(|(menu, sub)| menu == title && sub == "Ask about this function");
+                                let rows = self.prefs.integrations.iter().filter(|i| i.enabled).count();
+                                let open = crate::theme::menu_submenu_requested(ui, &self.p, "Ask about this function", requested, rows, |ui| {
+                                    let mut any = false;
+                                    for (index, integration) in self.prefs.integrations.iter().enumerate().filter(|(_, i)| i.enabled) {
+                                        any = true;
+                                        if entry(ui, title, &format!("{label} / {}", integration.name), &integration.name, None,
+                                            in_function, false, (!in_function).then_some("Move the cursor into a function first.")) {
+                                            self.actions.push(Action::AskAi(index)); ui.close();
+                                        }
+                                    }
+                                    if !any { ui.weak("No assistants enabled"); }
+                                });
+                                if open { self.active_workspace_submenu = Some("Ask about this function".into()); }
+                            });
+                            continue;
+                        }
+                        if title == "Analysis" && label == "Plugins" {
+                            ui.add_enabled_ui(loaded, |ui| {
+                                let requested = requested_submenu.as_ref().is_some_and(|(menu, sub)| menu == title && sub == "Plugins");
+                                let plugins = crate::script::list_plugins();
+                                let rows = plugins.len();
+                                let open = crate::theme::menu_submenu_requested(ui, &self.p, "Plugins", requested, rows, |ui| {
+                                    if plugins.is_empty() { ui.weak("No plugins installed"); }
+                                    for (name, _) in plugins {
+                                        if entry(ui, title, &format!("{label} / {name}"), &name, None, true, false, None) {
+                                            self.actions.push(Action::RunPlugin(name)); ui.close();
+                                        }
+                                    }
+                                });
+                                if open { self.active_workspace_submenu = Some("Plugins".into()); }
+                            });
+                            continue;
+                        }
+                        let disabled_reason = self.workspace_menu_reason(&action, needs_file);
+                        let available = disabled_reason.is_none();
+                        let (binding, selected) = self.workspace_menu_presentation(&action);
+                        if entry(ui, title, label, label, binding.as_deref(), available, selected, disabled_reason) {
+                            self.actions.push(action);
+                            ui.close();
+                        }
+                    }
+                    });
+                });
+                let popup = egui::Popup::menu(&menu.response);
+                if preview.is_some_and(|wanted| wanted != title) && !nested {
+                    egui::Popup::close_id(ui.ctx(), popup.get_id());
+                }
+                if preview == Some(title) {
+                    if nested {
+                        // Overflow entries are submenus of More. Their
+                        // visibility is controlled by the parent menu state.
+                        let id = egui::containers::menu::SubMenu::id_from_widget_id(menu.response.id);
+                        egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item = Some(id));
+                    } else {
+                        egui::Popup::open_id(ui.ctx(), popup.get_id());
+                    }
+                }
+                if !nested {
+                    crate::theme::menu_bar_indicator(ui, &menu_palette, &menu.response, popup.is_open());
+                }
+                if preview.is_none_or(|wanted| wanted == title)
+                    && (menu.inner.is_some() || (!nested && popup.is_open())) {
+                    self.active_workspace_menu = Some(title.to_string());
+                }
+        };
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding = egui::vec2(9.0, 5.0);
+            // Measure the actual labels so scaling and font changes also fit.
+            let widths: Vec<f32> = groups.iter().map(|(title, _)| {
+                ui.painter().layout_no_wrap(title.to_string(), egui::FontId::proportional(14.0), menu_text)
+                    .size().x + 24.0
+            }).collect();
+            let more_width = ui.painter().layout_no_wrap("More".into(), egui::FontId::proportional(14.0), menu_text)
+                .size().x + 24.0;
+            let visible = visible_menu_count(&widths, more_width, ui.available_width());
+            let mut overflow = Vec::new();
+            for (index, (title, items)) in groups.into_iter().enumerate() {
+                if index < visible { render_group(ui, title, items); }
+                else { overflow.push((title, items)); }
+            }
+            if !overflow.is_empty() {
+                let preview_in_more = overflow.iter().any(|(title, _)| preview == Some(*title));
+                let more = ui.menu_button(egui::RichText::new("More").size(14.0).color(menu_text), |ui| {
+                    for (title, items) in overflow { render_group(ui, title, items); }
+                });
+                if preview_in_more {
+                    let popup = egui::Popup::menu(&more.response);
+                    egui::Popup::open_id(ui.ctx(), popup.get_id());
+                }
+                let open = egui::Popup::menu(&more.response).is_open();
+                crate::theme::menu_bar_indicator(ui, &menu_palette, &more.response, open);
+            }
+        });
+        self.active_workspace_item = focused_item;
+        if self.active_workspace_item.is_some() && self.active_workspace_item == self.menu_item_focus_requested {
+            self.menu_item_focus_requested = None;
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
+        if ui.available_width() < 1000.0 {
+            ui.horizontal(|ui| {
+                logo(ui, &p, 22.0);
+                ui.label(RichText::new("Lens").size(16.0).strong());
+                if self.loaded().is_some() {
+                    if ui.add_enabled(self.hist_pos > 0, egui::Button::new("‹")).on_hover_text("Back").clicked() {
+                        self.actions.push(Action::Back);
+                    }
+                    if ui.add_enabled(self.hist_pos + 1 < self.history.len(), egui::Button::new("›")).on_hover_text("Forward").clicked() {
+                        self.actions.push(Action::Forward);
+                    }
+                    if ui.button("Go to…").clicked() { self.actions.push(Action::Jump); }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Open…").clicked() { self.actions.push(Action::OpenDialog); }
+                    if self.loaded().is_some() {
+                        if ui.button("Commands").clicked() { self.actions.push(Action::Palette); }
+                        if ui.selectable_label(self.outline_visible(), "Outline").clicked() {
+                            self.actions.push(Action::ToggleInspector);
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        let key = |id: &str| crate::custom::spec(&self.prefs.keys, id);
+        let jump_key = key("jump");
+        let back_key = key("back");
+        let assistant_key = key("assistant");
+        let search_key = key("search");
+        let settings_key = key("settings");
+        let palette_key = key("palette");
+        let open_key = key("open");
+        let compact = ui.available_width() < 850.0;
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             logo(ui, &p, 22.0);
@@ -355,22 +865,28 @@ impl LensApp {
             ui.add_space(8.0);
             let info = self.loaded().map(|l| (l.bin.file_name.clone(), l.bin.format.clone(), l.bin.arch_name.clone()));
             if let Some((name, fmt, arch)) = info {
-                chip(ui, &p, &name, p.text, p.panel_alt);
-                chip(ui, &p, &fmt, p.muted, p.panel);
-                chip(ui, &p, &arch, p.muted, p.panel);
+                let display_name = if compact && name.chars().count() > 18 {
+                    format!("{}…", name.chars().take(17).collect::<String>())
+                } else { name };
+                chip(ui, &p, &display_name, p.text, p.panel_alt).on_hover_text(format!("{fmt} · {arch}"));
+                if !compact {
+                    chip(ui, &p, &fmt, p.muted, p.panel);
+                    chip(ui, &p, &arch, p.muted, p.panel);
+                }
                 ui.add_space(10.0);
                 let back = self.hist_pos > 0;
                 let fwd = self.hist_pos + 1 < self.history.len();
-                if ui.add_enabled(back, egui::Button::new("‹  Back")).on_hover_text("Back (Esc)").clicked() {
+                if ui.add_enabled(back, egui::Button::new("‹  Back")).on_hover_text(format!("Back ({back_key})")).clicked() {
                     self.actions.push(Action::Back);
                 }
                 if ui.add_enabled(fwd, egui::Button::new("Forward  ›")).on_hover_text("Forward").clicked() {
                     self.actions.push(Action::Forward);
                 }
-                let search = egui::Button::new(RichText::new("Go to address or name…     G").color(p.muted))
-                    .min_size(vec2(280.0, 26.0))
+                let search_label = if compact { "Go to…".into() } else { format!("Go to address or name…     {jump_key}") };
+                let search = egui::Button::new(RichText::new(search_label).color(p.muted))
+                    .min_size(vec2(if compact { 70.0 } else { 280.0 }, 26.0))
                     .fill(p.panel_alt);
-                if ui.add(search).on_hover_text("G").clicked() {
+                if ui.add(search).on_hover_text(&jump_key).clicked() {
                     self.actions.push(Action::Jump);
                 }
             } else if let State::Loading { path, .. } = &self.state {
@@ -390,42 +906,52 @@ impl LensApp {
                 if ui.button(if p.dark { "Light" } else { "Dark" }).on_hover_text("Switch light / dark").clicked() {
                     self.actions.push(Action::ToggleTheme);
                 }
-                if ui.selectable_label(self.ai.open, "Chat").on_hover_text("Show the assistant (Cmd+L)").clicked() {
+                if ui.selectable_label(self.ai.open, "Chat").on_hover_text(format!("Show the assistant ({assistant_key})")).clicked() {
                     if self.ai.open { self.ai.open = false; } else { self.actions.push(Action::Assistant); }
                 }
                 ui.menu_button("Tools", |ui| {
-                    if ui.button("Search…   Cmd+F").clicked() { self.actions.push(Action::Search); ui.close(); }
-                    if ui.button("Hex to Code…").clicked() { self.actions.push(Action::HexTool); ui.close(); }
-                    ui.separator();
-                    if ui.button("Patch bytes…").clicked() { self.actions.push(Action::Patches); ui.close(); }
-                    if ui.button("Structs…").clicked() { self.actions.push(Action::Structs); ui.close(); }
-                    if ui.button("Debugger…").clicked() { self.actions.push(Action::Debugger); ui.close(); }
-                    ui.separator();
-                    if ui.button("Script…").clicked() { self.actions.push(Action::Script); ui.close(); }
-                    let plugins = crate::script::list_plugins();
-                    if !plugins.is_empty() {
-                        ui.menu_button("Plugins", |ui| {
-                            for (n, _) in plugins {
-                                if ui.button(&n).clicked() { self.actions.push(Action::RunPlugin(n)); ui.close(); }
-                            }
-                        });
+                    crate::theme::menu_heading(ui, &p, "ANALYSIS");
+                    for (label, action) in [
+                        ("Search…", Action::Search),
+                        ("Hex to Code…", Action::HexTool),
+                        ("Structs…", Action::Structs),
+                    ] {
+                        let shortcut = if label == "Search…" { Some(search_key.as_str()) } else { None };
+                        if crate::theme::menu_entry(ui, &p, label, shortcut, true) { self.actions.push(action); ui.close(); }
                     }
+                    crate::theme::menu_submenu(ui, &p, "Debug and patch", |ui| {
+                        for (label, action) in [("Debugger…", Action::Debugger), ("Patch bytes…", Action::Patches)] {
+                            if crate::theme::menu_entry(ui, &p, label, None, true) { self.actions.push(action); ui.close(); }
+                        }
+                    });
                     ui.separator();
-                    if ui.button("Learn signatures from a file…").clicked() { self.actions.push(Action::LearnSigs); ui.close(); }
-                    if ui.button("Recognise library functions").clicked() { self.actions.push(Action::ApplySigs); ui.close(); }
+                    crate::theme::menu_heading(ui, &p, "EXTENSIONS");
+                    if crate::theme::menu_entry(ui, &p, "Script…", None, true) { self.actions.push(Action::Script); ui.close(); }
+                    let plugins = crate::script::list_plugins();
+                    crate::theme::menu_submenu(ui, &p, "Plugins", |ui| {
+                        if plugins.is_empty() { ui.weak("No plugins installed"); }
+                        for (n, _) in plugins {
+                            if crate::theme::menu_entry(ui, &p, &n, None, true) { self.actions.push(Action::RunPlugin(n)); ui.close(); }
+                        }
+                    });
+                    crate::theme::menu_submenu(ui, &p, "Library signatures", |ui| {
+                        for (label, action) in [("Learn from a file…", Action::LearnSigs), ("Recognise functions", Action::ApplySigs)] {
+                            if crate::theme::menu_entry(ui, &p, label, None, true) { self.actions.push(action); ui.close(); }
+                        }
+                    });
                     ui.separator();
-                    if ui.button("Settings…   Cmd+,").clicked() { self.actions.push(Action::Settings); ui.close(); }
-                    if ui.button("Check for updates").clicked() { self.actions.push(Action::CheckUpdate); ui.close(); }
+                    if crate::theme::menu_entry(ui, &p, "Settings…", Some(&settings_key), true) { self.actions.push(Action::Settings); ui.close(); }
+                    if crate::theme::menu_entry(ui, &p, "Check for updates", None, true) { self.actions.push(Action::CheckUpdate); ui.close(); }
                 });
                 if self.loaded().is_some() {
-                    if ui.selectable_label(self.prefs.inspector, "Outline").on_hover_text("Show the function outline").clicked() {
+                    if ui.selectable_label(self.outline_visible(), "Outline").on_hover_text("Show the function outline").clicked() {
                         self.actions.push(Action::ToggleInspector);
                     }
-                    if ui.button("Commands").on_hover_text("Cmd+P / Ctrl+P").clicked() {
+                    if ui.button("Commands").on_hover_text(&palette_key).clicked() {
                         self.actions.push(Action::Palette);
                     }
                 }
-                if ui.button("Open…").on_hover_text("Cmd+O / Ctrl+O").clicked() {
+                if ui.button("Open…").on_hover_text(&open_key).clicked() {
                     self.actions.push(Action::OpenDialog);
                 }
             });
@@ -482,6 +1008,23 @@ impl LensApp {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
+        if self.compact_layout {
+            ui.horizontal(|ui| {
+                if matches!(self.state, State::Ready(_)) {
+                    ui.label(RichText::new("Ready").small().color(p.edge_taken));
+                    ui.separator();
+                    ui.label(RichText::new(format!("{:X}", self.nav.cursor)).monospace().small());
+                } else {
+                    ui.label(RichText::new("Lens").small().color(p.muted));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button(if self.show_log { "Hide messages" } else { "Messages" }).clicked() {
+                        self.actions.push(Action::ToggleLog);
+                    }
+                });
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             ui.add_space(6.0);
             match &self.state {
@@ -489,6 +1032,7 @@ impl LensApp {
                     if let Some(job) = &l.analysis_job {
                         ui.add(egui::Spinner::new().size(12.0));
                         ui.label(RichText::new(format!("Re-analysing… {} functions found ({:.0}s)", job.progress.load(Ordering::Relaxed), job.started.elapsed().as_secs_f32())).color(p.muted).small());
+                        if ui.small_button("Cancel").clicked() { self.actions.push(Action::CancelAnalysis); }
                     } else {
                         { let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 4.0, p.edge_taken); }
                         ui.label(RichText::new("Ready").color(p.muted).small());
@@ -512,6 +1056,7 @@ impl LensApp {
                         .small()
                         .color(p.muted),
                     );
+                    if ui.small_button("Cancel").clicked() { self.actions.push(Action::CancelAnalysis); }
                 }
                 State::Empty => {
                     ui.label(RichText::new(format!("Lens {}", crate::updater::CURRENT)).small().color(p.muted));
@@ -542,6 +1087,7 @@ impl LensApp {
                 ui.add_space(10.0);
                 ui.label(RichText::new(format!("Reading {}", short_path(path))).size(16.0));
                 ui.label(RichText::new(format!("{} functions found so far", progress.load(Ordering::Relaxed))).color(p.muted));
+                if ui.button("Cancel opening").clicked() { self.actions.push(Action::CancelAnalysis); }
             });
             return;
         }
@@ -776,6 +1322,7 @@ impl eframe::App for LensApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frame += 1;
+        self.compact_layout = ctx.content_rect().width() < 1000.0;
         self.char_w = ctx.fonts_mut(|f| f.glyph_width(&FontId::monospace(crate::custom::font_size()), '0'));
         self.poll();
         self.poll_update(&ctx);
@@ -785,8 +1332,47 @@ impl eframe::App for LensApp {
         }
         self.poll_menu();
         self.poll_ai(&ctx);
+        self.capture_window(&ctx);
+        if std::mem::take(&mut self.focus_requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.external_bridge.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(150)); }
         self.poll_jobs(&ctx);
         self.poll_debugger(&ctx);
+        if let Some(preview) = self.shot.as_ref().and_then(|shot| shot.menu_preview.clone()) {
+            let p = self.p;
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.add_space(24.0);
+                ui.heading("Menu component preview");
+                ui.label("In-app menu styling");
+            });
+            let compact_preview = ctx.content_rect().width() < 900.0;
+            if !compact_preview {
+            egui::Area::new(egui::Id::new("preview-context"))
+                .fixed_pos(egui::pos2(24.0, 110.0)).default_size(egui::vec2(
+                    300.0, (ctx.content_rect().height() * 0.72 + 12.0).max(100.0)
+                )).show(&ctx, |ui| {
+                    let frame = egui::Frame::menu(ui.style());
+                    frame.show(ui, |ui| {
+                        let mut actions = Vec::new();
+                        let loaded = self.loaded();
+                        let address = self.nav.cursor;
+                        let source = loaded.and_then(|l| l.bin.source_line(address));
+                        crate::views::row_menu(ui, &p, &self.prefs.keys, loaded, address, source, &mut actions);
+                    });
+                });
+            }
+            egui::Area::new(egui::Id::new("preview-tools"))
+                .fixed_pos(egui::pos2(if compact_preview { 24.0 } else { 350.0 }, 110.0))
+                .default_size(egui::vec2(if compact_preview { 400.0 } else { (ctx.content_rect().width() - 380.0).min(900.0) }, 700.0)).show(&ctx, |ui| {
+                    let frame = egui::Frame::menu(ui.style());
+                    frame.show(ui, |ui| {
+                        self.workspace_menu(ui, Some(&preview));
+                    });
+                });
+            self.screenshot_tick(&ctx);
+            return;
+        }
         if matches!(self.state, State::Loading { .. }) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -811,6 +1397,20 @@ impl eframe::App for LensApp {
         let p = self.p;
         let bar = |fill: Color32| egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(10, 6));
         egui::Panel::top("top").frame(bar(p.panel)).show(ui, |ui| self.top_bar(ui));
+        // Keep agent-opened submenus visible across egui sizing and hover
+        // passes. Clicking or pressing a key returns control to the user.
+        // Window focus can itself generate pointer movement events.
+        if ctx.input(|input| input.pointer.any_click()
+            || input.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))) {
+            self.submenu_requested = None;
+            self.menu_requested = None;
+        }
+        let requested_menu = self.menu_requested.clone()
+            .or_else(|| self.submenu_requested.as_ref().map(|(menu, _)| menu.clone()));
+        if std::mem::take(&mut self.menu_close_requested) { egui::Popup::close_all(&ctx); }
+        egui::Panel::top("workspace-menu").frame(
+            egui::Frame::new().fill(p.panel_alt).inner_margin(Margin::symmetric(10, 2))
+        ).show(ui, |ui| self.workspace_menu(ui, requested_menu.as_deref()));
         if self.loaded().is_some() {
             egui::Panel::top("band")
                 .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin::symmetric(0, 3)))
@@ -820,7 +1420,7 @@ impl eframe::App for LensApp {
         if self.show_log {
             egui::Panel::bottom("log").resizable(true).default_size(140.0).frame(bar(p.panel_alt)).show(ui, |ui| self.log_panel(ui));
         }
-        if self.ai.open {
+        if self.ai.open && !self.compact_layout {
             egui::Panel::right("assistant")
                 .resizable(true)
                 .default_size(400.0)
@@ -831,11 +1431,11 @@ impl eframe::App for LensApp {
         if self.loaded().is_some() {
             egui::Panel::left("side")
                 .resizable(true)
-                .default_size(290.0)
-                .size_range(200.0..=520.0)
+                .default_size(if self.compact_layout { 210.0 } else { 290.0 })
+                .size_range(if self.compact_layout { 180.0..=280.0 } else { 200.0..=520.0 })
                 .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin { left: 10, right: 8, top: 0, bottom: 6 }))
                 .show(ui, |ui| self.sidebar(ui));
-            if self.prefs.inspector {
+            if self.prefs.inspector && !self.compact_layout {
                 egui::Panel::right("inspector")
                     .resizable(true)
                     .default_size(300.0)
@@ -846,8 +1446,20 @@ impl eframe::App for LensApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(p.panel).inner_margin(Margin::ZERO))
                 .show(ui, |ui| self.center(ui));
+            if self.compact_layout && self.compact_inspector {
+                let mut open = true;
+                egui::Window::new("Function outline").open(&mut open)
+                    .default_width(260.0).show(&ctx, |ui| self.inspector(ui));
+                self.compact_inspector = open;
+            }
         } else {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.welcome(ui));
+        }
+        if self.ai.open && self.compact_layout {
+            let mut open = true;
+            egui::Window::new("Assistant").open(&mut open).default_width(360.0)
+                .show(&ctx, |ui| self.assistant_panel(ui));
+            self.ai.open = open && self.ai.open;
         }
         self.update_card(&ctx);
         self.track_undo();
@@ -882,7 +1494,7 @@ fn sample_path() -> Option<&'static str> {
     c.iter().copied().find(|p| std::path::Path::new(p).exists())
 }
 
-fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, bg: Color32) {
+fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, bg: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, p.border))
@@ -890,7 +1502,7 @@ fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, bg: Color32) {
         .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).color(fg).size(12.5));
-        });
+        }).response
 }
 
 fn kbd(ui: &mut egui::Ui, p: &Palette, k: &str) {

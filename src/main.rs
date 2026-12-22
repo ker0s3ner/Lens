@@ -125,7 +125,7 @@ fn cli(args: &[String]) -> bool {
     // analysis so user-created functions, data definitions, prototypes, and
     // names all participate in the same analysis/decompiler pass.
     let ann = store::load_annotations(&bin.path, bin.file_size);
-    protos::set_user(&format!("{}\n{}", bin.debug_protos, ann.protos));
+    protos::set_sources(&bin.debug_protos, &ann.protos);
     let an = analysis::analyze(&bin, &analysis::Settings { min_string_len: 5, extra_functions: ann.functions.clone(), data_defs: ann.data_defs.clone() }, std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)));
     let det = detect::detect(&bin, &an);
     if sig_apply {
@@ -172,7 +172,7 @@ fn cli(args: &[String]) -> bool {
         for (target, refs) in &an.xrefs_to { for x in refs { out_xref_details.entry(x.from).or_default().push((*target, x.kind.label().to_string())); } }
         for (target, sources) in &xrefs { for source in sources { out_xrefs.entry(*source).or_default().push(*target); } }
         let pseudocode = an.functions.values().filter(|f| f.kind != analysis::FuncKind::Import).map(|f| {
-            let d = decomp::decompile_with_variable_types(&bin, &an, &names, f, det.conv, "", &ann.structs, &ann.var_types);
+            let d = decomp::decompile_with_callee_summaries(&bin, &an, &names, f, det.conv, "", &ann.structs, &ann.var_types);
             (f.start, decomp::render_text(&d))
         }).collect();
         let snap = script::Snap {
@@ -220,6 +220,7 @@ fn cli(args: &[String]) -> bool {
             callees.dedup();
             callees
         };
+        let mut callee_cache = decomp::CalleeSummaryCache::default();
         let value = serde_json::json!({
             "schema": "lens.analysis.v1",
             "file": bin.file_name,
@@ -258,7 +259,7 @@ fn cli(args: &[String]) -> bool {
                 "thunk_target": f.thunk_target,
             })).collect::<Vec<_>>(),
             "pseudocode_records": an.functions.values().filter(|f| f.kind != analysis::FuncKind::Import).map(|function| {
-                let code = decomp::decompile_with_variable_types(&bin, &an, &names, function, det.conv, "", &ann.structs, &ann.var_types);
+                let code = decomp::decompile_with_cached_callees(&bin, &an, &names, function, det.conv, "", &ann.structs, &ann.var_types, &mut callee_cache);
                 serde_json::json!({
                     "address": function.start,
                     "name": names.get(&function.start).map(|(name, _)| name),
@@ -275,9 +276,11 @@ fn cli(args: &[String]) -> bool {
                     analysis::Flow::Normal => "normal",
                     analysis::Flow::Call => "call",
                     analysis::Flow::IndirectCall => "indirect_call",
+                    analysis::Flow::CondCall => "conditional_call",
                     analysis::Flow::Jump => "jump",
                     analysis::Flow::IndirectJump => "indirect_jump",
                     analysis::Flow::CondJump => "conditional_jump",
+                    analysis::Flow::CondRet => "conditional_return",
                     analysis::Flow::Ret => "return",
                     analysis::Flow::Stop => "stop",
                 },
@@ -327,7 +330,9 @@ fn cli(args: &[String]) -> bool {
             }))).collect::<Vec<_>>(),
             "call_site_records": an.insns.iter().filter_map(|(address, insn)| {
                 if !matches!(insn.flow, analysis::Flow::Call | analysis::Flow::IndirectCall) { return None; }
-                let target = if insn.flow == analysis::Flow::Call { Some(insn.target) } else if insn.mem != 0 { Some(insn.mem) } else { None };
+                let target = if insn.flow == analysis::Flow::Call { Some(insn.target) }
+                    else if insn.mem != 0 { Some(insn.mem) }
+                    else { analysis::riscv_direct_call_target(&bin, *address) };
                 Some(serde_json::json!({
                     "address": address,
                     "target": target,
@@ -346,7 +351,8 @@ fn cli(args: &[String]) -> bool {
             }))).chain(bin.exports.iter().map(|export| serde_json::json!({
                 "address": export.addr,
                 "name": export.name,
-                "kind": "export",
+                "kind": if export.forwarder.is_some() { "forwarder" } else { "export" },
+                "forwarder": export.forwarder,
             }))).collect::<Vec<_>>(),
             "debug_type_records": bin.debug_structs,
             "debug_prototype_records": bin.debug_protos.lines().filter(|line| !line.trim().is_empty()).map(|prototype| serde_json::json!({
@@ -384,11 +390,16 @@ fn cli(args: &[String]) -> bool {
                 "slot": i.slot,
                 "name": i.name,
                 "library": i.library,
+                "version": i.version,
                 "references": an.xrefs_to.get(&i.slot).map(|refs| refs.iter().map(|xref| xref.from).collect::<Vec<_>>()).unwrap_or_default(),
             })).collect::<Vec<_>>(),
             "export_records": bin.exports.iter().map(|e| serde_json::json!({
                 "address": e.addr,
                 "name": e.name,
+                "version": e.version,
+                "default_version": e.default_version,
+                "forwarder": e.forwarder,
+                "ordinal": e.ordinal,
                 "references": an.xrefs_to.get(&e.addr).map(|refs| refs.iter().map(|xref| xref.from).collect::<Vec<_>>()).unwrap_or_default(),
             })).collect::<Vec<_>>(),
             "library_records": bin.libraries.iter().map(|library| serde_json::json!({
@@ -468,6 +479,10 @@ fn cli(args: &[String]) -> bool {
             },
             "notes": bin.notes,
         });
+        if std::env::var("LENS_TRACE").is_ok() {
+            let (hits, misses, entries) = callee_cache.counts();
+            eprintln!("callee summaries: {hits} cache hits, {misses} analyses, {entries} cached");
+        }
         println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
     }
     if report && !json_report && script.is_none() && !sig_apply && patch.is_none() || args.iter().any(|a| a == "--report") && !json_report {
@@ -507,7 +522,7 @@ fn cli(args: &[String]) -> bool {
                 if f.kind == analysis::FuncKind::Import { continue; }
                 if std::env::var("LENS_TRACE2").is_ok() { eprintln!("start {a:X}"); }
                 let t0 = std::time::Instant::now();
-                let d = decomp::decompile_with_variable_types(&bin, &an, &names, f, det.conv, "", &ann.structs, &ann.var_types);
+                let d = decomp::decompile_with_callee_summaries(&bin, &an, &names, f, det.conv, "", &ann.structs, &ann.var_types);
                 if std::env::var("LENS_TRACE").is_ok() && t0.elapsed().as_millis() > 100 { eprintln!("{a:X} {} blocks {} insns {}ms", f.blocks.len(), f.insn_count, t0.elapsed().as_millis()); }
                 let lg = match args.iter().position(|x| x == "--lang").and_then(|i| args.get(i + 1)).map(|s| s.as_str()) { Some("python") => lang::Lang::Python, Some("rust") => lang::Lang::Rust, Some("go") => lang::Lang::Go, Some("js") => lang::Lang::JavaScript, _ => lang::Lang::C };
                 println!("{}", lang::render_text(&lang::render(&d, lg)));
@@ -534,6 +549,7 @@ fn main() -> eframe::Result {
     if cli(&args) {
         return Ok(());
     }
+    let ui_bridge = args.iter().position(|a| a == "--ui-bridge").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
     let mut screenshot: Option<String> = None;
     let mut file: Option<String> = None;
     let mut dark: Option<bool> = None;
@@ -541,6 +557,7 @@ fn main() -> eframe::Result {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--ui-bridge" => { i += 1; }
             "--screenshot" => {
                 screenshot = args.get(i + 1).cloned();
                 i += 1;
@@ -563,8 +580,15 @@ fn main() -> eframe::Result {
 
     let mut vp = egui::ViewportBuilder::default()
         .with_title("Lens")
-        .with_inner_size([1440.0, std::env::var("LENS_H").ok().and_then(|v| v.parse().ok()).unwrap_or(900.0)])
-        .with_min_inner_size([900.0, 560.0]);
+        .with_inner_size([std::env::var("LENS_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1440.0),
+            std::env::var("LENS_H").ok().and_then(|v| v.parse().ok()).unwrap_or(900.0)])
+        .with_min_inner_size([640.0, 560.0]);
+    // Without this eframe falls back to its default egui icon in the Dock / taskbar.
+    if let Ok(img) = image::load_from_memory_with_format(include_bytes!("../assets/Lens-1024.png"), image::ImageFormat::Png) {
+        let img = img.into_rgba8();
+        let (width, height) = img.dimensions();
+        vp = vp.with_icon(egui::IconData { rgba: img.into_raw(), width, height });
+    }
     if screenshot.is_some() {
         vp = vp.with_active(false);
         #[cfg(target_os = "windows")]
@@ -583,6 +607,25 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Lens",
         options,
-        Box::new(move |cc| Ok(Box::new(app::LensApp::new(cc, file, screenshot, dark, view)))),
+        Box::new(move |cc| {
+            let bridge_file = file.clone();
+            let mut app = app::LensApp::new(cc, file, screenshot, dark, view);
+            let agent_window = args.iter().any(|arg| arg == "--own-ui-bridge");
+            if agent_window {
+                app.update_hidden = true;
+            }
+            if agent_window && matches!(app.modal, Some(app::Modal::ReleaseNotes { .. })) {
+                // Leave the release marked unseen for the next desktop launch.
+                app.modal = None;
+            }
+            if let (Some(dir), Some(file)) = (ui_bridge, bridge_file) {
+                app.external_bridge = Some(if args.iter().any(|arg| arg == "--own-ui-bridge") {
+                    chat::Bridge::own(dir, file)
+                } else {
+                    chat::Bridge::attach(dir, file)
+                });
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

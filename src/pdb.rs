@@ -84,11 +84,7 @@ fn pdb_enum_declarations(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::
     declarations.extend(pdb_aliases(db).into_iter().filter_map(|(_, target, name)| {
         let target_name = if target.0 < 0x1000 { type_name(target, types) } else { types.get(&target).cloned().unwrap_or_default() };
         if target_name.is_empty() { return None; }
-        let declarator = if target_name.contains("(*)(") {
-            target_name.replacen("(*)", &format!("(*{name})"), 1)
-        } else {
-            format!("{target_name} {name}")
-        };
+        let declarator = crate::dwarf::named_type(&target_name, &name);
         Some(format!("typedef {declarator};"))
     }));
     declarations
@@ -99,14 +95,26 @@ fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex,
     let mut iter = info.iter();
     let mut lists: HashMap<pdb::TypeIndex, (Vec<(String, pdb::TypeIndex, u64)>, Option<pdb::TypeIndex>, Vec<(pdb::TypeIndex, u64)>)> = HashMap::new();
     let mut class_fields: HashMap<pdb::TypeIndex, pdb::TypeIndex> = HashMap::new();
+    let mut forward_classes: Vec<(pdb::TypeIndex, String)> = Vec::new();
+    let mut complete_classes: HashMap<String, Option<pdb::TypeIndex>> = HashMap::new();
     let mut bitfields: HashMap<pdb::TypeIndex, (u8, u8)> = HashMap::new();
     let mut enum_sizes: HashMap<pdb::TypeIndex, u32> = HashMap::new();
+    let mut enum_lists: HashMap<pdb::TypeIndex, (Vec<crate::types::EnumValue>, Option<pdb::TypeIndex>)> = HashMap::new();
+    let mut enum_records = Vec::new();
     let mut layout_sizes: HashMap<String, u32> = HashMap::new();
     let mut records = Vec::new();
     while let Ok(Some(item)) = iter.next() {
         let Ok(data) = item.parse() else { continue };
         match data {
             pdb::TypeData::FieldList(list) => {
+                let values = list.fields.iter().filter_map(|field| match field {
+                    pdb::TypeData::Enumerate(value) => Some(crate::types::EnumValue {
+                        name: value.name.to_string().into_owned(),
+                        value: value.value.to_string().parse::<i128>().ok()?,
+                    }),
+                    _ => None,
+                }).collect();
+                enum_lists.insert(item.index(), (values, list.continuation));
                 let mut fields = list.fields.iter().filter_map(|field| match field {
                     pdb::TypeData::Member(member) => Some((member.name.to_string().into_owned(), member.field_type, member.offset)),
                     _ => None,
@@ -129,8 +137,17 @@ fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex,
                 lists.insert(item.index(), (fields, list.continuation, bases));
             }
             pdb::TypeData::Class(class) if matches!(class.kind, pdb::ClassKind::Struct | pdb::ClassKind::Class | pdb::ClassKind::Interface) => {
+                let identity = class.unique_name.map(|n| format!("unique:{}", n))
+                    .unwrap_or_else(|| format!("name:{}", class.name));
+                if class.properties.forward_reference() {
+                    forward_classes.push((item.index(), identity));
+                    continue;
+                }
                 if class.size <= u32::MAX as u64 { layout_sizes.insert(format!("struct {}", class.name), class.size as u32); }
                 if let Some(fields) = class.fields {
+                    complete_classes.entry(identity).and_modify(|previous| {
+                        if *previous != Some(fields) { *previous = None; }
+                    }).or_insert(Some(fields));
                     class_fields.insert(item.index(), fields);
                     records.push((class.name.to_string().into_owned(), fields, class.size, false));
                 }
@@ -139,34 +156,46 @@ fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex,
                 bitfields.insert(item.index(), (bitfield.position, bitfield.length));
             }
             pdb::TypeData::Enumeration(enumeration) => {
+                if enumeration.properties.forward_reference() { continue; }
                 let underlying = type_name(enumeration.underlying_type, types);
-                let size = match underlying.as_str() {
-                    "char" | "int8_t" | "uint8_t" | "bool" => 1,
-                    "short" | "int16_t" | "uint16_t" => 2,
-                    "int" | "int32_t" | "uint32_t" | "float" => 4,
-                    "long" | "int64_t" | "uint64_t" | "double" => 8,
-                    _ => 0,
-                };
+                let signed = matches!(underlying.as_str(), "char" | "signed char" | "short" | "signed short"
+                    | "int" | "long" | "int8_t" | "int16_t" | "int32_t" | "int64_t");
+                let integer = signed || matches!(underlying.as_str(), "unsigned char" | "unsigned short"
+                    | "unsigned int" | "unsigned long" | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" | "bool");
+                let size = if integer { pdb_type_size(&underlying, ptr).unwrap_or(0) } else { 0 };
                 if size != 0 {
                     enum_sizes.insert(item.index(), size);
                     layout_sizes.insert(format!("enum {}", enumeration.name), size);
+                    enum_records.push((enumeration.name.to_string().into_owned(), enumeration.fields, size, signed));
                 }
             }
             pdb::TypeData::Union(union) => {
+                if union.properties.forward_reference() { continue; }
                 if union.size <= u32::MAX as u64 { layout_sizes.insert(format!("union {}", union.name), union.size as u32); }
                 records.push((union.name.to_string().into_owned(), union.fields, union.size, true));
             }
             _ => {}
         }
     }
-    records.into_iter().filter_map(|(name, field_list, size, is_union)| {
+    // Base-class records frequently reference a forward declaration. Resolve
+    // it by CodeView's unique name when available, and reject ambiguous names.
+    for (index, identity) in forward_classes {
+        if let Some(Some(fields)) = complete_classes.get(&identity) {
+            class_fields.insert(index, *fields);
+        }
+    }
+    let mut definitions: Vec<_> = records.into_iter().filter_map(|(name, field_list, size, is_union)| {
         let mut fields = Vec::new();
         let mut seen = std::collections::HashSet::new();
         collect_pdb_fields(field_list, 0, &lists, &class_fields, &mut seen, &mut fields);
         let mut out = Vec::new();
         for (field_name, field_type, offset) in fields {
-            let ty = types.get(&field_type)?.clone();
-            let field_size = if let Some(size) = type_sizes.get(&field_type) {
+            let ty = if field_type.0 < 0x1000 {
+                type_name(field_type, types)
+            } else {
+                types.get(&field_type)?.clone()
+            };
+            let underlying_size = if let Some(size) = type_sizes.get(&field_type) {
                 *size
             } else if let Some(size) = enum_sizes.get(&field_type) {
                 *size
@@ -178,18 +207,63 @@ fn pdb_structs(db: &mut pdb::PDB<std::fs::File>, types: &HashMap<pdb::TypeIndex,
             } else {
                 pdb_type_size(&ty, ptr)?
             };
+            let (field_size, bit_offset, bit_width) = if let Some(&(position, length)) = bitfields.get(&field_type) {
+                if length == 0 { continue; }
+                // CodeView positions are relative to the allocation unit.
+                // Only the bytes containing the bits belong to this field.
+                let span = pdb_bitfield_span(position, length, underlying_size)?;
+                if field_name.is_empty() { continue; }
+                (span, Some(position), Some(length))
+            } else {
+                (underlying_size, None, None)
+            };
             if field_name.is_empty()
                 || offset > u32::MAX as u64
                 || offset.checked_add(field_size as u64).filter(|end| *end <= size).is_none()
             {
                 return None;
             }
-            let (bit_offset, bit_width) = bitfields.get(&field_type).map(|(position, length)| (Some(*position), Some(*length))).unwrap_or((None, None));
             out.push(crate::types::Field { off: offset as u32, name: field_name, ty, size: field_size, bit_offset, bit_width });
         }
         if name.is_empty() || out.is_empty() || size > u32::MAX as u64 { return None; }
         Some(crate::types::StructDef { name, fields: out, size: size as u32, alignment: 0, long_size: 4, wchar_size: 2, is_union, is_enum: false, enum_values: vec![], alias_of: None })
-    }).collect()
+    }).collect();
+    for (name, first, size, signed) in enum_records {
+        if name.is_empty() { continue; }
+        let mut current = Some(first);
+        let mut seen = std::collections::HashSet::new();
+        let mut values = Vec::new();
+        let mut complete = true;
+        while let Some(index) = current {
+            if !seen.insert(index) { complete = false; break; }
+            let Some((part, next)) = enum_lists.get(&index) else { complete = false; break; };
+            values.extend(part.iter().cloned());
+            current = *next;
+        }
+        if signed {
+            let bits = size * 8;
+            let sign = 1i128 << (bits - 1);
+            let modulus = 1i128 << bits;
+            for value in &mut values {
+                if value.value >= sign && value.value < modulus {
+                    value.value -= modulus;
+                }
+            }
+        }
+        if complete && !values.is_empty() {
+            definitions.push(crate::types::StructDef {
+                name, fields: vec![], size, alignment: size, long_size: 4, wchar_size: 2,
+                is_union: false, is_enum: true, enum_values: values, alias_of: None,
+            });
+        }
+    }
+    definitions
+}
+
+fn pdb_bitfield_span(position: u8, length: u8, underlying_size: u32) -> Option<u32> {
+    let end = u32::from(position).checked_add(u32::from(length))?;
+    if length == 0 || end > underlying_size.checked_mul(8)? { return None; }
+    Some(end.div_ceil(8))
 }
 
 fn collect_pdb_fields(
@@ -274,6 +348,26 @@ fn split_pdb_function_type(ty: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn split_pdb_arguments(args: &str) -> Vec<&str> {
+    if args.trim().is_empty() { return Vec::new(); }
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut result = Vec::new();
+    for (index, ch) in args.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                result.push(args[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    result.push(args[start..].trim());
+    result
+}
+
 fn pdb_pointer_type(underlying: &str) -> String {
     if let Some((args, ret)) = split_pdb_function_type(underlying) {
         return format!("{ret} (*)({args})");
@@ -282,6 +376,30 @@ fn pdb_pointer_type(underlying: &str) -> String {
         return format!("{} (*){}", underlying[..open].trim_end(), &underlying[open..]);
     }
     format!("{underlying} *")
+}
+
+fn pdb_codeview_pointer(
+    pointer: &pdb::PointerType,
+    types: &HashMap<pdb::TypeIndex, String>,
+    method_qualifiers: &HashMap<pdb::TypeIndex, &'static str>,
+) -> String {
+    let target = type_name(pointer.underlying_type, types);
+    let owner = pointer.containing_class.map(|i| type_name(i, types)).unwrap_or_default();
+    let owner = owner.trim_start_matches("struct ").trim_start_matches("union ");
+    let result = match pointer.attributes.pointer_mode() {
+        pdb::PointerMode::MemberFunction if !owner.is_empty() => {
+            if let Some((args, ret)) = split_pdb_function_type(&target) {
+                let qualifier = method_qualifiers.get(&pointer.underlying_type).copied().unwrap_or("");
+                format!("{ret} ({owner}::*)({args}){qualifier}")
+            } else { return "void".into(); }
+        }
+        pdb::PointerMode::Member if !owner.is_empty() => format!("{target} {owner}::*"),
+        pdb::PointerMode::LValueReference => format!("{target} &"),
+        pdb::PointerMode::RValueReference => format!("{target} &&"),
+        pdb::PointerMode::Pointer => pdb_pointer_type(&target),
+        _ => return "void".into(),
+    };
+    if pointer.attributes.is_const() { crate::dwarf::qualified_type(&result, "const") } else { result }
 }
 
 fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
@@ -305,10 +423,10 @@ fn pdb_type_size(ty: &str, ptr: u32) -> Option<u32> {
     }
     if ty.ends_with('*') || ty.starts_with("fn(") || ty.contains("(*") { return Some(ptr); }
     Some(match ty {
-        "char" | "int8_t" | "uint8_t" | "bool" => 1,
-        "short" | "int16_t" | "uint16_t" | "wchar_t" | "char16_t" => 2,
-        "int" | "int32_t" | "uint32_t" | "float" | "char32_t" | "HRESULT" => 4,
-        "long" | "int64_t" | "uint64_t" | "double" => 8,
+        "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "bool" => 1,
+        "short" | "unsigned short" | "signed short" | "int16_t" | "uint16_t" | "wchar_t" | "char16_t" => 2,
+        "int" | "unsigned int" | "long" | "unsigned long" | "int32_t" | "uint32_t" | "float" | "char32_t" | "HRESULT" => 4,
+        "int64_t" | "uint64_t" | "double" => 8,
         _ => return None,
     })
 }
@@ -326,6 +444,8 @@ fn pdb_array_dimensions(extents: &[u32], element_size: u32, element_stride: u32)
         dimensions.push(count);
         previous_extent = *extent;
     }
+    // CodeView lists cumulative extents from the innermost array outward.
+    dimensions.reverse();
     Some(dimensions)
 }
 
@@ -340,7 +460,11 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
         let Ok(data) = item.parse() else { continue };
         let size = match data {
             pdb::TypeData::Primitive(primitive) => pdb_type_size(&primitive_name(primitive), ptr),
-            pdb::TypeData::Pointer(_) | pdb::TypeData::Procedure(_) => Some(ptr),
+            pdb::TypeData::Pointer(pointer) => {
+                let size = u32::from(pointer.attributes.size());
+                if size != 0 { Some(size) } else if pointer.attributes.pointer_to_member() { None } else { Some(ptr) }
+            }
+            pdb::TypeData::Procedure(_) | pdb::TypeData::MemberFunction(_) => Some(ptr),
             pdb::TypeData::Modifier(modifier) => type_sizes.get(&modifier.underlying_type).copied(),
             pdb::TypeData::Bitfield(bitfield) => type_sizes.get(&bitfield.underlying_type).copied(),
             pdb::TypeData::Class(class) => u32::try_from(class.size).ok(),
@@ -358,15 +482,16 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
     }
     let mut iter = info.iter();
     let mut out = HashMap::new();
+    let mut method_qualifiers = HashMap::new();
     while let Ok(Some(item)) = iter.next() {
         let Ok(data) = item.parse() else { continue };
         let name = match data {
             pdb::TypeData::Primitive(p) => primitive_name(p),
-            pdb::TypeData::Pointer(p) => pdb_pointer_type(&type_name(p.underlying_type, &out)),
+            pdb::TypeData::Pointer(p) => pdb_codeview_pointer(&p, &out, &method_qualifiers),
             pdb::TypeData::Modifier(m) => {
                 let mut ty = type_name(m.underlying_type, &out);
-                if m.volatile { ty = format!("volatile {ty}"); }
-                if m.constant { ty = format!("const {ty}"); }
+                if m.volatile { ty = crate::dwarf::qualified_type(&ty, "volatile"); }
+                if m.constant { ty = crate::dwarf::qualified_type(&ty, "const"); }
                 ty
             }
             pdb::TypeData::Bitfield(b) => type_name(b.underlying_type, &out),
@@ -382,11 +507,36 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
                 let Some(dimensions) = pdb_array_dimensions(&a.dimensions, element_size, stride) else { continue; };
                 if element_size == 0 || dimensions.is_empty() { continue; }
                 let suffix = dimensions.iter().map(|count| format!("[{count}]")).collect::<String>();
-                format!("{element}{suffix}")
+                // CodeView can also encode nested arrays as separate type
+                // records. The outer dimension precedes the element's own
+                // dimensions in a C declarator.
+                if let Some(open) = element.find('[') {
+                    format!("{}{suffix}{}", &element[..open], &element[open..])
+                } else {
+                    format!("{element}{suffix}")
+                }
             }
             pdb::TypeData::Procedure(p) => {
                 let ret = p.return_type.map(|i| type_name(i, &out)).unwrap_or_else(|| "void".into());
                 let args = type_name(p.argument_list, &out);
+                format!("fn({args}) -> {ret}")
+            }
+            pdb::TypeData::MemberFunction(p) => {
+                let ret = type_name(p.return_type, &out);
+                let args = type_name(p.argument_list, &out);
+                if let Some(this) = p.this_pointer_type {
+                    let this = type_name(this, &out);
+                    // CodeView commonly marks the implicit this pointer
+                    // itself const. Only qualifiers before its '*' apply
+                    // to the object and therefore to the member function.
+                    let pointee = this.rsplit_once('*').map_or("", |(pointee, _)| pointee.trim());
+                    let constant = pointee.starts_with("const ") || pointee.ends_with(" const");
+                    let volatile = pointee.starts_with("volatile ") || pointee.contains(" volatile");
+                    method_qualifiers.insert(item.index(), match (constant, volatile) {
+                        (true, true) => " const volatile", (true, false) => " const",
+                        (false, true) => " volatile", _ => "",
+                    });
+                }
                 format!("fn({args}) -> {ret}")
             }
             _ => continue,
@@ -403,12 +553,96 @@ fn pdb_types(db: &mut pdb::PDB<std::fs::File>, ptr: u32) -> (HashMap<pdb::TypeIn
     (out, type_sizes)
 }
 
-fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, data_out: &mut Vec<(u32, String, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>, locals: &mut Vec<crate::dwarf::DebugLocal>, ptr: u32) {
+// CodeView S_DEFRANGE records follow S_LOCAL. Layouts follow LLVM's
+// SymbolRecordMapping.cpp and the CodeView local address range format.
+fn codeview_locations(bytes: &[u8], map: &pdb::AddressMap<'_>, ptr: u32, frame_flags: Option<u32>,
+    parameter: bool) -> Vec<crate::dwarf::DebugVariableLocation> {
+    use crate::dwarf::{DebugLocalLocation as L, DebugVariableLocation};
+    let u16_at = |i: usize| Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?));
+    let u32_at = |i: usize| Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
+    let decode = || -> Option<Vec<DebugVariableLocation>> {
+        let kind = u16_at(0)?;
+        let frame_storage = |offset: i64| -> Option<L> {
+            let flags = frame_flags?;
+            let encoded = (flags >> if parameter { 16 } else { 14 }) & 3;
+            match (ptr, encoded) {
+                (4, 1) => Some(L::CodeViewVirtualFrame(offset)),
+                (8, 1) => Some(L::FrameStack { register: 7, offset }),
+                (8, 2) => Some(L::FrameStack { register: 6, offset }),
+                (4, 2) => Some(L::FrameStack { register: 5, offset }),
+                (8, 3) => Some(L::FrameStack { register: 13, offset }),
+                (4, 3) => Some(L::FrameStack { register: 3, offset }),
+                _ => None,
+            }
+        };
+        let (storage, range_at) = match kind {
+            0x1141 => (L::Register(codeview_dwarf_register(u16_at(2)?, ptr)?), 6),
+            0x1142 => (frame_storage(i64::from(u32_at(2)? as i32))?, 6),
+            0x1144 => return Some(vec![DebugVariableLocation { range: None, pieces: vec![],
+                storage: frame_storage(i64::from(u32_at(2)? as i32))? }]),
+            0x1145 if u16_at(4)? & 1 == 0 => (L::FrameStack {
+                register: codeview_dwarf_register(u16_at(2)?, ptr)?, offset: i64::from(u32_at(6)? as i32) }, 10),
+            _ => return None,
+        };
+        let offset = u32_at(range_at)?;
+        let section = u16_at(range_at + 4)?;
+        let length = u32::from(u16_at(range_at + 6)?);
+        let end = offset.checked_add(length)?;
+        let mut gaps = Vec::new();
+        let tail = bytes.get(range_at + 8..)?;
+        for gap in tail.chunks_exact(4) {
+            let start = u32::from(u16::from_le_bytes([gap[0], gap[1]]));
+            let len = u32::from(u16::from_le_bytes([gap[2], gap[3]]));
+            if len == 0 || start.checked_add(len)? > length { return None; }
+            gaps.push((start, start + len));
+        }
+        if !tail.chunks_exact(4).remainder().iter().all(|b| *b == 0 || *b >= 0xf0) { return None; }
+        gaps.sort_unstable();
+        let mut spans = Vec::new();
+        let mut cursor = 0;
+        for (start, stop) in gaps {
+            if start < cursor { return None; }
+            if start > cursor { spans.push((offset + cursor, offset + start)); }
+            cursor = stop;
+        }
+        if cursor < length { spans.push((offset + cursor, end)); }
+        let rva = |offset| pdb::PdbInternalSectionOffset { offset, section }.to_rva(map).map(|r| r.0);
+        let mut result = Vec::new();
+        for (start, end) in spans {
+            let first = rva(start)?;
+            let last = rva(end - 1)?;
+            // OMAP can reorder code. Do not claim a contiguous range across
+            // an address translation discontinuity.
+            if last.checked_sub(first)? != end - start - 1 { continue; }
+            result.push(DebugVariableLocation { range: Some((u64::from(first), u64::from(last) + 1)), storage, pieces: vec![] });
+        }
+        Some(result)
+    };
+    decode().unwrap_or_default()
+}
+
+fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: &HashMap<pdb::TypeIndex, String>, out: &mut Vec<(u32, String)>, data_out: &mut Vec<(u32, String, String)>, protos: &mut Vec<String>, noreturn: &mut Vec<String>, locals: &mut Vec<crate::dwarf::DebugLocal>, variables: &mut Vec<crate::dwarf::DebugVariable>, ptr: u32) {
     let mut function_scope: Option<(u32, pdb::SymbolIndex)> = None;
+    let mut signatures = Vec::new();
+    let mut parameters: HashMap<u32, Vec<(String, String)>> = HashMap::new();
+    let mut pending: Option<usize> = None;
+    let mut frame_flags = None;
     while let Ok(Some(symbol)) = iter.next() {
         if function_scope.is_some_and(|(_, end)| end == symbol.index()) {
             function_scope = None;
         }
+        let kind = symbol.raw_kind();
+        if kind == 0x1012 {
+            frame_flags = symbol.raw_bytes().get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+        }
+        if matches!(kind, 0x1141 | 0x1142 | 0x1144 | 0x1145) {
+            if let Some(index) = pending {
+                let variable: &mut crate::dwarf::DebugVariable = &mut variables[index];
+                variable.locations.extend(codeview_locations(symbol.raw_bytes(), map, ptr, frame_flags, variable.parameter));
+            }
+            continue;
+        }
+        pending = None;
         let Ok(data) = symbol.parse() else { continue };
         let (offset, name) = match data {
             SymbolData::Public(data) => (data.offset, data.name),
@@ -429,16 +663,38 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
                 continue;
             }
             SymbolData::Procedure(data) => {
+                frame_flags = None;
                 function_scope = data.offset.to_rva(map).map(|rva| (rva.0, data.end));
                 if data.flags.never { noreturn.push(data.name.to_string().into_owned()); }
                 let signature = types.get(&data.type_index).cloned();
                 let result = (data.offset, data.name);
                 if let Some(sig) = signature {
                     if let Some((args, ret)) = split_pdb_function_type(&sig) {
-                        protos.push(format!("{ret} {}({args});", data.name));
+                        signatures.push((data.offset.to_rva(map).map(|rva| rva.0), data.name.to_string().into_owned(), args.to_owned(), ret.to_owned()));
                     }
                 }
                 result
+            }
+            SymbolData::Local(data) => {
+                if let Some((function, _)) = function_scope {
+                    let name = data.name.to_string().into_owned();
+                    let ty = type_name(data.type_index, types);
+                    if !name.is_empty() && !ty.is_empty() && ty != "void" {
+                        pending = Some(variables.len());
+                        variables.push(crate::dwarf::DebugVariable { function: u64::from(function),
+                            name, ty, source: "PDB", parameter: data.flags.isparam, locations: Vec::new() });
+                    }
+                }
+                if data.flags.isparam && !data.flags.compgenx {
+                    if let Some((function, _)) = function_scope {
+                        let name = data.name.to_string().into_owned();
+                        let ty = type_name(data.type_index, types);
+                        if !name.is_empty() && ty != "void" {
+                            parameters.entry(function).or_default().push((ty, name));
+                        }
+                    }
+                }
+                continue;
             }
             SymbolData::RegisterRelative(data) => {
                 let frame_register = match ptr {
@@ -492,6 +748,17 @@ fn collect<'a>(mut iter: pdb::SymbolIter<'a>, map: &pdb::AddressMap<'_>, types: 
         let name = name.to_string().into_owned();
         if !name.is_empty() { out.push((rva.0, name)); }
     }
+    for (address, name, args, ret) in signatures {
+        let types = split_pdb_arguments(&args);
+        let names = address.and_then(|address| parameters.get(&address)).filter(|parameters| {
+            parameters.len() == types.len()
+                && parameters.iter().zip(&types).all(|((ty, _), expected)| ty == expected)
+        });
+        let args = if let Some(parameters) = names {
+            parameters.iter().map(|(ty, name)| crate::dwarf::named_type(ty, name)).collect::<Vec<_>>().join(", ")
+        } else { args };
+        protos.push(format!("{ret} {name}({args});"));
+    }
 }
 
 /// Convert the CodeView x86/x64 register numbers used by PDB symbols into
@@ -503,14 +770,22 @@ fn codeview_dwarf_register(register: u16, ptr: u32) -> Option<u16> {
             18 => Some(1), // ECX
             19 => Some(2), // EDX
             20 => Some(3), // EBX
-            23 => Some(4), // ESI
-            24 => Some(5), // EDI
-            22 => Some(6), // EBP
-            21 => Some(7), // ESP
+            23 => Some(6), // ESI
+            24 => Some(7), // EDI
+            22 => Some(5), // EBP
+            21 => Some(4), // ESP
             154..=161 => Some(21 + register - 154), // XMM0-XMM7
             _ => None,
         },
         8 => match register {
+            17 => Some(0), // EAX
+            18 => Some(2), // ECX
+            19 => Some(1), // EDX
+            20 => Some(3), // EBX
+            21 => Some(7), // ESP
+            22 => Some(6), // EBP
+            23 => Some(4), // ESI
+            24 => Some(5), // EDI
             328 => Some(0), // RAX
             331 => Some(1), // RDX
             330 => Some(2), // RCX
@@ -520,6 +795,7 @@ fn codeview_dwarf_register(register: u16, ptr: u32) -> Option<u16> {
             334 => Some(6), // RBP
             335 => Some(7), // RSP
             336..=343 => Some(8 + register - 336), // R8-R15
+            360..=367 => Some(8 + register - 360), // R8D-R15D
             154..=169 => Some(17 + register - 154), // XMM0-XMM15
             _ => None,
         },
@@ -528,7 +804,7 @@ fn codeview_dwarf_register(register: u16, ptr: u32) -> Option<u16> {
 }
 
 /// Read procedure/public and global data symbols, prototypes, and recovered types from a PDB.
-pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, String, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>, Vec<crate::dwarf::DebugLocal>)> {
+pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, String, String)>, String, Vec<String>, Vec<String>, Vec<crate::types::StructDef>, Vec<crate::dwarf::DebugLocal>, Vec<crate::dwarf::DebugVariable>)> {
     let file = std::fs::File::open(path).ok()?;
     let mut db = pdb::PDB::open(file).ok()?;
     let map = db.address_map().ok()?;
@@ -540,15 +816,16 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, S
     let mut protos = Vec::new();
     let mut noreturn = Vec::new();
     let mut locals = Vec::new();
+    let mut variables = Vec::new();
     if let Ok(table) = db.global_symbols() {
-        collect(table.iter(), &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn, &mut locals, ptr);
+        collect(table.iter(), &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn, &mut locals, &mut variables, ptr);
     }
     if let Ok(info) = db.debug_information() {
         if let Ok(mut modules) = info.modules() {
             while let Ok(Some(module)) = modules.next() {
                 if let Ok(Some(module_info)) = db.module_info(&module) {
                     if let Ok(symbols) = module_info.symbols() {
-                        collect(symbols, &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn, &mut locals, ptr);
+                        collect(symbols, &map, &types, &mut out, &mut data_out, &mut protos, &mut noreturn, &mut locals, &mut variables, ptr);
                     }
                 }
             }
@@ -562,13 +839,31 @@ pub fn symbols(path: &Path, ptr: u32) -> Option<(Vec<(u32, String)>, Vec<(u32, S
     protos.dedup();
     noreturn.sort();
     noreturn.dedup();
-    Some((out, data_out, protos.join("\n"), noreturn, enum_decls, structs, locals))
+    variables.retain(|variable| !variable.locations.is_empty());
+    for variable in &mut variables {
+        variable.locations.sort_by_key(|location| location.range);
+    }
+    Some((out, data_out, protos.join("\n"), noreturn, enum_decls, structs, locals, variables))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{symbols, type_name};
     use std::collections::HashMap;
+
+    #[test]
+    fn codeview_bitfield_spans_are_bounded_by_the_allocation_unit() {
+        assert_eq!(super::pdb_bitfield_span(3, 9, 4), Some(2));
+        assert_eq!(super::pdb_bitfield_span(12, 4, 4), Some(2));
+        assert_eq!(super::pdb_bitfield_span(31, 2, 4), None);
+        assert_eq!(super::pdb_bitfield_span(0, 0, 4), None);
+    }
+
+    #[test]
+    fn codeview_array_extents_are_innermost_first() {
+        assert_eq!(super::pdb_array_dimensions(&[20, 60], 4, 4), Some(vec![3, 5]));
+        assert_eq!(super::pdb_array_dimensions(&[20, 61], 4, 4), None);
+    }
 
     #[test]
     fn ignores_non_pdb_inputs() {

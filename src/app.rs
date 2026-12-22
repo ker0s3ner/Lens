@@ -73,10 +73,16 @@ pub enum Action {
     Open(String),
     OpenDialog,
     SaveProject,
+    SaveFile(SaveTask, std::path::PathBuf, bool),
+    AddProjectPath(std::path::PathBuf),
+    ImportPath(std::path::PathBuf),
+    RawFilePath(std::path::PathBuf),
+    DiffFilePath(std::path::PathBuf),
     AddProjectFile,
     RemoveProjectFile(String),
     OpenRawFile,
     Close,
+    CancelAnalysis,
     Rename(u64),
     Comment(u64),
     Xrefs(u64),
@@ -90,6 +96,9 @@ pub enum Action {
     ToggleTheme,
     ToggleLog,
     ToggleInspector,
+    SetDark(bool),
+    SetLog(bool),
+    SetInspector(bool),
     Palette,
     Jump,
     Find,
@@ -110,6 +119,7 @@ pub enum Action {
     Search,
     HexTool,
     Settings,
+    SettingsTab(usize),
     Reanalyze,
     OpenRaw(Box<crate::loader::RawSpec>),
     Patches,
@@ -135,7 +145,86 @@ pub enum Action {
     TypeVar(u64, String),
 }
 
+#[derive(Clone, Copy)]
+pub enum SaveTask {
+    Project,
+    Notes,
+    Pseudocode,
+    Export(crate::ida::ExportKind),
+}
+
+#[derive(Clone)]
+pub struct OpenFileState {
+    pub directory: std::path::PathBuf,
+    pub entries: Vec<(std::path::PathBuf, bool)>,
+    pub text: String,
+    pub focus: bool,
+    pub error: Option<String>,
+}
+
+impl OpenFileState {
+    pub fn new(directory: std::path::PathBuf) -> Self {
+        let directory = directory.canonicalize().unwrap_or(directory);
+        let mut state = Self { text: directory.to_string_lossy().into_owned(), directory: directory.clone(),
+            entries: Vec::new(), focus: true, error: None };
+        state.navigate(directory);
+        state
+    }
+
+    pub fn navigate(&mut self, directory: std::path::PathBuf) {
+        match std::fs::read_dir(&directory) {
+            Ok(entries) => {
+                let mut entries: Vec<_> = entries.filter_map(Result::ok).take(4096)
+                    .map(|entry| { let path = entry.path(); let is_dir = path.is_dir(); (path, is_dir) }).collect();
+                entries.sort_by_key(|(path, is_dir)| (!*is_dir, path.file_name().unwrap_or_default().to_string_lossy().to_lowercase()));
+                self.entries = entries;
+                self.text = directory.to_string_lossy().into_owned();
+                self.directory = directory;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Couldn't read folder: {error}")),
+        }
+    }
+
+    pub fn path(&self) -> std::path::PathBuf {
+        let path = std::path::PathBuf::from(self.text.trim());
+        if path.is_absolute() { path } else { self.directory.join(path) }
+    }
+
+    pub fn submit_save(&mut self, overwrite: bool) -> Result<Option<std::path::PathBuf>, String> {
+        if self.text.trim().is_empty() { return Err("Enter a file path.".into()); }
+        let path = self.path();
+        if path.is_dir() {
+            self.navigate(path);
+            return self.error.clone().map_or(Ok(None), Err);
+        }
+        if !path.parent().is_some_and(|parent| parent.is_dir()) {
+            return Err("The destination folder does not exist.".into());
+        }
+        if path.exists() && (!overwrite || !path.is_file()) {
+            return Err("The file already exists. Enable replacement to overwrite it.".into());
+        }
+        Ok(Some(path))
+    }
+
+    pub fn submit(&mut self) -> Result<Option<std::path::PathBuf>, String> {
+        if self.text.trim().is_empty() { return Err("Enter a file or folder path.".into()); }
+        let path = self.path();
+        if path.is_dir() {
+            self.navigate(path);
+            return self.error.clone().map_or(Ok(None), Err);
+        }
+        if path.is_file() { Ok(Some(path)) } else { Err("The file or folder does not exist.".into()) }
+    }
+}
+
 pub enum Modal {
+    OpenFile(OpenFileState),
+    SaveFile { state: OpenFileState, task: SaveTask, overwrite: bool },
+    AddProjectFile(OpenFileState),
+    ImportFile(OpenFileState),
+    RawFile(OpenFileState),
+    DiffFile(OpenFileState),
     Jump { text: String, focus: bool },
     Rename { addr: u64, text: String, focus: bool },
     Comment { addr: u64, text: String, focus: bool },
@@ -177,6 +266,11 @@ pub(crate) struct AnalysisJob {
     rx: Receiver<Result<Analysis, String>>,
     pub(crate) progress: Arc<AtomicU32>,
     pub(crate) started: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for AnalysisJob {
+    fn drop(&mut self) { self.cancel.store(true, std::sync::atomic::Ordering::Relaxed); }
 }
 
 /// Runs analysis so that a bug in Lens becomes an error message instead of a frozen "Opening…" screen.
@@ -192,14 +286,14 @@ fn guard<F: FnOnce() -> LoadResult>(f: F) -> LoadResult {
 
 pub type LoadResult = Result<(Binary, Analysis, Annotations, Detection), String>;
 
-fn analyze_guarded(bin: Arc<Binary>, settings: analysis::Settings, progress: Arc<AtomicU32>) -> Receiver<Result<Analysis, String>> {
+fn analyze_guarded(bin: Arc<Binary>, settings: analysis::Settings, progress: Arc<AtomicU32>, cancel: Arc<AtomicBool>) -> Receiver<Result<Analysis, String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| analysis::analyze(&bin, &settings, progress)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| analysis::analyze_cancellable(&bin, &settings, progress, &cancel)))
             .map_err(|e| {
                 let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
                 format!("Lens hit an internal error while re-analysing this file and stopped ({msg}).")
-            });
+            }).and_then(|result| result.ok_or_else(|| "Analysis cancelled.".to_string()));
         let _ = tx.send(result);
     });
     rx
@@ -207,7 +301,7 @@ fn analyze_guarded(bin: Arc<Binary>, settings: analysis::Settings, progress: Arc
 
 pub enum State {
     Empty,
-    Loading { path: String, rx: Receiver<LoadResult>, progress: Arc<AtomicU32>, started: Instant },
+    Loading { path: String, rx: Receiver<LoadResult>, progress: Arc<AtomicU32>, cancel: Arc<AtomicBool>, started: Instant },
     Ready(Box<Loaded>),
 }
 
@@ -228,6 +322,7 @@ pub struct Shot {
     pub done: Arc<AtomicBool>,
     pub requested: bool,
     pub ready_frame: Option<u64>,
+    pub menu_preview: Option<String>,
 }
 
 pub struct LensApp {
@@ -255,6 +350,23 @@ pub struct LensApp {
     pub tools2: TwoState,
     pub sui: crate::settings::SettingsUi,
     pub ai: crate::settings::AiState,
+    pub external_bridge: Option<crate::chat::Bridge>,
+    pub retired_bridges: Vec<crate::chat::Bridge>,
+    pub capture_requests: Vec<std::path::PathBuf>,
+    pub focus_requested: bool,
+    pub menu_requested: Option<String>,
+    pub submenu_requested: Option<(String, String)>,
+    pub menu_close_requested: bool,
+    pub active_workspace_menu: Option<String>,
+    pub active_workspace_submenu: Option<String>,
+    pub menu_item_focus_requested: Option<(String, String)>,
+    pub active_workspace_item: Option<(String, String)>,
+    pub compact_layout: bool,
+    pub compact_inspector: bool,
+    pub debug_variables_requested: Option<(u64, bool)>,
+    pub active_debug_variables: Option<(u64, bool)>,
+    pub debug_variable_requested: Option<(u64, usize)>,
+    pub active_debug_variable_indices: Vec<usize>,
     pub menu: Option<crate::menubar::MenuBar>,
     pub undo: crate::ida::UndoStack,
     pub lists: crate::ida::ListState,
@@ -280,6 +392,10 @@ pub struct TwoState {
 }
 
 impl LensApp {
+    pub fn outline_visible(&self) -> bool {
+        if self.compact_layout { self.compact_inspector } else { self.prefs.inspector }
+    }
+
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         file: Option<String>,
@@ -321,7 +437,11 @@ impl LensApp {
             show_log: false,
             find_text: String::new(),
             frame: 0,
-            shot: screenshot.map(|path| Shot { path, done: Arc::new(AtomicBool::new(false)), requested: false, ready_frame: None }),
+            shot: screenshot.map(|path| Shot { path, done: Arc::new(AtomicBool::new(false)), requested: false, ready_frame: None,
+                menu_preview: view.as_deref().and_then(|v| {
+                    if v == "menu-preview" { Some("Analysis".to_string()) }
+                    else { v.strip_prefix("menu-preview:").map(str::to_string) }
+                }) }),
             title: String::new(),
             char_w: 7.8,
             vis: crate::visuals::VisState::new(),
@@ -344,6 +464,23 @@ impl LensApp {
             project_path: None,
             sui: Default::default(),
             ai: Default::default(),
+            external_bridge: None,
+            retired_bridges: Vec::new(),
+            capture_requests: Vec::new(),
+            focus_requested: false,
+            menu_requested: None,
+            submenu_requested: None,
+            menu_close_requested: false,
+            active_workspace_menu: None,
+            active_workspace_submenu: None,
+            menu_item_focus_requested: None,
+            active_workspace_item: None,
+            compact_layout: false,
+            compact_inspector: false,
+            debug_variables_requested: None,
+            active_debug_variables: None,
+            debug_variable_requested: None,
+            active_debug_variable_indices: Vec::new(),
             menu: None,
         };
         crate::custom::set_font_size(app.prefs.code_size);
@@ -465,33 +602,43 @@ impl LensApp {
             }
         }
         self.last_raw = None;
+        self.diff = Default::default();
+        self.cancel_pending_load();
         let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         let (tx, rx) = channel();
         let pr = progress.clone();
         let min = self.prefs.min_string_len;
         let p2 = binary_path.clone();
         std::thread::spawn(move || {
-            let r = guard(move || loader::load(&p2).map(|mut bin| {
+            let r = guard(move || loader::load(&p2).and_then(|mut bin| {
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Analysis cancelled.".into()); }
                 let mut ann = store::load_annotations(&bin.path, bin.file_size);
                 crate::patch::apply(&mut bin, &ann.patches);
-                let an = analysis::analyze(
+                let an = analysis::analyze_cancellable(
                     &bin,
                     &analysis::Settings { min_string_len: min, extra_functions: ann.functions.clone(), data_defs: ann.data_defs.clone() },
                     pr,
-                );
+                    &worker_cancel,
+                ).ok_or("Analysis cancelled.")?;
                 let det = detect::detect(&bin, &an);
                 ann.sig_names = crate::sigs::apply(&bin, &an);
-                (bin, an, ann, det)
+                Ok((bin, an, ann, det))
             }));
             let _ = tx.send(r);
         });
         self.logm(format!("Opening {binary_path} …"));
-        self.state = State::Loading { path: binary_path, rx, progress, started: Instant::now() };
+        self.state = State::Loading { path: binary_path, rx, progress, cancel, started: Instant::now() };
         self.modal = None;
     }
 
     pub fn open_raw(&mut self, spec: crate::loader::RawSpec) {
+        self.diff = Default::default();
+        self.cancel_pending_load();
         let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         let (tx, rx) = channel();
         let pr = progress.clone();
         let min = self.prefs.min_string_len;
@@ -501,7 +648,7 @@ impl LensApp {
             let mut bin = loader::raw_binary(&spec);
             let mut ann = store::load_annotations(&bin.path, bin.file_size);
             crate::patch::apply(&mut bin, &ann.patches);
-            let an = analysis::analyze(&bin, &analysis::Settings { min_string_len: min, extra_functions: ann.functions.clone(), data_defs: ann.data_defs.clone() }, pr);
+            let an = analysis::analyze_cancellable(&bin, &analysis::Settings { min_string_len: min, extra_functions: ann.functions.clone(), data_defs: ann.data_defs.clone() }, pr, &worker_cancel).ok_or("Analysis cancelled.")?;
             let det = detect::detect(&bin, &an);
             ann.sig_names = crate::sigs::apply(&bin, &an);
             Ok((bin, an, ann, det))
@@ -509,8 +656,31 @@ impl LensApp {
             let _ = tx.send(r);
         });
         self.logm(format!("Opening raw code {label} …"));
-        self.state = State::Loading { path: label, rx, progress, started: Instant::now() };
+        self.state = State::Loading { path: label, rx, progress, cancel, started: Instant::now() };
         self.modal = None;
+    }
+
+    fn cancel_pending_load(&self) {
+        if let State::Loading { cancel, .. } = &self.state {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn cancel_analysis(&mut self) {
+        match &mut self.state {
+            State::Loading { .. } => {
+                self.cancel_pending_load();
+                self.state = State::Empty;
+                self.logm("Opening cancelled.");
+            }
+            State::Ready(loaded) => {
+                loaded.analysis_again = false;
+                if loaded.analysis_job.take().is_some() {
+                    self.logm("Re-analysis cancelled. The previous analysis remains available.");
+                }
+            }
+            State::Empty => {}
+        }
     }
 
     pub fn poll_update(&mut self, ctx: &egui::Context) {
@@ -523,8 +693,12 @@ impl LensApp {
                     Status::Available(r)
                 }
                 Ok(Ok(None)) => {
-                    if self.update_manual { self.logm(format!("Lens {} is the latest version.", crate::updater::CURRENT)); }
-                    Status::UpToDate(Instant::now())
+                    if self.update_manual {
+                        self.logm(format!("Lens {} is the latest version.", crate::updater::CURRENT));
+                        Status::UpToDate(Instant::now())
+                    } else {
+                        Status::Idle
+                    }
                 }
                 Ok(Err(e)) => {
                     if self.update_manual { self.logm(format!("Update check failed: {e}")); }
@@ -677,7 +851,25 @@ impl LensApp {
         }
     }
 
+    fn save_dialog(&mut self, task: SaveTask, default: String) {
+        let directory = self.loaded().and_then(|l| Path::new(&l.bin.path).parent().map(Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| ".".into());
+        let mut state = OpenFileState::new(directory);
+        state.text = state.directory.join(default).to_string_lossy().into_owned();
+        self.modal = Some(Modal::SaveFile { state, task, overwrite: false });
+    }
+
     fn save_project(&mut self) {
+        let Some(l) = self.loaded() else {
+            self.logm("Open a program before saving a project.");
+            return;
+        };
+        let name = self.project.as_ref().map(|p| p.name.as_str())
+            .unwrap_or_else(|| Path::new(&l.bin.path).file_stem().and_then(|s| s.to_str()).unwrap_or("Lens project"));
+        self.save_dialog(SaveTask::Project, format!("{}.lensproj", name.replace(['/', '\\'], "_")));
+    }
+
+    fn save_project_to(&mut self, path: std::path::PathBuf, overwrite: bool) {
         let Some(binary) = self.loaded().map(|l| l.bin.path.clone()) else {
             self.logm("Open a program before saving a project.");
             return;
@@ -686,9 +878,7 @@ impl LensApp {
             Some(project) => (project.name.clone(), project.files.clone()),
             None => (Path::new(&binary).file_stem().and_then(|s| s.to_str()).unwrap_or("Lens project").to_string(), vec![binary.clone()]),
         };
-        let default = format!("{}.lensproj", name.replace(['/', '\\'], "_"));
-        let Some(path) = rfd::FileDialog::new().set_title("Save Lens project").set_file_name(&default).save_file() else { return };
-        match store::save_project(&path, &name, &files, Some(&binary)) {
+        match store::save_project_with_overwrite(&path, &name, &files, Some(&binary), overwrite) {
             Ok(()) => {
                 self.project = Some(store::ProjectManifest { schema_version: 1, name, files, active_file: Some(binary) });
                 self.project_path = Some(path.clone());
@@ -699,11 +889,20 @@ impl LensApp {
     }
 
     fn add_project_file(&mut self) {
+        if self.project.is_none() || self.project_path.is_none() {
+            self.logm("Save a project before adding files to it.");
+            return;
+        }
+        let directory = self.project_path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| ".".into());
+        self.modal = Some(Modal::AddProjectFile(OpenFileState::new(directory)));
+    }
+
+    fn add_project_file_to(&mut self, file: std::path::PathBuf) {
         let (Some(project), Some(project_path)) = (self.project.clone(), self.project_path.clone()) else {
             self.logm("Save a project before adding files to it.");
             return;
         };
-        let Some(file) = rfd::FileDialog::new().set_title("Add a binary to the Lens project").pick_file() else { return };
         let file = file.to_string_lossy().to_string();
         if project.files.iter().any(|f| f == &file) {
             self.logm("That file is already in the project.");
@@ -782,33 +981,69 @@ impl LensApp {
         self.nav.hex_scroll = true;
     }
 
+    pub fn navigate_history(&mut self, forward: bool) -> bool {
+        let next = if forward {
+            self.hist_pos.checked_add(1).filter(|index| *index < self.history.len())
+        } else {
+            self.hist_pos.checked_sub(1).filter(|index| *index < self.history.len())
+        };
+        let Some(next) = next else { return false };
+        let address = self.history[next];
+        self.hist_pos = next;
+        self.goto(address, false);
+        true
+    }
+
     pub fn apply_actions(&mut self, ctx: &egui::Context) {
         let acts = std::mem::take(&mut self.actions);
         for a in acts {
+            let a = match a {
+                Action::SetInspector(value) if self.compact_layout => {
+                    self.compact_inspector = value;
+                    continue;
+                }
+                Action::SetDark(value) if value == self.prefs.dark => continue,
+                Action::SetDark(_) => Action::ToggleTheme,
+                Action::SetLog(value) if value == self.show_log => continue,
+                Action::SetLog(_) => Action::ToggleLog,
+                Action::SetInspector(value) if value == self.prefs.inspector => continue,
+                Action::SetInspector(_) => Action::ToggleInspector,
+                other => other,
+            };
             match a {
+                Action::SetDark(_) | Action::SetLog(_) | Action::SetInspector(_) => unreachable!(),
                 Action::Goto(x) => self.goto(x, true),
                 Action::Select(x, line) => self.select(x, line),
                 Action::Open(p) => self.open(p),
                 Action::OpenDialog => {
-                    if let Some(f) = rfd::FileDialog::new().set_title("Open a program").pick_file() {
-                        self.open(f.to_string_lossy().to_string());
-                    }
+                    let directory = self.loaded().and_then(|l| Path::new(&l.bin.path).parent().map(Path::to_path_buf))
+                        .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| ".".into());
+                    self.modal = Some(Modal::OpenFile(OpenFileState::new(directory)));
                 }
                 Action::SaveProject => self.save_project(),
+                Action::AddProjectPath(path) => self.add_project_file_to(path),
+                Action::SaveFile(task, path, overwrite) => self.save_file_to(task, path, overwrite),
                 Action::AddProjectFile => self.add_project_file(),
                 Action::RemoveProjectFile(file) => self.remove_project_file(&file),
                 Action::OpenRawFile => {
-                    if let Some(path) = rfd::FileDialog::new().set_title("Open raw binary, Intel HEX or S-record").pick_file() {
-                        match self.tools.load_hex_file(&path) {
-                            Ok(()) => self.tools.hex.open = true,
-                            Err(e) => self.modal_message("Couldn't open raw file", e),
-                        }
+                    let directory = self.loaded().and_then(|l| Path::new(&l.bin.path).parent().map(Path::to_path_buf))
+                        .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| ".".into());
+                    self.modal = Some(Modal::RawFile(OpenFileState::new(directory)));
+                }
+                Action::RawFilePath(path) => {
+                    match self.tools.load_hex_file(&path) {
+                        Ok(()) => self.tools.hex.open = true,
+                        Err(e) => self.modal_message("Couldn't open raw file", e),
                     }
                 }
+                Action::DiffFilePath(path) => self.start_diff(path),
                 Action::Close => {
+                    self.diff = Default::default();
+                    self.cancel_pending_load();
                     self.state = State::Empty;
                     self.logm("Closed the file.");
                 }
+                Action::CancelAnalysis => self.cancel_analysis(),
                 Action::Rename(x) => {
                     if let Some(l) = self.loaded() {
                         let cur = l.names.get(&x).map(|n| n.0.clone()).unwrap_or_default();
@@ -844,28 +1079,29 @@ impl LensApp {
                 }
                 Action::ToggleLog => self.show_log = !self.show_log,
                 Action::ToggleInspector => {
-                    self.prefs.inspector = !self.prefs.inspector;
-                    store::save_prefs(&self.prefs);
+                    if self.compact_layout {
+                        self.compact_inspector = !self.compact_inspector;
+                    } else {
+                        self.prefs.inspector = !self.prefs.inspector;
+                        store::save_prefs(&self.prefs);
+                    }
                 }
                 Action::Palette => self.modal = Some(Modal::Palette { text: String::new(), sel: 0, focus: true }),
                 Action::Jump => self.modal = Some(Modal::Jump { text: String::new(), focus: true }),
                 Action::Find => self.modal = Some(Modal::Find { text: self.find_text.clone(), focus: true }),
                 Action::FindNext => self.find_next(),
                 Action::Back => {
-                    if self.hist_pos > 0 && !self.history.is_empty() {
-                        self.hist_pos -= 1;
-                        let a = self.history[self.hist_pos];
-                        self.goto(a, false);
-                    }
+                    self.navigate_history(false);
                 }
                 Action::Forward => {
-                    if self.hist_pos + 1 < self.history.len() {
-                        self.hist_pos += 1;
-                        let a = self.history[self.hist_pos];
-                        self.goto(a, false);
-                    }
+                    self.navigate_history(true);
                 }
-                Action::ExportC => self.export_c(),
+                Action::ExportC => {
+                    if let Some(l) = self.loaded() {
+                        let lg = self.vis.lang.unwrap_or(crate::lang::Lang::C);
+                        self.save_dialog(SaveTask::Pseudocode, format!("{}.{}", l.bin.file_name, lg.ext()));
+                    }
+                },
                 Action::SetLang(lg) => {
                     self.vis.lang = Some(lg);
                     self.vis.lang_cache = None;
@@ -891,6 +1127,10 @@ impl LensApp {
                 }
                 Action::HexTool => self.tools.hex.open = true,
                 Action::Settings => self.tools.settings_open = true,
+                Action::SettingsTab(tab) => {
+                    self.sui.tab = tab;
+                    self.tools.settings_open = true;
+                }
                 Action::Reanalyze => self.reanalyze(),
                 Action::OpenRaw(spec) => {
                     self.last_raw = Some((*spec).clone());
@@ -909,9 +1149,23 @@ impl LensApp {
                 Action::Undo => self.do_undo(false),
                 Action::Redo => self.do_undo(true),
                 Action::Lists => self.lists.open = true,
-                Action::Diff => self.start_diff(),
-                Action::Export(k) => self.export_db(k),
-                Action::Import => self.import_db(),
+                Action::Diff => {
+                    if let Some(directory) = self.loaded().and_then(|l| Path::new(&l.bin.path).parent().map(Path::to_path_buf)) {
+                        self.modal = Some(Modal::DiffFile(OpenFileState::new(directory)));
+                    }
+                }
+                Action::Export(k) => {
+                    if let Some(l) = self.loaded() {
+                        let ext = k.extension();
+                        self.save_dialog(SaveTask::Export(k), format!("{}.{ext}", l.bin.file_name));
+                    }
+                },
+                Action::Import => {
+                    let directory = self.loaded().and_then(|l| Path::new(&l.bin.path).parent().map(Path::to_path_buf))
+                        .or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| ".".into());
+                    if self.loaded().is_some() { self.modal = Some(Modal::ImportFile(OpenFileState::new(directory))); }
+                }
+                Action::ImportPath(path) => self.import_db(path),
                 Action::RenameVar(f, old) => {
                     let cur = self.loaded().and_then(|l| l.ann.vars.get(&format!("{f:X}:{old}")).cloned()).unwrap_or_else(|| old.clone());
                     self.modal = Some(Modal::RenameVar { func: f, old, text: cur, focus: true });
@@ -920,7 +1174,12 @@ impl LensApp {
                     let cur = self.loaded().and_then(|l| l.ann.var_types.get(&format!("{f:X}:{old}")).cloned()).unwrap_or_default();
                     self.modal = Some(Modal::TypeVar { func: f, old, text: cur, focus: true, error: None });
                 }
-                Action::Protos => { self.protos.open = true; self.protos.text = self.loaded().map(|l| l.ann.protos.clone()).unwrap_or_default(); }
+                Action::Protos => {
+                    if !self.protos.open {
+                        self.protos.text = self.loaded().map(|l| l.ann.protos.clone()).unwrap_or_default();
+                        self.protos.open = true;
+                    }
+                }
                 Action::AskAi(i) => self.ask_ai(i),
                 Action::OpenUrl(u) => { let _ = std::process::Command::new("open").arg(u).spawn(); }
                 Action::RunPlugin(p) => self.run_plugin(&p),
@@ -941,14 +1200,8 @@ impl LensApp {
                     }
                 }
                 Action::ExportNotes => {
-                    let Some(l) = self.loaded() else { return };
-                    let default = format!("{}.lens-notes.json", l.bin.file_name);
-                    let json = serde_json::to_string_pretty(&l.ann).unwrap_or_default();
-                    if let Some(path) = rfd::FileDialog::new().set_title("Save your names and notes").set_file_name(&default).save_file() {
-                        match std::fs::write(&path, json) {
-                            Ok(_) => self.logm(format!("Saved names and notes to {}", path.display())),
-                            Err(e) => self.logm(format!("Couldn't save: {e}")),
-                        }
+                    if let Some(l) = self.loaded() {
+                        self.save_dialog(SaveTask::Notes, format!("{}.lens-notes.json", l.bin.file_name));
                     }
                 }
                 Action::ToggleAutoUpdate => {
@@ -1006,15 +1259,29 @@ impl LensApp {
         }
     }
 
-    fn export_c(&mut self) {
+    fn save_file_to(&mut self, task: SaveTask, path: std::path::PathBuf, overwrite: bool) {
+        if matches!(task, SaveTask::Project) {
+            self.save_project_to(path, overwrite);
+            return;
+        }
         let Some(l) = self.loaded() else { return };
-        let lg = self.vis.lang.unwrap_or(crate::lang::Lang::C);
-        let default = format!("{}.{}", l.bin.file_name, lg.ext());
-        let Some(path) = rfd::FileDialog::new().set_title("Save pseudocode").set_file_name(&default).save_file() else { return };
-        let text = crate::visuals::export_c(l, lg);
-        match std::fs::write(&path, text) {
-            Ok(_) => self.logm(format!("Saved pseudocode for every function to {}", path.display())),
-            Err(e) => self.logm(format!("Couldn't save the file: {e}")),
+        let text = match task {
+            SaveTask::Notes => match serde_json::to_string_pretty(&l.ann) {
+                Ok(text) => text,
+                Err(error) => { self.logm(format!("Couldn't serialize notes: {error}")); return; }
+            },
+            SaveTask::Pseudocode => crate::visuals::export_c(l, self.vis.lang.unwrap_or(crate::lang::Lang::C)),
+            SaveTask::Export(kind) => crate::ida::export_text(l, kind).0,
+            SaveTask::Project => unreachable!(),
+        };
+        let result = if overwrite { std::fs::write(&path, text) } else {
+            use std::io::Write;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+        };
+        match result {
+            Ok(()) => self.logm(format!("Saved to {}", path.display())),
+            Err(error) => self.logm(format!("Couldn't save the file: {error}")),
         }
     }
 
@@ -1214,6 +1481,7 @@ impl LensApp {
                 } else {
                     self.prefs.keys.insert(id, s);
                     self.save_prefs();
+                    self.menu_refresh();
                     self.sui.font_msg.clear();
                 }
                 self.sui.rebinding = None;
@@ -1221,6 +1489,9 @@ impl LensApp {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. })));
             return;
         }
+        // Popup widgets own navigation keys while open. In particular, arrow
+        // keys must not move the listing cursor behind a menu.
+        if egui::Popup::is_any_open(ctx) { return; }
         let typing = ctx.egui_wants_keyboard_input();
         let modal = self.modal.is_some();
         let ready = self.loaded().is_some();
@@ -1371,7 +1642,7 @@ fn pick_start(l: &Loaded, entry: Option<u64>) -> Option<u64> {
 }
 
 impl Loaded {
-    fn schedule_analysis(&mut self, min_string_len: usize) {
+    pub(crate) fn schedule_analysis(&mut self, min_string_len: usize) {
         if self.analysis_job.is_some() {
             // Several annotation edits during one run collapse into one run with the
             // newest settings, avoiding a queue of redundant whole-file analyses.
@@ -1384,15 +1655,17 @@ impl Loaded {
             data_defs: self.ann.data_defs.clone(),
         };
         let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
         self.analysis_job = Some(AnalysisJob {
-            rx: analyze_guarded(self.bin.clone(), settings, progress.clone()),
+            rx: analyze_guarded(self.bin.clone(), settings, progress.clone(), cancel.clone()),
             progress,
+            cancel,
             started: Instant::now(),
         });
     }
 
     pub fn refresh(&mut self) {
-        crate::protos::set_user(&format!("{}\n{}", self.bin.debug_protos, self.ann.protos));
+        crate::protos::set_sources(&self.bin.debug_protos, &self.ann.protos);
         // Applied pointer members provide precise data-reference edges, including
         // packed or otherwise unaligned fields that the conservative segment scan may miss.
         let mut typed_edges = Vec::new();

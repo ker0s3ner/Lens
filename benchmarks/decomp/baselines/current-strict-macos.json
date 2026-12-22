@@ -1,0 +1,1486 @@
+{
+  "scope": "source-known fixtures and sampled behavior; no IDA parity score",
+  "results": [
+    {
+      "architecture": "arm64",
+      "structural_checks": [
+        44,
+        44
+      ],
+      "source_type_checks": [
+        46,
+        46
+      ],
+      "source_type_mismatches": [],
+      "qualified_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 52,
+          "total_slots": 57,
+          "exact_signatures": 18,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 52,
+          "total_slots": 57,
+          "exact_signatures": 18,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_discovery_baseline": [
+        {
+          "optimization": "-O0",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        },
+        {
+          "optimization": "-O2",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        }
+      ],
+      "discovery_precision": [
+        {
+          "optimization": "-O0",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O0",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O0",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O1",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O1",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O1",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O2",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O2",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O2",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O3",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O3",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O3",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-Os",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-Os",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-Os",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        }
+      ],
+      "behavior": "passed",
+      "seconds": 25.88
+    },
+    {
+      "architecture": "x86_64",
+      "structural_checks": [
+        44,
+        44
+      ],
+      "source_type_checks": [
+        46,
+        46
+      ],
+      "source_type_mismatches": [],
+      "qualified_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 54,
+          "total_slots": 57,
+          "exact_signatures": 20,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 54,
+          "total_slots": 57,
+          "exact_signatures": 20,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_discovery_baseline": [
+        {
+          "optimization": "-O0",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        },
+        {
+          "optimization": "-O2",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        }
+      ],
+      "discovery_precision": [
+        {
+          "optimization": "-O0",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O0",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O0",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O1",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O1",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O1",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O2",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O2",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O2",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O3",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O3",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-O3",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-Os",
+          "mode": "symbols",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-Os",
+          "mode": "stripped",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        },
+        {
+          "optimization": "-Os",
+          "mode": "stripped_no_starts",
+          "expected": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "missing": [],
+          "extra_entries": []
+        }
+      ],
+      "behavior": "passed",
+      "seconds": 21.59
+    }
+  ],
+  "checks": [
+    {
+      "script": "measure.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.36
+    },
+    {
+      "script": "compare_types_ida.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.53
+    },
+    {
+      "script": "compare_types_ida.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.56
+    },
+    {
+      "script": "compare_ida.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.19
+    },
+    {
+      "script": "discovery_precision.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.57
+    },
+    {
+      "script": "behavior.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.15
+    },
+    {
+      "script": "memory.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.65
+    },
+    {
+      "script": "callback.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.6
+    },
+    {
+      "script": "callback_width.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.56
+    },
+    {
+      "script": "debug_types.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 9.06
+    },
+    {
+      "script": "narrow.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.89
+    },
+    {
+      "script": "bits.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.66
+    },
+    {
+      "script": "switches.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.86
+    },
+    {
+      "script": "arithmetic.py",
+      "architecture": "arm64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.23
+    },
+    {
+      "script": "measure.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.81
+    },
+    {
+      "script": "compare_types_ida.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.24
+    },
+    {
+      "script": "compare_types_ida.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.1
+    },
+    {
+      "script": "compare_ida.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.22
+    },
+    {
+      "script": "discovery_precision.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.53
+    },
+    {
+      "script": "behavior.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.04
+    },
+    {
+      "script": "memory.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 4.51
+    },
+    {
+      "script": "callback.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.05
+    },
+    {
+      "script": "callback_width.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.87
+    },
+    {
+      "script": "debug_types.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.5
+    },
+    {
+      "script": "narrow.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.72
+    },
+    {
+      "script": "bits.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.55
+    },
+    {
+      "script": "switches.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.09
+    },
+    {
+      "script": "arithmetic.py",
+      "architecture": "x86_64",
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.37
+    },
+    {
+      "script": "rust_variants.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.27
+    },
+    {
+      "script": "packed_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.43
+    },
+    {
+      "script": "float_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.22
+    },
+    {
+      "script": "pointer_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.15
+    },
+    {
+      "script": "cross_block_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.94
+    },
+    {
+      "script": "nested_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 4.29
+    },
+    {
+      "script": "indexed_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.31
+    },
+    {
+      "script": "callback_canary.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.22
+    },
+    {
+      "script": "bitfield_behavior.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.47
+    },
+    {
+      "script": "union_behavior.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.01
+    },
+    {
+      "script": "printf_variadic.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.45
+    },
+    {
+      "script": "scanf_variadic.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.63
+    },
+    {
+      "script": "wide_formats.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.53
+    },
+    {
+      "script": "darwin_variadic.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.37
+    },
+    {
+      "script": "linux_a64_variadic.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.54
+    },
+    {
+      "script": "bit_count_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.79
+    },
+    {
+      "script": "x87.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 15.98
+    },
+    {
+      "script": "x86_shift_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 8.25
+    },
+    {
+      "script": "x86_frame_bias.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.74
+    },
+    {
+      "script": "loop_exits.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.0
+    },
+    {
+      "script": "nested_loops.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.81
+    },
+    {
+      "script": "wide_multiply.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.36
+    },
+    {
+      "script": "modular_ranges.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.54
+    },
+    {
+      "script": "sysv_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 13.59
+    },
+    {
+      "script": "sysv_sret.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.58
+    },
+    {
+      "script": "sysv_sret_calls.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.71
+    },
+    {
+      "script": "win64_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 13.55
+    },
+    {
+      "script": "win64_calls.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 7.56
+    },
+    {
+      "script": "boolean_control.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.42
+    },
+    {
+      "script": "remainder_loop.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.12
+    },
+    {
+      "script": "search_loops.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.81
+    },
+    {
+      "script": "debug_stack_arrays.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.51
+    },
+    {
+      "script": "debug_multidimensional_stack_arrays.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.4
+    },
+    {
+      "script": "pointer_array_indices.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.01
+    },
+    {
+      "script": "inferred_stack_arrays.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.27
+    },
+    {
+      "script": "x86_double_shift.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 4.83
+    },
+    {
+      "script": "x86_cpuid.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.84
+    },
+    {
+      "script": "x86_timestamp.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.02
+    },
+    {
+      "script": "x86_bmi_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.62
+    },
+    {
+      "script": "x86_extract_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.76
+    },
+    {
+      "script": "x86_bit_permutations.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.29
+    },
+    {
+      "script": "byte_swap.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.92
+    },
+    {
+      "script": "string_moves.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.19
+    },
+    {
+      "script": "cross_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.95
+    },
+    {
+      "script": "float_pointees.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.87
+    },
+    {
+      "script": "indirect_pointees.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.59
+    },
+    {
+      "script": "simd_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 8.5
+    },
+    {
+      "script": "scalar_minmax.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.8
+    },
+    {
+      "script": "scalar_sqrt.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.0
+    },
+    {
+      "script": "x86_scalar_fma.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 5.68
+    },
+    {
+      "script": "lookup.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.14
+    },
+    {
+      "script": "arm_index_extensions.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.86
+    },
+    {
+      "script": "arm_operand_modifiers.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 5.97
+    },
+    {
+      "script": "arm_logical_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 25.98
+    },
+    {
+      "script": "pointer_aliases.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.07
+    },
+    {
+      "script": "arm32_bitfields.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.66
+    },
+    {
+      "script": "arm32_logical_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.24
+    },
+    {
+      "script": "thumb_immediates.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.29
+    },
+    {
+      "script": "thumb_it.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.36
+    },
+    {
+      "script": "float_self.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.6
+    },
+    {
+      "script": "readonly.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.05
+    },
+    {
+      "script": "signedness.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.55
+    },
+    {
+      "script": "signed_branches.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.27
+    },
+    {
+      "script": "forwarded_pointers.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.43
+    },
+    {
+      "script": "callee_forwarding.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.42
+    },
+    {
+      "script": "indexed_types.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.19
+    },
+    {
+      "script": "arm_exclusive.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 5.12
+    },
+    {
+      "script": "arm_casp.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 5.02
+    },
+    {
+      "script": "arm_lse.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 58.16
+    },
+    {
+      "script": "arm_atomic_load_store.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.18
+    },
+    {
+      "script": "arm_division.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.89
+    },
+    {
+      "script": "arm_add_flags.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 6.29
+    },
+    {
+      "script": "arm_carry.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 14.73
+    },
+    {
+      "script": "x86_adx.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.66
+    },
+    {
+      "script": "arm_vector_types.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.24
+    },
+    {
+      "script": "literal_addresses.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.96
+    },
+    {
+      "script": "arm_widening.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.56
+    },
+    {
+      "script": "arm_multiply_accumulate.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.41
+    },
+    {
+      "script": "arm_widen_scalar.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.94
+    },
+    {
+      "script": "arm_rotate.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.06
+    },
+    {
+      "script": "arm_fma.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.18
+    },
+    {
+      "script": "arm_branch_float.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.05
+    },
+    {
+      "script": "arm_switch_guards.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.16
+    },
+    {
+      "script": "member_pointers.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.2
+    },
+    {
+      "script": "x86_multiply.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 6.66
+    },
+    {
+      "script": "x86_imul.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 2.84
+    },
+    {
+      "script": "x86_mulx.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.31
+    },
+    {
+      "script": "arm_high_multiply.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.43
+    },
+    {
+      "script": "riscv_high_multiply.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.08
+    },
+    {
+      "script": "ppc_high_multiply.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.1
+    },
+    {
+      "script": "signed_records.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.09
+    },
+    {
+      "script": "carry_chain.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.36
+    },
+    {
+      "script": "rotate_carry.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 13.68
+    },
+    {
+      "script": "partial_registers.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.85
+    },
+    {
+      "script": "conditional_moves.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 6.2
+    },
+    {
+      "script": "x86_integer_vectors.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.25
+    },
+    {
+      "script": "zero_extension.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.83
+    },
+    {
+      "script": "riscv_upper.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 5.49
+    },
+    {
+      "script": "riscv_division.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 4.26
+    },
+    {
+      "script": "riscv_words.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 6.23
+    },
+    {
+      "script": "riscv_bit_counts.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 1.91
+    },
+    {
+      "script": "riscv_single_bit.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 4.94
+    },
+    {
+      "script": "riscv_scaled_add.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.07
+    },
+    {
+      "script": "bit_test.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 18.94
+    },
+    {
+      "script": "rotate_memory.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.75
+    },
+    {
+      "script": "float_convert.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.47
+    },
+    {
+      "script": "sysv_float.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 3.99
+    },
+    {
+      "script": "declaration_types.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.17
+    },
+    {
+      "script": "forwarded.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.27
+    },
+    {
+      "script": "arm_forwarded.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.3
+    },
+    {
+      "script": "member_types.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.14
+    },
+    {
+      "script": "debug_locals.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.52
+    },
+    {
+      "script": "debug_atomic.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.09
+    },
+    {
+      "script": "debug_tailcalls.py",
+      "architecture": null,
+      "status": "passed",
+      "exit_code": 0,
+      "seconds": 0.18
+    }
+  ],
+  "failures": []
+}

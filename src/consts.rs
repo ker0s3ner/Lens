@@ -9,7 +9,7 @@ pub enum Os {
 }
 
 pub fn os_of(format: &str) -> Os {
-    if format.starts_with("Mach-O") { Os::Mac } else if format.starts_with("PE") { Os::Windows } else { Os::Linux }
+    if format.starts_with("Mach-O") { Os::Mac } else if format.starts_with("PE") || format.starts_with("COFF") { Os::Windows } else { Os::Linux }
 }
 
 fn flags(n: u64, table: &[(u64, &str)]) -> Option<String> {

@@ -48,8 +48,100 @@ thread_local! {
     static CS: RefCell<HashMap<(Arch, bool), Option<Capstone>>> = RefCell::new(HashMap::new());
 }
 
+/// Decode a small set of Zbb extensions absent from the bundled Capstone.
+fn riscv_zbb(arch: Arch, bytes: &[u8], addr: u64) -> Option<Raw> {
+    let word = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    let rd = (word >> 7) & 31;
+    let rs = (word >> 15) & 31;
+    let mnemonic = if word & 0x707f == 0x1013 {
+        match word >> 20 {
+            0x600 => "clz", 0x601 => "ctz", 0x602 => "cpop",
+            0x604 => "sext.b", 0x605 => "sext.h", _ => return riscv_bits(arch, bytes, addr, word)
+        }
+    } else if arch == Arch::RiscV64 && word & 0x707f == 0x101b {
+        match word >> 20 { 0x600 => "clzw", 0x601 => "ctzw", 0x602 => "cpopw", _ => return riscv_bits(arch, bytes, addr, word) }
+    } else if word & 0xfff0_707f == if arch == Arch::RiscV64 { 0x0800_403b } else { 0x0800_4033 } {
+        "zext.h"
+    } else {
+        return riscv_bits(arch, bytes, addr, word);
+    };
+    Some(Raw { addr, len: 4, bytes: bytes[..4].to_vec(), mnemonic: mnemonic.into(),
+        ops: format!("x{rd}, x{rs}") })
+}
+
+fn riscv_bits(arch: Arch, bytes: &[u8], addr: u64, word: u32) -> Option<Raw> {
+    let opcode = word & 0x7f;
+    let funct3 = (word >> 12) & 7;
+    let funct7 = word >> 25;
+    if arch == Arch::RiscV64 && opcode == 0x1b && funct3 == 1 && word >> 26 == 2 {
+        let rd = (word >> 7) & 31;
+        let rs = (word >> 15) & 31;
+        let shift = (word >> 20) & 63;
+        return Some(Raw { addr, len: 4, bytes: bytes[..4].to_vec(), mnemonic: "slli.uw".into(),
+            ops: format!("x{rd}, x{rs}, {shift}") });
+    }
+    let mnemonic = match (opcode, funct7, funct3) {
+        (0x33, 0x10, 2) => "sh1add",
+        (0x33, 0x10, 4) => "sh2add",
+        (0x33, 0x10, 6) => "sh3add",
+        (0x3b, 0x10, 2) if arch == Arch::RiscV64 => "sh1add.uw",
+        (0x3b, 0x10, 4) if arch == Arch::RiscV64 => "sh2add.uw",
+        (0x3b, 0x10, 6) if arch == Arch::RiscV64 => "sh3add.uw",
+        (0x3b, 0x04, 0) if arch == Arch::RiscV64 => "add.uw",
+        _ => return riscv_zbs(arch, bytes, addr, word),
+    };
+    let rd = (word >> 7) & 31;
+    let rs1 = (word >> 15) & 31;
+    let rs2 = (word >> 20) & 31;
+    Some(Raw { addr, len: 4, bytes: bytes[..4].to_vec(), mnemonic: mnemonic.into(),
+        ops: format!("x{rd}, x{rs1}, x{rs2}") })
+}
+
+fn riscv_zbs(arch: Arch, bytes: &[u8], addr: u64, word: u32) -> Option<Raw> {
+    let opcode = word & 0x7f;
+    let funct3 = (word >> 12) & 7;
+    let funct6 = word >> 26;
+    let immediate = opcode == 0x13;
+    if !immediate && opcode != 0x33 { return None; }
+    if (arch == Arch::RiscV32 || !immediate) && word & (1 << 25) != 0 { return None; }
+    let mnemonic = match (funct6, funct3, immediate) {
+        (0x0a, 1, false) => "bset", (0x0a, 1, true) => "bseti",
+        (0x12, 1, false) => "bclr", (0x12, 1, true) => "bclri",
+        (0x1a, 1, false) => "binv", (0x1a, 1, true) => "binvi",
+        (0x12, 5, false) => "bext", (0x12, 5, true) => "bexti",
+        _ => return None,
+    };
+    let rd = (word >> 7) & 31;
+    let rs = (word >> 15) & 31;
+    let index = (word >> 20) & 63;
+    let third = if immediate { index.to_string() } else { format!("x{}", index & 31) };
+    Some(Raw { addr, len: 4, bytes: bytes[..4].to_vec(), mnemonic: mnemonic.into(),
+        ops: format!("x{rd}, x{rs}, {third}") })
+}
+
 /// Disassemble up to `max` instructions from `bytes` (which sits at `addr`).
 pub fn disasm(arch: Arch, big: bool, bytes: &[u8], addr: u64, max: usize) -> Vec<Raw> {
+    if !matches!(arch, Arch::RiscV32 | Arch::RiscV64) || big {
+        return disasm_capstone(arch, big, bytes, addr, max);
+    }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() && (max == 0 || out.len() < max) {
+        let remaining = if max == 0 { 0 } else { max - out.len() };
+        let decoded = disasm_capstone(arch, big, &bytes[offset..], addr + offset as u64, remaining);
+        for instruction in decoded {
+            offset += instruction.len;
+            out.push(instruction);
+        }
+        if offset >= bytes.len() || (max != 0 && out.len() >= max) { break; }
+        let Some(instruction) = riscv_zbb(arch, &bytes[offset..], addr + offset as u64) else { break };
+        offset += instruction.len;
+        out.push(instruction);
+    }
+    out
+}
+
+fn disasm_capstone(arch: Arch, big: bool, bytes: &[u8], addr: u64, max: usize) -> Vec<Raw> {
     CS.with(|m| {
         let mut m = m.borrow_mut();
         let cs = m.entry((arch, big)).or_insert_with(|| build(arch, big));
@@ -130,12 +222,90 @@ pub fn disasm(arch: Arch, big: bool, bytes: &[u8], addr: u64, max: usize) -> Vec
     })
 }
 
+/// Decode VFP immediate moves, which some Capstone builds omit.
+fn arm_vfp_immediate(arch: Arch, big: bool, bytes: &[u8], addr: u64) -> Option<Raw> {
+    if !matches!(arch, Arch::Arm32 | Arch::Thumb) { return None; }
+    let bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    let word = if arch == Arch::Thumb {
+        let half = |b: [u8; 2]| if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) };
+        (u32::from(half([bytes[0], bytes[1]])) << 16) | u32::from(half([bytes[2], bytes[3]]))
+    } else if big { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) };
+    if word & 0x0fb0_0ef0 != 0x0eb0_0a00 || (arch == Arch::Arm32 && word >> 28 != 14) { return None; }
+    let imm = ((word >> 12) & 0xf0) | (word & 15);
+    let d = (word >> 22) & 1;
+    let vd = (word >> 12) & 15;
+    let double = word & 0x100 != 0;
+    let bit = (imm >> 6) & 1;
+    let (register, value) = if double {
+        let exponent = ((bit ^ 1) << 10) | (if bit != 0 { 0x3fc } else { 0 }) | ((imm >> 4) & 3);
+        let bits = (u64::from(imm >> 7) << 63) | (u64::from(exponent) << 52) | (u64::from(imm & 15) << 48);
+        (format!("d{}", (d << 4) | vd), format!("{:?}", f64::from_bits(bits)))
+    } else {
+        let exponent = ((bit ^ 1) << 7) | (if bit != 0 { 0x7c } else { 0 }) | ((imm >> 4) & 3);
+        let bits = ((imm >> 7) << 31) | (exponent << 23) | ((imm & 15) << 19);
+        (format!("s{}", (vd << 1) | d), format!("{:?}", f32::from_bits(bits)))
+    };
+    Some(Raw { addr, len: 4, bytes: bytes.to_vec(), mnemonic: format!("vmov.f{}", if double { 64 } else { 32 }),
+        ops: format!("{register}, #{value}") })
+}
+
 pub fn one(bin: &Binary, addr: u64) -> Option<Raw> {
-    if !bin.is_mapped(addr) {
+    if !bin.is_mapped(addr) || bin.is_marked_data(addr) {
         return None;
     }
     let bytes = bin.read(addr, 16);
-    disasm(bin.arch, bin.big_endian, bytes, addr, 1).into_iter().next()
+    if let Some(instruction) = arm_vfp_immediate(bin.arch_at(addr), bin.big_endian, bytes, addr) {
+        return Some(instruction);
+    }
+    let mode_end = bin.arm_modes.partition_point(|(start, _, _)| *start <= addr);
+    let mode_limit = mode_end.checked_sub(1).and_then(|i| bin.arm_modes.get(i))
+        .filter(|(_, end, _)| addr < *end).map(|(_, end, _)| *end);
+    let data_start = bin.data_ranges.partition_point(|(start, _)| *start <= addr);
+    let data_limit = bin.data_ranges.get(data_start).map(|(start, _)| *start);
+    let limit = mode_limit.into_iter().chain(data_limit).min()
+        .map(|end| usize::try_from(end.saturating_sub(addr)).unwrap_or(usize::MAX))
+        .unwrap_or(bytes.len());
+    let bytes = &bytes[..bytes.len().min(limit)];
+    disasm(bin.arch_at(addr), bin.big_endian, bytes, addr, 1).into_iter().next()
+}
+
+/// Recover the IT condition at an instruction from a bounded preceding
+/// instruction sequence. Thumb IT covers at most four instructions.
+pub fn thumb_it_state_at(bin: &Binary, addr: u64) -> Option<u8> {
+    if bin.arch_at(addr) != Arch::Thumb { return None; }
+    for distance in (2..=14u64).step_by(2) {
+        let Some(start) = addr.checked_sub(distance) else { break };
+        if bin.arch_at(start) != Arch::Thumb { continue; }
+        let bytes: [u8; 2] = match bin.read(start, 2).try_into() { Ok(b) => b, Err(_) => continue };
+        let word = if bin.big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) };
+        let mut state = word as u8;
+        if word & 0xff00 != 0xbf00 || state & 15 == 0 || state >> 4 >= 14 { continue; }
+        let mut cursor = start + 2;
+        while state != 0 && cursor < addr {
+            let Some(ins) = one(bin, cursor) else { break };
+            if cursor.saturating_add(ins.len as u64) > addr { break; }
+            if classify(Arch::Thumb, bin.big_endian, &ins.mnemonic, &ins.ops, cursor, &ins.bytes).0 != Flow::Normal {
+                break;
+            }
+            cursor += ins.len as u64;
+            state = if state & 7 == 0 { 0 } else { (state & 0xe0) | ((state << 1) & 0x1f) };
+        }
+        if cursor == addr && state != 0 { return Some(state); }
+    }
+    None
+}
+
+/// Disassemble a mapped range while respecting ARM ELF instruction-state markers.
+pub fn disasm_mapped(bin: &Binary, addr: u64, max: usize) -> Vec<Raw> {
+    let mut rows = Vec::new();
+    let mut current = addr;
+    for _ in 0..max {
+        let Some(row) = one(bin, current) else { break };
+        let Some(next) = current.checked_add(row.len as u64).filter(|next| *next > current) else { break };
+        rows.push(row);
+        current = next;
+    }
+    rows
 }
 
 fn parse_num(t: &str) -> Option<u64> {
@@ -174,6 +344,35 @@ fn first_reg(ops: &str) -> &str {
 }
 
 const ARM_CC: [&str; 15] = ["eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt"];
+
+/// Capstone renders RISC-V branch operands as PC-relative offsets. Decode
+/// their immediate bits so analysis receives an absolute target.
+fn riscv_relative_target(arch: Arch, address: u64, bytes: &[u8]) -> Option<u64> {
+    let half = u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?) as u32;
+    let (immediate, bits) = if half & 3 != 3 {
+        match half >> 13 {
+            1 | 5 => (((half >> 12 & 1) << 11) | ((half >> 11 & 1) << 4)
+                | ((half >> 9 & 3) << 8) | ((half >> 8 & 1) << 10)
+                | ((half >> 7 & 1) << 6) | ((half >> 6 & 1) << 7)
+                | ((half >> 3 & 7) << 1) | ((half >> 2 & 1) << 5), 12),
+            6 | 7 => (((half >> 12 & 1) << 8) | ((half >> 10 & 3) << 3)
+                | ((half >> 5 & 3) << 6) | ((half >> 3 & 3) << 1) | ((half >> 2 & 1) << 5), 9),
+            _ => return None,
+        }
+    } else {
+        let word = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+        match word & 0x7f {
+            0x63 => (((word >> 31 & 1) << 12) | ((word >> 25 & 0x3f) << 5)
+                | ((word >> 8 & 15) << 1) | ((word >> 7 & 1) << 11), 13),
+            0x6f => (((word >> 31 & 1) << 20) | ((word >> 21 & 0x3ff) << 1)
+                | ((word >> 20 & 1) << 11) | (word & 0xff000), 21),
+            _ => return None,
+        }
+    };
+    let delta = ((immediate << (32 - bits)) as i32 >> (32 - bits)) as i64;
+    if arch == Arch::RiscV32 { Some((address as u32).wrapping_add(delta as u32) as u64) }
+    else { address.checked_add_signed(delta) }
+}
 
 fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8]) -> (Flow, u64) {
     let parsed_target = last_target(ops);
@@ -228,10 +427,12 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
                 }
             }
         }
-        Arch::RiscV32 | Arch::RiscV64 => match mn {
+        Arch::RiscV32 | Arch::RiscV64 => {
+            let relative = |flow| riscv_relative_target(arch, addr, bytes).map_or((Flow::Normal, 0), |target| (flow, target));
+            match mn {
             "ret" | "mret" | "sret" | "uret" | "c.ret" => (Flow::Ret, 0),
-            "j" | "c.j" | "jal" if mn != "jal" || !(ops.contains("ra") || ops.split(',').count() == 1) => pick(Flow::Jump, Flow::IndirectJump),
-            "jal" | "c.jal" => pick(Flow::Call, Flow::IndirectCall),
+            "j" | "c.j" | "jal" if mn != "jal" || !(ops.contains("ra") || ops.split(',').count() == 1) => relative(Flow::Jump),
+            "jal" | "c.jal" => relative(Flow::Call),
             "jr" | "c.jr" => if matches!(ops.trim(), "ra" | "x1") { (Flow::Ret, 0) } else { (Flow::IndirectJump, 0) },
             "jalr" => {
                 let operands: Vec<&str> = ops.split(',').map(str::trim).collect();
@@ -251,8 +452,9 @@ fn classify(arch: Arch, big: bool, mn: &str, ops: &str, addr: u64, bytes: &[u8])
             }
             "c.jalr" => (Flow::IndirectCall, 0),
             "ebreak" | "c.ebreak" | "unimp" | "c.unimp" => (Flow::Stop, 0),
-            _ if matches!(mn.trim_start_matches("c."), "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu" | "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" | "bgt" | "ble" | "bgtu" | "bleu") => pick(Flow::CondJump, Flow::Normal),
+            _ if matches!(mn.trim_start_matches("c."), "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu" | "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" | "bgt" | "ble" | "bgtu" | "bleu") => relative(Flow::CondJump),
             _ => (Flow::Normal, 0),
+            }
         },
         Arch::Mips32 | Arch::Mips64 => match mn {
             "jal" | "bal" => pick(Flow::Call, Flow::IndirectCall),
@@ -441,16 +643,34 @@ pub fn decode_info(bin: &Binary, addr: u64) -> Option<Insn> {
             return Some(i);
         }
     }
-    let (flow, target) = classify(bin.arch, bin.big_endian, &a.mnemonic, &a.ops, a.addr, &a.bytes);
+    let (mut flow, target) = classify(bin.arch_at(addr), bin.big_endian, &a.mnemonic, &a.ops, a.addr, &a.bytes);
+    // A direct B in the final IT slot is conditional even when decoding it
+    // independently yields an unconditional mnemonic.
+    if flow == Flow::Jump && thumb_it_state_at(bin, addr).is_some() {
+        flow = Flow::CondJump;
+    }
+    if flow == Flow::Ret && thumb_it_state_at(bin, addr).is_some() {
+        flow = Flow::CondRet;
+    }
+    if matches!(flow, Flow::Call | Flow::IndirectCall) && thumb_it_state_at(bin, addr).is_some() {
+        flow = Flow::CondCall;
+    }
     let mut mem = 0;
     let mut mem_size = 0;
     let mut imm = 0;
     let mut is_lea = false;
     let m = a.mnemonic.as_str();
     // PC-relative literal loads and address formation
-    if matches!(bin.arch, Arch::Arm64 | Arch::Arm32) && (m.starts_with("ldr")) && !a.ops.contains('[') {
+    if matches!(bin.arch, Arch::Arm64 | Arch::Arm32 | Arch::Thumb) && (m.starts_with("ldr")) && !a.ops.contains('[') {
         if let Some(t) = last_target(&a.ops) {
-            if bin.is_mapped(t) { mem = t; mem_size = 8; }
+            if bin.is_mapped(t) {
+                mem = t;
+                let base = m.split('.').next().unwrap_or(m);
+                mem_size = if base.starts_with("ldrsb") || base.starts_with("ldrb") { 1 }
+                    else if base.starts_with("ldrsh") || base.starts_with("ldrh") { 2 }
+                    else if matches!(bin.arch_at(addr), Arch::Arm32 | Arch::Thumb) { 4 }
+                    else { reg_width(first_reg(&a.ops)) };
+            }
         }
     }
     if bin.arch == Arch::Arm64 && m == "adr" {
@@ -543,4 +763,24 @@ pub fn tokens(bin: &Binary, a: &Raw, names: &crate::code::NameTable, fused: Opti
 /// Text of an instruction for search and export.
 pub fn text(a: &Raw) -> String {
     if a.ops.is_empty() { a.mnemonic.clone() } else { format!("{} {}", a.mnemonic, a.ops) }
+}
+
+#[cfg(test)]
+mod arm_vfp_immediate_tests {
+    use super::{arm_vfp_immediate, Arch};
+
+    #[test]
+    fn vfp_immediate_decodes_arm_thumb_and_byte_order() {
+        let single = 0xeeb7_0a00u32; // vmov.f32 s0, #1.0
+        let double = 0xeeb8_0b04u32; // vmov.f64 d0, #-2.5
+        let a = arm_vfp_immediate(Arch::Arm32, false, &single.to_le_bytes(), 0x1000).unwrap();
+        assert_eq!(a.mnemonic, "vmov.f32");
+        assert_eq!(a.ops, "s0, #1.0");
+        let b = arm_vfp_immediate(Arch::Arm32, true, &double.to_be_bytes(), 0x1000).unwrap();
+        assert_eq!(b.ops, "d0, #-2.5");
+        let bytes = [(double >> 16) as u16, double as u16].map(u16::to_le_bytes).concat();
+        let c = arm_vfp_immediate(Arch::Thumb, false, &bytes, 0x1000).unwrap();
+        assert_eq!(c.ops, b.ops);
+        assert!(arm_vfp_immediate(Arch::Arm32, false, &0x0eb8_0b04u32.to_le_bytes(), 0x1000).is_none());
+    }
 }

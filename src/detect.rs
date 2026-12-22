@@ -837,6 +837,7 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
     let bytes = std::fs::read(&bin.path).unwrap_or_default();
     let raw = read_raw(bin, &bytes);
     let is_pe = bin.format.starts_with("PE");
+    let is_windows = crate::consts::os_of(&bin.format) == crate::consts::Os::Windows;
     let is_elf = bin.format.starts_with("ELF");
     let is_macho = bin.format.starts_with("Mach-O");
 
@@ -1040,7 +1041,9 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
     // ---- kind / OS
     let (container, app_info) = bundle_info(&bin.path);
     let gui = raw.subsystem == Some(2);
-    let os = if is_pe {
+    let os = if is_windows && !is_pe {
+        "Windows".into()
+    } else if is_pe {
         let v = raw.os_version.map(|(a, b)| format!(" (needs {a}.{b}+)")).unwrap_or_default();
         format!("Windows{v}")
     } else if is_macho {
@@ -1086,12 +1089,12 @@ pub fn detect(bin: &Binary, an: &Analysis) -> Detection {
     // ---- calling convention (the "how to decompile" decision)
     let comp_name = compilers.first().map(|g| g.name.clone()).unwrap_or_default();
     let lang_name = languages.first().map(|g| g.name.clone()).unwrap_or_default();
-    let conv = if let Some(l) = native_conv(bin.arch, is_pe) {
+    let conv = if let Some(l) = native_conv(bin.arch, is_windows) {
         CallConv::Native(l)
     } else if lang_name == "Go" && bin.arch == Arch::X64 {
         CallConv::GoAbi
     } else if bin.arch == Arch::X64 {
-        if is_pe { CallConv::Win64 } else { CallConv::SysV64 }
+        if is_windows { CallConv::Win64 } else { CallConv::SysV64 }
     } else if lang_name.starts_with("Delphi") {
         CallConv::Delphi32
     } else if is_pe && comp_name.contains("Visual C") && an.functions.values().any(|f| f.insn_count > 0 && uses_ecx_this(bin, an, f.start)) {

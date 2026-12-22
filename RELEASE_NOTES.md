@@ -1,3 +1,19 @@
+# Lens 2.0.0 — Cauchy
+
+Cauchy expands type recovery and decompilation, and gives agents more ways to work in the live Lens workspace.
+
+## New
+- Let MCP clients open or reuse Lens windows, navigate listings and pseudocode, inspect menus and activate workspace actions.
+- Expose function variables, debug locations, signatures and decompilation quality through MCP.
+- Expand recovery of aggregate arguments and returns across SysV and Win64, including packed records and stack-passed values.
+
+## Fixed
+- Improve handling of supported DWARF and PDB type layouts and debug information.
+- Refine native menus with grouped actions and workspace selection state.
+
+## Removed
+No user-facing capabilities were removed in this release.
+
 # Lens 1.1.2 — Stokes
 
 Lens 1.1.2 turns the assistant into a docked side panel that can work with the open program, and fixes copying to the clipboard.

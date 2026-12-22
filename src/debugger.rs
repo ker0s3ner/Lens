@@ -1068,7 +1068,7 @@ struct RuntimeArgument {
 
 fn abi_argument_registers(arch: crate::loader::Arch, format: &str) -> &'static [&'static str] {
     match arch {
-        crate::loader::Arch::X64 if format.starts_with("PE") => &["rcx", "rdx", "r8", "r9"],
+        crate::loader::Arch::X64 if crate::consts::os_of(format) == crate::consts::Os::Windows => &["rcx", "rdx", "r8", "r9"],
         crate::loader::Arch::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         crate::loader::Arch::Arm64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb => &["r0", "r1", "r2", "r3"],

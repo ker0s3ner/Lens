@@ -129,3 +129,5 @@ article figcaption{font:400 15px var(--display);color:var(--ink3);margin-top:10p
  .hero{padding-top:44px}
 }
 @media(prefers-reduced-motion:reduce){.reveal{animation:none}.shot img{transition:none}html{scroll-behavior:auto}}
+
+.archive-older{margin:12px 0 24px}.archive-older summary{cursor:pointer;font:600 16px var(--display);color:var(--accent-ink)}

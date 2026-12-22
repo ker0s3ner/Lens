@@ -82,30 +82,90 @@ pub fn short_lib(s: &str) -> String {
     s.rsplit('/').next().unwrap_or(s).to_string()
 }
 
-pub fn row_menu(ui: &mut egui::Ui, addr: u64, acts: &mut Vec<Action>) {
-    let items: [(&str, Action); 11] = [
-        ("Rename…            N", Action::Rename(addr)),
-        ("Add a note…        ;", Action::Comment(addr)),
-        ("Who uses this      X", Action::Xrefs(addr)),
-        ("Make a function    P", Action::MakeFunction(addr)),
-        ("Define data        D", Action::DefineData(addr, crate::app::DataDef::Cycle)),
-        ("Define pointer     O", Action::DefineData(addr, crate::app::DataDef::Pointer)),
-        ("Define pointer table T", Action::DefinePointerTable(addr)),
-        ("Define inferred array Y", Action::DefineArray(addr)),
-        ("Define string      A", Action::DefineData(addr, crate::app::DataDef::Str)),
-        ("Undefine           U", Action::DefineData(addr, crate::app::DataDef::Undefine)),
-        ("Show in hex        H", Action::SetView(View::Hex)),
-    ];
-    for (t, a) in items {
-        if ui.button(t).clicked() {
-            acts.push(Action::Select(addr, usize::MAX));
-            acts.push(a);
-            ui.close();
+/// Shared by the listing context menu and the live agent interface.
+pub fn row_menu_groups(addr: u64) -> [(&'static str, Vec<(&'static str, Option<&'static str>, Action)>); 3] {
+    [
+        ("ANNOTATE", vec![
+            ("Rename…", Some("rename"), Action::Rename(addr)),
+            ("Add a note…", Some("comment"), Action::Comment(addr)),
+            ("Who uses this", Some("xrefs"), Action::Xrefs(addr)),
+        ]),
+        ("DEFINE", vec![
+            ("Make a function", Some("make_func"), Action::MakeFunction(addr)),
+            ("Data", Some("data"), Action::DefineData(addr, crate::app::DataDef::Cycle)),
+            ("Pointer", Some("pointer"), Action::DefineData(addr, crate::app::DataDef::Pointer)),
+            ("Pointer table", Some("table"), Action::DefinePointerTable(addr)),
+            ("Inferred array", Some("array"), Action::DefineArray(addr)),
+            ("String", Some("ascii"), Action::DefineData(addr, crate::app::DataDef::Str)),
+            ("Undefine", Some("undef"), Action::DefineData(addr, crate::app::DataDef::Undefine)),
+        ]),
+        ("VIEW", vec![("Show in hex", Some("hex"), Action::SetView(View::Hex))]),
+    ]
+}
+
+/// Explain actions that cannot apply at the selected listing address.
+pub fn row_menu_reason(l: &Loaded, addr: u64, action: &Action) -> Option<&'static str> {
+    if !l.bin.is_mapped(addr) { return Some("Address is outside the program."); }
+    let code = l.an.insns.contains_key(&addr) || l.an.functions.contains_key(&addr);
+    match action {
+        Action::MakeFunction(_) if l.an.functions.contains_key(&addr) => Some("A function already starts here."),
+        Action::MakeFunction(_) if !l.bin.is_exec(addr) => Some("This address is outside a code section."),
+        Action::DefineData(..) if code => Some("This address is code."),
+        Action::DefinePointerTable(_) if !l.an.pointer_tables.contains_key(&addr) => Some("No pointer table was detected here."),
+        Action::DefineArray(_) if code => Some("This address is code."),
+        Action::DefineArray(_) if !l.ann.data_defs.contains_key(&addr) && !l.an.data_size.contains_key(&addr) =>
+            Some("No data element was detected here."),
+        _ => None,
+    }
+}
+
+pub fn row_menu(ui: &mut egui::Ui, p: &crate::theme::Palette, keys: &std::collections::HashMap<String, String>, l: Option<&Loaded>, addr: u64, source: Option<&crate::dwarf::DebugSourceLine>, acts: &mut Vec<Action>) {
+    let viewport = ui.ctx().viewport_rect();
+    let height = (viewport.bottom() - ui.cursor().top() - 12.0)
+        .min(viewport.height() * 0.72).max(100.0);
+    let groups = row_menu_groups(addr);
+    let content_height = groups.iter().map(|(_, rows)| rows.len() as f32 * 36.0 + 43.0).sum::<f32>()
+        + if source.is_some() { 110.0 } else { 75.0 };
+    let scrollbars = if content_height > height {
+        crate::theme::menu_scroll_style(ui, p);
+        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+    } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
+    egui::ScrollArea::vertical().max_height(height).scroll_bar_visibility(scrollbars)
+        .auto_shrink([true, true]).show(ui, |ui| {
+        row_menu_contents(ui, p, keys, l, addr, source, acts);
+    });
+}
+
+pub fn row_menu_contents(ui: &mut egui::Ui, p: &crate::theme::Palette, keys: &std::collections::HashMap<String, String>, l: Option<&Loaded>, addr: u64, source: Option<&crate::dwarf::DebugSourceLine>, acts: &mut Vec<Action>) {
+    ui.set_min_width(268.0);
+    let groups = row_menu_groups(addr);
+    for (index, (heading, items)) in groups.into_iter().enumerate() {
+        if index > 0 { ui.separator(); }
+        crate::theme::menu_heading(ui, p, heading);
+        for (label, binding, action) in items {
+            let shortcut = binding.map(|id| crate::custom::spec(keys, id));
+            let reason = l.and_then(|l| row_menu_reason(l, addr, &action));
+            if crate::theme::menu_entry_with_reason(ui, p, label, shortcut.as_deref(), reason.is_none(), false, reason) {
+                acts.push(Action::Select(addr, usize::MAX));
+                acts.push(action);
+                ui.close();
+            }
         }
     }
-    if ui.button("Copy address").clicked() {
+    ui.separator();
+    crate::theme::menu_heading(ui, p, "COPY");
+    if crate::theme::menu_entry(ui, p, "Copy address", None, true) {
         ui.ctx().copy_text(format!("{addr:X}"));
         ui.close();
+    }
+    if let Some(source) = source {
+        if crate::theme::menu_entry(ui, p, "Copy source location", None, true) {
+            ui.ctx().copy_text(match source.column {
+                Some(column) => format!("{}:{}:{column}", source.file, source.line),
+                None => format!("{}:{}", source.file, source.line),
+            });
+            ui.close();
+        }
     }
 }
 
@@ -121,7 +181,7 @@ impl LensApp {
             None => (false, None),
         };
         egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 6 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (v, label, tip) in [
                     (View::Overview, "Overview", "What Lens detected about this program"),
                     (View::Text, "Code", "Disassembly listing"),
@@ -161,6 +221,7 @@ impl LensApp {
 
     fn listing(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
+        let keys = self.prefs.keys.clone();
         let cw = self.char_w;
         let open_path = self.loaded().map(|loaded| loaded.bin.path.clone()).unwrap_or_default();
         let sampled_pc_hits = if !open_path.is_empty() && open_path == self.tools2.dbg.live_sample_binary_path {
@@ -374,7 +435,10 @@ impl LensApp {
                             parts.push(("→ ".into(), p.keyword, None));
                             parts.push((im.name.clone(), p.import_name, None));
                             if !im.library.is_empty() {
-                                comment = Some((format!("from {}", short_lib(&im.library)), p.auto_comment));
+                                comment = Some((match &im.version {
+                                    Some(version) => format!("from {} · {version}", short_lib(&im.library)),
+                                    None => format!("from {}", short_lib(&im.library)),
+                                }, p.auto_comment));
                             }
                         } else if let Some(v) = l.bin.read_ptr(ln.addr) {
                             parts.push(("offset ".into(), p.keyword, None));
@@ -466,7 +530,12 @@ impl LensApp {
                         acts.push(Action::Goto(t));
                     }
                 }
-                resp.context_menu(|ui| row_menu(ui, ln.addr, acts));
+                let source = if matches!(ln.kind, LineKind::Insn) { l.bin.source_line(ln.addr) } else { None };
+                if let Some(source) = source {
+                    resp.clone().on_hover_text(format!("{}:{}{}", source.file, source.line,
+                        source.column.map(|column| format!(":{column}")).unwrap_or_default()));
+                }
+                resp.context_menu(|ui| row_menu(ui, &p, &keys, Some(l), ln.addr, source, acts));
             }
         });
     }

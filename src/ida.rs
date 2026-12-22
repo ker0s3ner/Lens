@@ -129,7 +129,7 @@ pub enum ListTab {
 
 impl ListTab {
     const ALL: [ListTab; 13] = [ListTab::Functions, ListTab::Names, ListTab::Imports, ListTab::Exports, ListTab::Entries, ListTab::Strings, ListTab::Sections, ListTab::Findings, ListTab::Vtables, ListTab::PointerTables, ListTab::Arrays, ListTab::Data, ListTab::Bookmarks];
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             ListTab::Functions => "Functions",
             ListTab::Names => "Names",
@@ -191,8 +191,18 @@ fn rows(l: &Loaded, tab: ListTab) -> Vec<Row> {
                 num: 0,
             })
             .collect(),
-        ListTab::Imports => l.bin.imports.iter().map(|i| Row { addr: i.slot, name: display_symbol(&i.name), detail: i.library.clone(), num: 0 }).collect(),
-        ListTab::Exports => l.bin.exports.iter().map(|e| Row { addr: e.addr, name: display_symbol(&e.name), detail: String::new(), num: 0 }).collect(),
+        ListTab::Imports => l.bin.imports.iter().map(|i| Row { addr: i.slot, name: display_symbol(&i.name), detail: match &i.version {
+            Some(version) => format!("{} · {version}", i.library),
+            None => i.library.clone(),
+        }, num: 0 }).collect(),
+        ListTab::Exports => l.bin.exports.iter().map(|e| Row { addr: e.addr, name: display_symbol(&e.name), detail: {
+        let detail = if let Some(target) = &e.forwarder { format!("Forwarded to {target}") } else { match (&e.version, e.default_version) {
+            (Some(version), Some(true)) => format!("@@{version}"),
+            (Some(version), _) => format!("@{version}"),
+            _ => String::new(),
+        } }; let detail = e.ordinal.map_or(detail.clone(), |ordinal| {
+            if detail.is_empty() { format!("#{ordinal}") } else { format!("#{ordinal} · {detail}") }
+        }); detail }, num: 0 }).collect(),
         ListTab::Entries => {
             let mut v: Vec<Row> = vec![];
             if let Some(e) = l.bin.entry {
@@ -202,6 +212,7 @@ fn rows(l: &Loaded, tab: ListTab) -> Vec<Row> {
                 v.push(Row { addr: *a, name: name_of(*a), detail: "main".into(), num: 0 });
             }
             for e in &l.bin.exports {
+                if e.forwarder.is_some() { continue; }
                 v.push(Row { addr: e.addr, name: display_symbol(&e.name), detail: "exported".into(), num: 0 });
             }
             v.sort_by_key(|r| r.addr);
@@ -420,6 +431,24 @@ pub struct ProtoState {
 }
 
 impl LensApp {
+    /// Apply the editor draft through the same validation and persistence path
+    /// for the window and the live agent bridge.
+    pub(crate) fn apply_prototype_draft(&mut self) -> Result<usize, String> {
+        let (prototypes, errors) = crate::protos::parse(&self.protos.text);
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        let State::Ready(loaded) = &mut self.state else {
+            return Err("Open a program first.".into());
+        };
+        let mut annotations = loaded.ann.clone();
+        annotations.protos = self.protos.text.clone();
+        store::save_annotations_checked(&loaded.bin.path, loaded.bin.file_size, &annotations)?;
+        loaded.ann = annotations;
+        loaded.refresh();
+        Ok(prototypes.len())
+    }
+
     pub fn protos_window(&mut self, ctx: &egui::Context) {
         let p = self.p;
         let mut open = true;
@@ -457,14 +486,10 @@ impl LensApp {
             }
         });
         if apply {
-            let (ps, errs) = crate::protos::parse(&self.protos.text);
-            msg = if errs.is_empty() { format!("Applied {} prototypes.", ps.len()) } else { errs.join("\n") };
-            let text = self.protos.text.clone();
-            if let State::Ready(l) = &mut self.state {
-                l.ann.protos = text;
-                store::save_annotations(&l.bin.path, l.bin.file_size, &l.ann);
-                l.refresh();
-            }
+            msg = match self.apply_prototype_draft() {
+                Ok(count) => format!("Applied {count} prototypes."),
+                Err(error) => error,
+            };
         }
         self.protos.msg = msg;
         if !open { self.protos.open = false; }
@@ -483,7 +508,7 @@ pub enum DiffKind {
 }
 
 impl DiffKind {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             DiffKind::Same => "identical",
             DiffKind::Changed => "changed",
@@ -516,6 +541,7 @@ pub struct DiffState {
     pub show: [bool; 5],
     pub busy: Option<(String, Arc<AtomicU32>, Receiver<Result<DiffOut, String>>)>,
     pub out: Option<DiffOut>,
+    pub path: Option<std::path::PathBuf>,
     pub err: String,
 }
 
@@ -524,7 +550,78 @@ struct Sig {
     addr: u64,
     size: u64,
     shape: u64,
+    normalized: u64,
     insns: usize,
+}
+
+fn meaningful_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with("sub_") && !name.starts_with("loc_")
+}
+
+/// Normalize only references whose destination can be identified. Immediate
+/// constants and unresolved references remain part of the fingerprint.
+fn normalized_body(bin: &crate::loader::Binary, an: &analysis::Analysis, f: &analysis::Function) -> u64 {
+    use iced_x86::{Decoder, DecoderOptions, OpKind};
+    let mut hash = DefaultHasher::new();
+    for block in &f.blocks {
+        (block.start as i128 - f.start as i128).hash(&mut hash);
+        for &addr in &block.insns {
+            let bytes = bin.read(addr, 16);
+            let reference = |target: u64| -> Option<String> {
+                if target >= f.start && target < f.end {
+                    Some(format!("local:{:X}", target - f.start))
+                } else {
+                    an.names.get(&target).map(|(name, _)| display_symbol(name))
+                        .filter(|name| meaningful_name(name)).map(|name| format!("symbol:{name}"))
+                }
+            };
+            if bin.arch == crate::loader::Arch::Arm64 {
+                let raw = bin.read(addr, 4);
+                if let Ok(bytes) = <[u8; 4]>::try_from(raw) {
+                    let word = u32::from_le_bytes(bytes);
+                    // B/BL, B.cond, CBZ/CBNZ and TBZ/TBNZ encode their
+                    // PC-relative displacement in different bit fields.
+                    let mask = if word & 0x7C00_0000 == 0x1400_0000 { Some(0x03FF_FFFF) }
+                        else if word & 0xFF00_0010 == 0x5400_0000
+                            || word & 0x7E00_0000 == 0x3400_0000 { Some(0x00FF_FFE0) }
+                        else if word & 0x7E00_0000 == 0x3600_0000 { Some(0x0007_FFE0) }
+                        else { None };
+                    let target = an.insns.get(&addr).filter(|ins| ins.target != 0)
+                        .and_then(|ins| reference(ins.target));
+                    if let (Some(mask), Some(target)) = (mask, target) {
+                        target.hash(&mut hash);
+                        (word & !mask).hash(&mut hash);
+                    } else { raw.hash(&mut hash); }
+                    continue;
+                }
+            }
+            if !bin.arch.is_x86() {
+                let len = an.insns.get(&addr).map_or(0, |ins| ins.len as usize);
+                bin.read(addr, len).hash(&mut hash);
+                continue;
+            }
+            let mut decoder = Decoder::with_ip(bin.bitness(), bytes, addr, DecoderOptions::NONE);
+            let ins = decoder.decode();
+            if ins.is_invalid() { bytes.first().hash(&mut hash); continue; }
+            let len = ins.len().min(bytes.len());
+            let mut encoded = bytes[..len].to_vec();
+            let offsets = decoder.get_constant_offsets(&ins);
+            let branch = matches!(ins.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64);
+            let reloc = if branch {
+                reference(ins.near_branch_target()).map(|r| (r, offsets.immediate_offset(), offsets.immediate_size()))
+            } else if ins.is_ip_rel_memory_operand() {
+                reference(ins.ip_rel_memory_address()).map(|r| (r, offsets.displacement_offset(), offsets.displacement_size()))
+            } else { None };
+            if let Some((target, offset, width)) = reloc.filter(|(_, offset, width)|
+                *width > 0 && offset.checked_add(*width).is_some_and(|end| end <= encoded.len()))
+            {
+                encoded[offset..offset + width].fill(0);
+                target.hash(&mut hash);
+            }
+            encoded.hash(&mut hash);
+        }
+    }
+    hash.finish()
 }
 
 fn signatures(bin: &crate::loader::Binary, an: &analysis::Analysis) -> Vec<Sig> {
@@ -541,10 +638,9 @@ fn signatures(bin: &crate::loader::Binary, an: &analysis::Analysis) -> Vec<Sig> 
                     }
                 }
             }
-            let raw = bin.read(f.start, f.size() as usize);
-            let _ = raw;
             let name = an.names.get(&f.start).map(|(n, _)| display_symbol(n)).unwrap_or_default();
-            Sig { name, addr: f.start, size: f.size(), shape: hs.finish(), insns: f.insn_count }
+            Sig { name, addr: f.start, size: f.size(), shape: hs.finish(),
+                normalized: normalized_body(bin, an, f), insns: f.insn_count }
         })
         .collect()
 }
@@ -559,66 +655,87 @@ fn diff_binaries(a: &crate::loader::Binary, aa: &analysis::Analysis, b: &crate::
         if let Some((n, _)) = names_a.get(&s.addr) { s.name = display_symbol(n); }
     }
     let sb = signatures(b, ab);
-    let named = |n: &str| !n.is_empty() && !n.starts_with("sub_") && !n.starts_with("loc_");
-    let mut by_name: HashMap<&str, usize> = HashMap::new();
-    for (i, s) in sb.iter().enumerate() {
-        if named(&s.name) { by_name.insert(&s.name, i); }
+    let mut names_a_index: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut names_b_index: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, sig) in sa.iter().enumerate() {
+        if meaningful_name(&sig.name) { names_a_index.entry(&sig.name).or_default().push(i); }
     }
-    let mut by_shape: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, s) in sb.iter().enumerate() {
-        by_shape.entry(s.shape).or_default().push(i);
+    for (i, sig) in sb.iter().enumerate() {
+        if meaningful_name(&sig.name) { names_b_index.entry(&sig.name).or_default().push(i); }
     }
-    let mut used = vec![false; sb.len()];
-    let mut out = vec![];
-    let mut rest = vec![];
-    for s in &sa {
-        let m = if named(&s.name) { by_name.get(s.name.as_str()).copied().filter(|i| !used[*i]) } else { None };
-        match m {
-            Some(i) => {
-                used[i] = true;
-                let t = &sb[i];
-                let same = bytes_hash(a, s) == bytes_hash(b, t);
-                let (kind, note) = if same {
-                    (DiffKind::Same, String::new())
-                } else if s.shape == t.shape {
-                    (DiffKind::Changed, "same shape, different bytes (constants or addresses)".into())
-                } else {
-                    (DiffKind::Changed, format!("{} → {} instructions", s.insns, t.insns))
-                };
-                out.push(DiffRow { kind, name: s.name.clone(), a: Some(s.addr), b: Some(t.addr), size_a: s.size, size_b: t.size, note });
-            }
-            None => rest.push(s),
+    let mut used_a = vec![false; sa.len()];
+    let mut used_b = vec![false; sb.len()];
+    let mut pairs = Vec::new();
+    for (i, sig) in sa.iter().enumerate() {
+        let Some(left) = names_a_index.get(sig.name.as_str()) else { continue };
+        let Some(right) = names_b_index.get(sig.name.as_str()) else { continue };
+        if left.len() == 1 && right.len() == 1 {
+            used_a[i] = true;
+            used_b[right[0]] = true;
+            pairs.push((i, right[0], false));
         }
     }
-    for s in rest {
-        let m = by_shape.get(&s.shape).and_then(|v| v.iter().copied().find(|i| !used[*i] && sb[*i].size == s.size && s.insns > 3));
-        match m {
-            Some(i) => {
-                used[i] = true;
-                let t = &sb[i];
-                let nm = if s.name.is_empty() { format!("sub_{:X}", s.addr) } else { s.name.clone() };
-                out.push(DiffRow { kind: DiffKind::Renamed, name: nm, a: Some(s.addr), b: Some(t.addr), size_a: s.size, size_b: t.size, note: format!("now {}", if t.name.is_empty() { format!("sub_{:X}", t.addr) } else { t.name.clone() }) });
-            }
-            None => {
-                let nm = if s.name.is_empty() { format!("sub_{:X}", s.addr) } else { s.name.clone() };
-                out.push(DiffRow { kind: DiffKind::OnlyA, name: nm, a: Some(s.addr), b: None, size_a: s.size, size_b: 0, note: String::new() });
-            }
+    // A structural match alone is too weak. Require a unique normalized
+    // body on both sides, and enough instructions to avoid trivial stubs.
+    let mut body_a: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    let mut body_b: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    for (i, sig) in sa.iter().enumerate().filter(|(i, s)| !used_a[*i] && s.insns > 3) {
+        body_a.entry((sig.normalized, sig.size)).or_default().push(i);
+    }
+    for (i, sig) in sb.iter().enumerate().filter(|(i, s)| !used_b[*i] && s.insns > 3) {
+        body_b.entry((sig.normalized, sig.size)).or_default().push(i);
+    }
+    for (key, left) in body_a {
+        let Some(right) = body_b.get(&key) else { continue };
+        if left.len() == 1 && right.len() == 1 {
+            used_a[left[0]] = true;
+            used_b[right[0]] = true;
+            pairs.push((left[0], right[0], true));
         }
     }
-    for (i, t) in sb.iter().enumerate() {
-        if !used[i] {
-            let nm = if t.name.is_empty() { format!("sub_{:X}", t.addr) } else { t.name.clone() };
-            out.push(DiffRow { kind: DiffKind::OnlyB, name: nm, a: None, b: Some(t.addr), size_a: 0, size_b: t.size, note: String::new() });
-        }
+    let mut out = Vec::new();
+    for (i, j, by_body) in pairs {
+        let s = &sa[i];
+        let t = &sb[j];
+        let same_bytes = bytes_hash(a, s) == bytes_hash(b, t);
+        let same_body = s.normalized == t.normalized;
+        let renamed = by_body && meaningful_name(&s.name) && meaningful_name(&t.name) && s.name != t.name;
+        let (kind, note) = if renamed {
+            (DiffKind::Renamed, format!("now {}", t.name))
+        } else if same_bytes && same_body {
+            (DiffKind::Same, String::new())
+        } else if same_body {
+            (DiffKind::Changed, "references relocated; normalized body matches".into())
+        } else if s.shape == t.shape {
+            (DiffKind::Changed, "same instruction shape, different operands or bytes".into())
+        } else {
+            (DiffKind::Changed, format!("{} → {} instructions", s.insns, t.insns))
+        };
+        let name = if s.name.is_empty() { format!("sub_{:X}", s.addr) } else { s.name.clone() };
+        out.push(DiffRow { kind, name, a: Some(s.addr), b: Some(t.addr), size_a: s.size, size_b: t.size, note });
+    }
+    for (i, s) in sa.iter().enumerate().filter(|(i, _)| !used_a[*i]) {
+        let _ = i;
+        let name = if s.name.is_empty() { format!("sub_{:X}", s.addr) } else { s.name.clone() };
+        out.push(DiffRow { kind: DiffKind::OnlyA, name, a: Some(s.addr), b: None, size_a: s.size, size_b: 0, note: String::new() });
+    }
+    for (_, t) in sb.iter().enumerate().filter(|(i, _)| !used_b[*i]) {
+        let name = if t.name.is_empty() { format!("sub_{:X}", t.addr) } else { t.name.clone() };
+        out.push(DiffRow { kind: DiffKind::OnlyB, name, a: None, b: Some(t.addr), size_a: 0, size_b: t.size, note: String::new() });
     }
     out.sort_by_key(|r| (r.kind == DiffKind::Same, r.a.or(r.b)));
     out
 }
 
 impl LensApp {
-    pub fn start_diff(&mut self) {
-        let Some(path) = rfd::FileDialog::new().set_title("Compare with another version of this program").pick_file() else { return };
+    pub fn start_diff(&mut self, path: std::path::PathBuf) {
+        if self.diff.busy.is_some() {
+            self.logm("A program comparison is already running.");
+            return;
+        }
         let State::Ready(l) = &self.state else { return };
+        self.diff.out = None;
+        self.diff.path = Some(path.clone());
         let (bin, names) = (l.bin.clone(), l.names.clone());
         let progress = Arc::new(AtomicU32::new(0));
         let pr = progress.clone();
@@ -639,15 +756,22 @@ impl LensApp {
         self.diff.show = [false, true, true, true, true];
     }
 
-    pub fn diff_window(&mut self, ctx: &egui::Context) {
-        let p = self.p;
+    pub fn poll_diff(&mut self, ctx: &egui::Context) {
         if let Some((_, _, rx)) = &self.diff.busy {
             match rx.try_recv() {
                 Ok(Ok(o)) => { self.diff.out = Some(o); self.diff.busy = None; }
                 Ok(Err(e)) => { self.diff.err = e; self.diff.busy = None; }
-                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(200)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.diff.err = "The comparison worker stopped unexpectedly.".into();
+                    self.diff.busy = None;
+                }
             }
         }
+    }
+
+    pub fn diff_window(&mut self, ctx: &egui::Context) {
+        let p = self.p;
         let mut open = true;
         let mut goto = None;
         let mut again = false;
@@ -695,7 +819,7 @@ impl LensApp {
             });
         });
         if let Some(a) = goto { self.actions.push(Action::Goto(a)); }
-        if again { self.start_diff(); }
+        if again { self.actions.push(Action::Diff); }
         if !open { self.diff.open = false; }
     }
 }
@@ -710,6 +834,15 @@ pub enum ExportKind {
     Ghidra,
     Asm,
     Dot,
+}
+
+impl ExportKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Idc => "idc", Self::Json => "json", Self::Map => "map",
+            Self::Ghidra => "py", Self::Asm => "asm", Self::Dot => "dot",
+        }
+    }
 }
 
 fn esc(s: &str) -> String {
@@ -813,8 +946,9 @@ pub fn export_text(l: &Loaded, kind: ExportKind) -> (String, &'static str) {
                     "blocks": f.blocks.len(), "calls": f.calls, "callees": callees_for(f), "callers": callers_for(f.start), "noreturn": f.noreturn,
                     "thunk_target": f.thunk_target })).collect::<Vec<_>>(),
                 "names": l.ann.names.iter().map(|(addr, name)| serde_json::json!({"addr": addr, "name": name})).collect::<Vec<_>>(),
-                "imports": l.bin.imports.iter().map(|i| serde_json::json!({"slot": i.slot, "name": i.name, "library": i.library})).collect::<Vec<_>>(),
-                "exports": l.bin.exports.iter().map(|e| serde_json::json!({"addr": e.addr, "name": e.name})).collect::<Vec<_>>(),
+                "imports": l.bin.imports.iter().map(|i| serde_json::json!({"slot": i.slot, "name": i.name, "library": i.library, "version": i.version})).collect::<Vec<_>>(),
+                "exports": l.bin.exports.iter().map(|e| serde_json::json!({"addr": e.addr, "name": e.name,
+                    "version": e.version, "default_version": e.default_version, "forwarder": e.forwarder, "ordinal": e.ordinal})).collect::<Vec<_>>(),
                 "strings": l.an.strings.iter().map(|s| serde_json::json!({"addr": s.addr, "text": s.text})).collect::<Vec<_>>(),
                 "vtables": l.an.vtables.iter().map(|(addr, entries)| serde_json::json!({
                     "addr": addr,
@@ -840,23 +974,77 @@ pub fn export_text(l: &Loaded, kind: ExportKind) -> (String, &'static str) {
     }
 }
 
-impl LensApp {
-    pub fn export_db(&mut self, kind: ExportKind) {
-        let Some(l) = self.loaded() else { return };
-        let (text, ext) = export_text(l, kind);
-        let default = format!("{}.{ext}", l.bin.file_name);
-        if let Some(path) = rfd::FileDialog::new().set_title("Export").set_file_name(&default).save_file() {
-            match std::fs::write(&path, text) {
-                Ok(_) => self.logm(format!("Exported to {}", path.display())),
-                Err(e) => self.logm(format!("Couldn't export: {e}")),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn comparison_fixture(base: u64, bytes: Vec<u8>) -> (crate::loader::Binary, analysis::Analysis) {
+        use crate::loader::{raw_binary, Arch, RawSpec};
+        let bin = raw_binary(&RawSpec { path: "comparison".into(), name: "comparison".into(),
+            arch: Arch::X64, big: false, segs: vec![(base, bytes)], entry: Some(base), format: "test".into() });
+        let an = analysis::analyze(&bin, &analysis::Settings { min_string_len: 5, extra_functions: vec![],
+            data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+        (bin, an)
+    }
+
+    #[test]
+    fn comparison_normalizes_arm64_named_branches() {
+        use crate::loader::{raw_binary, Arch, RawSpec};
+        let fixture = |base, branch: u32| {
+            let bytes: Vec<u8> = [branch, 0x11000400, 0xD65F03C0].into_iter()
+                .flat_map(u32::to_le_bytes).collect();
+            let bin = raw_binary(&RawSpec { path: "arm".into(), name: "arm".into(), arch: Arch::Arm64,
+                big: false, segs: vec![(base, bytes)], entry: Some(base), format: "test".into() });
+            let mut an = analysis::analyze(&bin, &analysis::Settings { min_string_len: 5, extra_functions: vec![],
+                data_defs: Default::default() }, Arc::new(AtomicU32::new(0)));
+            an.names.insert(base + u64::from(branch & 0x03FF_FFFF) * 4, ("helper".into(), NameKind::Function));
+            (bin, an)
+        };
+        let (a, aa) = fixture(0x1000, 0x94000040);
+        let (b, ab) = fixture(0x2000, 0x94000080);
+        let fa = &aa.functions[&0x1000];
+        let fb = &ab.functions[&0x2000];
+        assert_eq!(normalized_body(&a, &aa, fa), normalized_body(&b, &ab, fb));
+        let (c, ac) = fixture(0x3000, 0x14000080);
+        assert_ne!(normalized_body(&a, &aa, fa), normalized_body(&c, &ac, &ac.functions[&0x3000]));
+    }
+
+    #[test]
+    fn comparison_matches_unique_bodies_and_preserves_immediates() {
+        let code = |n| vec![0xB8, n, 0, 0, 0, 0x83, 0xC0, 1, 0x31, 0xC9, 0xC3];
+        let (a, mut aa) = comparison_fixture(0x1000, code(7));
+        let (b, mut ab) = comparison_fixture(0x2000, code(7));
+        let (c, mut ac) = comparison_fixture(0x3000, code(8));
+        aa.names.insert(0x1000, ("first".into(), NameKind::Function));
+        ab.names.insert(0x2000, ("second".into(), NameKind::Function));
+        ac.names.insert(0x3000, ("third".into(), NameKind::Function));
+        let rows = diff_binaries(&a, &aa, &b, &ab, &aa.names);
+        assert!(rows.iter().any(|r| r.a == Some(0x1000) && r.b == Some(0x2000) && r.kind == DiffKind::Renamed));
+        let rows = diff_binaries(&a, &aa, &c, &ac, &aa.names);
+        assert!(!rows.iter().any(|r| r.a == Some(0x1000) && r.b == Some(0x3000)));
+        ac.names.insert(0x3000, ("first".into(), NameKind::Function));
+        let rows = diff_binaries(&a, &aa, &c, &ac, &aa.names);
+        assert!(rows.iter().any(|r| r.a == Some(0x1000) && r.kind == DiffKind::Changed));
+    }
+
+    #[test]
+    fn comparison_normalizes_named_relative_calls() {
+        let call = |relative: i32| {
+            let mut bytes = vec![0xE8];
+            bytes.extend_from_slice(&relative.to_le_bytes());
+            bytes.extend_from_slice(&[0x83, 0xC0, 1, 0x31, 0xC9, 0xC3]);
+            bytes
+        };
+        let (a, mut aa) = comparison_fixture(0x1000, call(0xFB));
+        let (b, mut ab) = comparison_fixture(0x2000, call(0x1FB));
+        aa.names.insert(0x1100, ("helper".into(), NameKind::Function));
+        ab.names.insert(0x2200, ("helper".into(), NameKind::Function));
+        let fa = &aa.functions[&0x1000];
+        let fb = &ab.functions[&0x2000];
+        assert_eq!(normalized_body(&a, &aa, fa), normalized_body(&b, &ab, fb));
+        ab.names.insert(0x2200, ("different".into(), NameKind::Function));
+        assert_ne!(normalized_body(&a, &aa, fa), normalized_body(&b, &ab, fb));
+    }
 
     #[test]
     fn fingerprint_changes_with_edits_not_order() {
@@ -994,9 +1182,8 @@ fn json_named_records(v: &serde_json::Value) -> Vec<(u64, String)> {
 }
 
 impl LensApp {
-    pub fn import_db(&mut self) {
+    pub fn import_db(&mut self, path: std::path::PathBuf) {
         if self.loaded().is_none() { return; }
-        let Some(path) = rfd::FileDialog::new().set_title("Import Lens database, names and notes (JSON, IDA .idc or Ghidra .py)").pick_file() else { return };
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => { self.logm(format!("Couldn't read the file: {e}")); return; }

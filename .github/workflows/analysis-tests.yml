@@ -6,7 +6,42 @@ on:
     paths:
       - 'src/**'
       - 'Cargo.*'
+      - 'benchmarks/decomp/**'
       - 'scripts/golden-analysis.sh'
+      - 'scripts/coff-object-smoke.py'
+      - 'scripts/pe-forwarders-smoke.py'
+      - 'scripts/elf-relative-smoke.py'
+      - 'scripts/arm-exidx-smoke.py'
+      - 'scripts/arm-object-relocations-smoke.py'
+      - 'scripts/arm-mixed-mode-smoke.py'
+      - 'scripts/dwarf-altlink-smoke.py'
+      - 'scripts/dwarf-split-smoke.py'
+      - 'scripts/dwarf-package-smoke.py'
+      - 'scripts/dwarf-package-types-smoke.py'
+      - 'scripts/dwarf-types-smoke.py'
+      - 'scripts/dwarf-namespaces-smoke.py'
+      - 'scripts/dwarf-scoped-globals-smoke.py'
+      - 'scripts/dwarf-scoped-functions-smoke.py'
+      - 'scripts/dwarf-padding-smoke.py'
+      - 'scripts/dwarf-flexible-array-smoke.py'
+      - 'scripts/dwarf-pieces-smoke.py'
+      - 'scripts/dwarf-wide-bitfields-smoke.py'
+      - 'scripts/dwarf-anonymous-smoke.py'
+      - 'scripts/pdb-bitfields-smoke.py'
+      - 'scripts/pdb-member-pointers-smoke.py'
+      - 'scripts/thumb-object-relocations-smoke.py'
+      - 'scripts/riscv-object-smoke.py'
+      - 'scripts/elf-defined-symbol-smoke.py'
+      - 'scripts/elf-got-object-smoke.py'
+      - 'scripts/aarch64-got-object-smoke.py'
+      - 'scripts/macho-chained-smoke.py'
+      - 'scripts/mcp-variable-type-smoke.py'
+      - 'scripts/mcp-xadd-smoke.py'
+      - 'scripts/mcp-bmi2-shifts-smoke.py'
+      - 'scripts/mcp-cmov-memory-smoke.py'
+      - 'scripts/mcp-cmpxchg-smoke.py'
+      - 'scripts/mcp-decompilation-quality-smoke.py'
+      - 'scripts/type-abi-smoke.py'
       - '.github/workflows/analysis-tests.yml'
   workflow_dispatch:
 
@@ -23,3 +58,47 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: ./scripts/golden-analysis.sh
+      - run: cargo build --locked
+      - run: python3 scripts/coff-object-smoke.py --lens target/debug/lens
+      - run: python3 scripts/pe-forwarders-smoke.py --lens target/debug/lens
+      - run: python3 scripts/pe-exception-directory-smoke.py --lens target/debug/lens
+      - run: python3 scripts/elf-relative-smoke.py --lens target/debug/lens
+      - run: python3 scripts/arm-exidx-smoke.py --lens target/debug/lens
+      - run: python3 scripts/arm-object-relocations-smoke.py --lens target/debug/lens
+      - run: python3 scripts/arm-mixed-mode-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-altlink-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-split-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-package-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-package-types-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-types-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-namespaces-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-scoped-globals-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-scoped-functions-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-padding-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-flexible-array-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-pieces-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-wide-bitfields-smoke.py --lens target/debug/lens
+      - run: python3 scripts/dwarf-anonymous-smoke.py --lens target/debug/lens
+      - run: python3 scripts/pdb-bitfields-smoke.py --lens target/debug/lens
+      - run: python3 scripts/pdb-member-pointers-smoke.py --lens target/debug/lens
+      - run: python3 scripts/thumb-object-relocations-smoke.py --lens target/debug/lens
+      - run: python3 scripts/riscv-object-smoke.py --lens target/debug/lens
+      - run: python3 scripts/elf-defined-symbol-smoke.py --lens target/debug/lens
+      - run: python3 scripts/elf-got-object-smoke.py --lens target/debug/lens
+      - run: python3 scripts/aarch64-got-object-smoke.py --lens target/debug/lens
+      - run: python3 scripts/macho-chained-smoke.py --lens target/debug/lens
+      - run: python3 scripts/mcp-variable-type-smoke.py --lens target/debug/lens
+      - run: python3 scripts/mcp-xadd-smoke.py --lens target/debug/lens
+      - run: python3 scripts/mcp-bmi2-shifts-smoke.py --lens target/debug/lens
+      - run: python3 scripts/mcp-cmov-memory-smoke.py --lens target/debug/lens
+      - run: python3 scripts/mcp-wide-divide-smoke.py --lens target/debug/lens
+      - run: python3 scripts/mcp-cmpxchg-smoke.py --lens target/debug/lens
+      - run: python3 scripts/mcp-decompilation-quality-smoke.py --lens target/debug/lens
+      - run: python3 benchmarks/decomp/readonly.py --lens target/debug/lens
+      - run: python3 benchmarks/decomp/signedness.py --lens target/debug/lens
+      - run: python3 benchmarks/decomp/records.py --lens target/debug/lens
+      - run: python3 benchmarks/decomp/rust_variants.py --lens target/debug/lens
+      - run: python3 scripts/type-abi-smoke.py --lens target/debug/lens
+      - run: python3 -m unittest discover -s benchmarks/decomp -p test_compare_baseline.py
+      - run: python3 benchmarks/decomp/run_suite.py --lens target/debug/lens --strict-types --report /tmp/lens-decomp-suite.json
+      - run: python3 benchmarks/decomp/compare_baseline.py benchmarks/decomp/baselines/current-strict-macos.json /tmp/lens-decomp-suite.json

@@ -6,7 +6,7 @@ Lens publishes a macOS Apple Silicon app through the GitHub Actions workflow in 
 
 Lens uses `x.y.z`:
 
-- `x` is a major release. Give each major release a mathematical codename. Version 1 uses **Stokes**.
+- `x` is a major release. Give each major release a mathematical codename. Version 1 uses **Stokes**; version 2 uses **Cauchy**.
 - `y` is a substantial feature release, normally monthly.
 - `z` is a patch release for fixes and quality-of-life changes.
 

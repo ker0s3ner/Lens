@@ -35,11 +35,16 @@ fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
     const MAX_INSTRUCTIONS: usize = 256;
     const MAX_CACHED_DIRECT_CALLEES: usize = 64;
 
-    fn add_summary(l: &Loaded, address: u64, return_type: &str, summaries: &mut HashMap<String, String>) {
-        if return_type == "void" { return; }
+    fn add_summary(l: &Loaded, address: u64, result: &Decompiled, summaries: &mut HashMap<String, String>) {
+        let Some(return_type) = result.return_type.as_deref().filter(|ty| *ty != "void") else { return };
         let name = l.name(address).map(display_symbol).unwrap_or_else(|| format!("sub_{address:X}"));
         let name = name.trim_start_matches("__imp_").trim_start_matches('_').to_string();
-        if !name.is_empty() { summaries.insert(name, return_type.to_string()); }
+        if !name.is_empty() {
+            for (index, ty) in result.parameter_types.iter().enumerate() {
+                summaries.insert(decomp::function_parameter_summary_key(&name, index), ty.clone());
+            }
+            summaries.insert(name, return_type.to_string());
+        }
     }
 
     fn visit(
@@ -75,21 +80,25 @@ fn nearby_return_summaries(l: &Loaded, root: u64) -> HashMap<String, String> {
     let mut summaries = HashMap::new();
     if let Some(function) = l.an.functions.get(&root) {
         for target in function.calls.iter().take(MAX_CACHED_DIRECT_CALLEES) {
-            if let Some(return_type) = l.pseudo.get(target).and_then(|d| d.return_type.as_deref()) {
-                add_summary(l, *target, return_type, &mut summaries);
+            if let Some(result) = l.pseudo.get(target) {
+                add_summary(l, *target, result, &mut summaries);
             }
         }
     }
     for address in order {
         let Some(function) = l.an.functions.get(&address) else { continue };
-        let Some(return_type) = l.pseudo.get(&address).and_then(|d| d.return_type.clone()).or_else(|| {
+        if let Some(result) = l.pseudo.get(&address) {
+            add_summary(l, address, result, &mut summaries);
+            continue;
+        }
+        let result = {
             let note = format!("{}  ·  {}", l.det.compiler(), l.det.conv.label());
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decomp::decompile_with_return_summaries(
                 &l.bin, &l.an, &l.names, function, l.det.conv, &note, &l.ann.structs,
                 &l.ann.var_types, &summaries,
-            ))).ok().and_then(|decompiled| decompiled.return_type)
-        }) else { continue };
-        add_summary(l, address, &return_type, &mut summaries);
+            ))).ok()
+        };
+        if let Some(result) = result { add_summary(l, address, &result, &mut summaries); }
     }
     summaries
 }
@@ -106,6 +115,7 @@ pub struct VisState {
     pub map_zoom: f32,
     pub pseudo_scroll: Option<usize>,
     pub pseudo_for: u64,
+    pub pseudo_selected: Option<(u64, u8, usize, u64)>,
     pub lang: Option<Lang>,
     pub lang_cache: Option<(u64, u8, Arc<Vec<DLine>>)>,
 }
@@ -345,7 +355,7 @@ impl LensApp {
                         });
                     ui.add_space(10.0);
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let go = egui::Button::new(RichText::new("Open pseudocode of main").color(Color32::WHITE).strong()).fill(p.accent).min_size(vec2(200.0, 32.0));
                     if ui.add_enabled(has_main, go).on_hover_text("F5").clicked() {
                         if let Some((a, _)) = &det.main {
@@ -624,17 +634,15 @@ impl LensApp {
             &l.bin, &l.an, &l.names, &f, l.det.conv, &note, &l.ann.structs, &l.ann.var_types, &return_summaries,
         )));
         let mut dec = r.unwrap_or_else(|_| Decompiled {
+            opaque_operations: Default::default(),
             lines: vec![DLine { text: "// The decompiler failed on this function. The listing and graph still work.".into(), addr: f.start, indent: 0, pc_addr: None }],
             return_type: None,
+            parameter_types: vec![],
+            inferred_records: vec![],
+            inferred_dependencies: vec![],
+            variables: vec![],
         });
-        let prefix = format!("{fs:X}:");
-        for (k, v) in &l.ann.vars {
-            if let Some(old) = k.strip_prefix(&prefix) {
-                for line in dec.lines.iter_mut() {
-                    line.text = crate::protos::replace_word(&line.text, old, v);
-                }
-            }
-        }
+        decomp::apply_variable_names(&mut dec, fs, &l.ann.vars);
         // A newly available return summary can improve direct callers that
         // were decompiled earlier. Their next view recomputes from the cache.
         if dec.return_type.is_some() {
@@ -674,6 +682,7 @@ impl LensApp {
         if self.vis.pseudo_for != fs {
             self.vis.pseudo_for = fs;
             self.vis.pseudo_scroll = None;
+            self.vis.pseudo_selected = None;
         }
         let cursor = self.nav.cursor;
         let lg = self.vis.lang.unwrap_or(Lang::C);
@@ -686,12 +695,16 @@ impl LensApp {
             }
         };
         // line that matches the cursor best
-        let cur_line = lines
+        let inferred_line = lines
             .iter()
             .enumerate()
             .filter(|(_, ln)| ln.addr <= cursor && ln.indent > 0)
             .max_by_key(|(_, ln)| ln.addr)
             .map(|(i, _)| i);
+        let cur_line = self.vis.pseudo_selected.and_then(|(function, language, row, address)| {
+            (function == fs && language == lg.index() && address == cursor
+                && lines.get(row).is_some_and(|line| line.addr == address)).then_some(row)
+        }).or(inferred_line);
         let mut acts: Vec<Action> = vec![];
         let State::Ready(l) = &self.state else { return };
         ui.horizontal(|ui| {
@@ -737,6 +750,7 @@ impl LensApp {
         let n = lines.len();
         let name_index = &l.name_index;
         let mut select: Option<u64> = None;
+        let mut selected_row = None;
         let mut goto: Option<u64> = None;
         let mut rename_var: Option<String> = None;
         let mut type_var: Option<String> = None;
@@ -747,6 +761,10 @@ impl LensApp {
                 let w = ui.available_width().max(1400.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
                 let painter = ui.painter_at(rect);
+                if let Some(source) = ln.pc_addr.and_then(|address| l.bin.source_line(address)) {
+                    resp.clone().on_hover_text(format!("{}:{}{}", source.file, source.line,
+                        source.column.map(|column| format!(":{column}")).unwrap_or_default()));
+                }
                 let sampled_hits = ln.pc_addr.and_then(|address| sampled_pc_hits.get(&address).copied()).unwrap_or(0);
                 let trace_hits = ln.pc_addr.and_then(|address| trace_pc_hits.get(&address).copied()).unwrap_or(0);
                 if Some(i) == cur_line {
@@ -848,12 +866,14 @@ impl LensApp {
                     acts.push(Action::Xrefs(ln.addr));
                 } else if resp.clicked() && ln.addr != 0 {
                     select = Some(ln.addr);
+                    selected_row = Some((fs, lg.index(), i, ln.addr));
                 }
                 if ln.indent > 0 && ln.addr != 0 && resp.hovered() {
                     painter.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, format!("{:X}", ln.addr), FontId::monospace(11.5), p.address);
                 }
             }
         });
+        if let Some(row) = selected_row { self.vis.pseudo_selected = Some(row); }
         if let Some(v) = type_var {
             acts.push(Action::TypeVar(fs, v));
         } else if let Some(v) = rename_var {
@@ -1640,11 +1660,12 @@ pub fn export_c(l: &Loaded, lg: Lang) -> String {
         "{c} Pseudocode ({}) exported by Lens from {}\n{c} {} · {} · {}-bit {}\n{c} toolchain guess: {} · calling convention: {}\n{c} {}\n\n",
         lg.label(), l.bin.file_name, det.kind, det.os, det.bits, det.arch, det.compiler(), det.conv.label(), lang::caveat(lg)
     ));
+    let mut callee_cache = decomp::CalleeSummaryCache::default();
     for f in l.an.functions.values() {
         if f.kind == FuncKind::Import {
             continue;
         }
-        let d = decomp::decompile_with_variable_types(&l.bin, &l.an, &l.names, f, det.conv, "", &l.ann.structs, &l.ann.var_types);
+        let d = decomp::decompile_with_cached_callees(&l.bin, &l.an, &l.names, f, det.conv, "", &l.ann.structs, &l.ann.var_types, &mut callee_cache);
         s.push_str(&format!("{c} {:X}\n", f.start));
         s.push_str(&lang::render_text(&lang::render(&d, lg)));
         s.push('\n');

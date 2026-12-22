@@ -33,6 +33,10 @@ pub fn resolve_project_file(project_path: &std::path::Path, file: &str) -> PathB
 }
 
 pub fn save_project(path: &std::path::Path, name: &str, files: &[String], active_file: Option<&str>) -> Result<(), String> {
+    save_project_with_overwrite(path, name, files, active_file, true)
+}
+
+pub fn save_project_with_overwrite(path: &std::path::Path, name: &str, files: &[String], active_file: Option<&str>, overwrite: bool) -> Result<(), String> {
     if files.is_empty() { return Err("A Lens project needs at least one file".into()); }
     let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let portable = |file: &str| {
@@ -50,8 +54,18 @@ pub fn save_project(path: &std::path::Path, name: &str, files: &[String], active
     };
     let text = serde_json::to_string_pretty(&project).map_err(|e| format!("Couldn't encode project: {e}"))?;
     let tmp = path.with_extension(format!("lensproj.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).map_err(|e| format!("Couldn't write project: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("Couldn't save project: {e}") })
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+            .map_err(|e| format!("Couldn't create project temporary file: {e}"))?;
+        if let Err(error) = file.write_all(text.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Couldn't write project: {error}"));
+        }
+    }
+    let result = if overwrite { std::fs::rename(&tmp, path) } else { std::fs::hard_link(&tmp, path) };
+    let _ = std::fs::remove_file(&tmp);
+    result.map_err(|e| format!("Couldn't save project: {e}"))
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -225,11 +239,18 @@ fn ann_path(path: &str, size: u64) -> PathBuf {
 }
 
 pub fn load_annotations(path: &str, size: u64) -> Annotations {
-    let Some(text) = std::fs::read_to_string(ann_path(path, size)).ok() else { return Annotations::default() };
+    let canonical = std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned());
+    // Read older notes stored under the original spelling if no canonical
+    // record exists yet. Subsequent saves use the shared canonical path.
+    let text = canonical.as_deref().and_then(|p| std::fs::read_to_string(ann_path(p, size)).ok())
+        .or_else(|| std::fs::read_to_string(ann_path(path, size)).ok());
+    let Some(text) = text else { return Annotations::default() };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return Annotations::default() };
     if value.get("schema_version").is_some() {
         return serde_json::from_value::<ProjectDb>(value).ok()
-            .filter(|db| db.schema_version <= PROJECT_DB_VERSION && db.binary_path == path && db.binary_size == size)
+            .filter(|db| db.schema_version <= PROJECT_DB_VERSION && db.binary_size == size
+                && (db.binary_path == path || canonical.as_deref() == Some(db.binary_path.as_str())
+                    || crate::chat::Bridge::same_file(&db.binary_path, path)))
             .map(|db| db.annotations).unwrap_or_default();
     }
     // Backward compatibility with pre-project-database annotation files.
@@ -242,6 +263,8 @@ pub fn save_annotations(path: &str, size: u64, a: &Annotations) {
 
 /// Save annotations atomically and return errors to explicit automation callers.
 pub fn save_annotations_checked(path: &str, size: u64, a: &Annotations) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned());
+    let path = canonical.as_deref().unwrap_or(path);
     let db = ProjectDb { schema_version: PROJECT_DB_VERSION, binary_path: path.to_string(), binary_size: size, annotations: a.clone() };
     let text = serde_json::to_string_pretty(&db).map_err(|error| format!("Couldn't encode annotations: {error}"))?;
     let dest = ann_path(path, size);
@@ -314,6 +337,10 @@ mod tests {
         assert_eq!(loaded.files, vec!["one.bin", "/tmp/two.bin"]);
         assert_eq!(loaded.active_file.as_deref(), Some("/tmp/two.bin"));
         assert!(save_project(&path, "Empty", &[], None).is_err());
+        assert!(save_project_with_overwrite(&path, "Replacement", &files, None, false).is_err());
+        assert_eq!(load_project(&path).unwrap().name, "Sample");
+        save_project_with_overwrite(&path, "Replacement", &files, None, true).unwrap();
+        assert_eq!(load_project(&path).unwrap().name, "Replacement");
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir(dir);
     }

@@ -53,6 +53,22 @@ fn valid_identifier(name: &str) -> bool {
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
+fn read_enum_values(ty: &Type, strings: &[u8]) -> Vec<EnumValue> {
+    let stride = if ty.kind == 19 { 3 } else { 2 };
+    ty.extra.chunks_exact(stride).filter_map(|entry| {
+        let name = string_at(strings, entry[0]).filter(|name| valid_identifier(name))?;
+        let value = if ty.kind == 19 {
+            let raw = (u64::from(entry[2]) << 32) | u64::from(entry[1]);
+            if ty.kind_flag { i128::from(raw as i64) } else { i128::from(raw) }
+        } else if ty.kind_flag {
+            i128::from(entry[1] as i32)
+        } else {
+            i128::from(entry[1])
+        };
+        Some(EnumValue { name, value })
+    }).collect()
+}
+
 impl<'a> Btf<'a> {
     fn parse(bytes: &'a [u8], big_endian: bool) -> Option<Self> {
         const MAX_BTF_SECTION_BYTES: usize = 128 * 1024 * 1024;
@@ -345,32 +361,7 @@ impl<'a> Btf<'a> {
             let mut fields = Vec::new();
             let mut enum_values = Vec::new();
             if is_enum {
-                let stride = if ty.kind == 19 { 3 } else { 2 };
-                for entry in ty.extra.chunks_exact(stride) {
-                    let Some(name) = string_at(self.strings, entry[0]) else {
-                        continue;
-                    };
-                    if !valid_identifier(&name) {
-                        continue;
-                    }
-                    let value = if ty.kind == 19 {
-                        let raw = (u64::from(entry[2]) << 32) | u64::from(entry[1]);
-                        if ty.kind_flag {
-                            raw as i64
-                        } else if let Ok(value) = i64::try_from(raw) {
-                            value
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        if ty.kind_flag {
-                            entry[1] as i32 as i64
-                        } else {
-                            i64::from(entry[1])
-                        }
-                    };
-                    enum_values.push(EnumValue { name, value });
-                }
+                enum_values = read_enum_values(ty, self.strings);
             } else {
                 for member in ty.extra.chunks_exact(3) {
                     let Some(name) = string_at(self.strings, member[0]) else {
@@ -675,4 +666,21 @@ pub fn apply(bin: &mut Binary, elf: &Elf, bytes: &[u8], section_bases: &[Option<
         bin.notes.push(format!("BTF metadata: imported {added} function prototype, named layout, or global-variable type record(s) from ELF."));
     }
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_enum_values, Type};
+
+    #[test]
+    fn enum64_preserves_signed_and_unsigned_values() {
+        let ty = Type {
+            name: "Wide".into(), kind: 19, kind_flag: false, size_or_type: 8,
+            extra: vec![1, u32::MAX, u32::MAX],
+        };
+        let strings = b"\0Max\0";
+        assert_eq!(read_enum_values(&ty, strings)[0].value, u64::MAX as i128);
+        let signed = Type { kind_flag: true, ..ty };
+        assert_eq!(read_enum_values(&signed, strings)[0].value, -1);
+    }
 }

@@ -27,7 +27,7 @@ impl Progress {
 const REPO: &str = "ker0s3ner/Lens";
 const ASSET: &str = "Lens-macos-arm64.zip";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-pub const CODENAME: &str = "Stokes";
+pub const CODENAME: &str = "Cauchy";
 
 #[derive(Default)]
 pub struct ReleaseChanges {

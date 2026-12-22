@@ -20,12 +20,10 @@ impl Proto {
     pub fn signature(&self) -> String {
     let mut ps: Vec<String> = self.params.iter().map(|(t, n)| {
         if n.is_empty() { t.clone() }
-        else if t.contains("(*)") { t.replace("(*)", &format!("(*{n})")) }
-        else if t.ends_with('*') { format!("{t}{n}") }
-        else { format!("{t} {n}") }
+        else { crate::dwarf::named_type(t, n) }
     }).collect();
         if self.variadic { ps.push("...".into()); }
-        format!("{} {}({})", self.ret, self.name, if ps.is_empty() { "void".into() } else { ps.join(", ") })
+        crate::dwarf::function_declaration(&self.ret, &self.name, &if ps.is_empty() { "void".into() } else { ps.join(", ") })
     }
 }
 
@@ -108,16 +106,59 @@ fn split_top(s: &str) -> Vec<String> {
 /// "const char *fmt" -> ("const char *", "fmt")
 fn split_param(p: &str, i: usize) -> (String, String) {
     let p = p.trim();
+    // C++ reference declarators retain their spelling in debug prototypes.
+    if let Some(start) = p.find("(&") {
+        if let Some(end) = p[start..].find(')').map(|n| start + n) {
+            let declarator = &p[start + 2..end];
+            let name = declarator.trim_start_matches('&').trim();
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                let mut ty = p.to_string();
+                ty.replace_range(end - name.len()..end, "");
+                return (ty, name.to_string());
+            }
+        }
+    }
+    if let Some(marker) = p.rfind('&') {
+        let name = p[marker + 1..].trim();
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return (p[..marker + 1].trim_end().to_string(), name.to_string());
+        }
+    }
+    // An unnamed tagged type has two tokens, with the second naming the
+    // type itself rather than a parameter.
+    let words: Vec<_> = p.split_whitespace().collect();
+    let tagged: Vec<_> = words.iter().copied().filter(|word| !matches!(*word, "const" | "volatile" | "restrict")).collect();
+    if tagged.len() == 2 && matches!(tagged[0], "struct" | "union" | "enum") {
+        return (p.to_string(), format!("a{}", i + 1));
+    }
+    // A qualified typedef without a declarator is still a complete type.
+    // Keep builtin multiword specifiers such as `long double` intact too.
+    if tagged.len() == 1 && words.len() > 1
+        && words.iter().any(|word| matches!(*word, "const" | "volatile" | "restrict"))
+        && tagged[0].chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return (p.to_string(), format!("a{}", i + 1));
+    }
+    if matches!(words.as_slice(), ["long", "double"] | ["double", "long"]) {
+        return (p.to_string(), format!("a{}", i + 1));
+    }
     if p.contains('(') {
         // Normalize `int (*cmp)(int)` into type `int (*)(int)` plus name `cmp`.
         // Keeping the name separate makes signatures and call metadata useful.
         if let Some(start) = p.find("(*") {
             if let Some(end) = p[start + 2..].find(')') {
                 let end = start + 2 + end;
-                let name = p[start + 2..end].trim();
-                if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                let declarator = &p[start + 2..end];
+                let name = declarator.trim_end_matches(char::is_whitespace);
+                let name_start = name.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .map_or(0, |i| i + 1);
+                let name = &name[name_start..];
+                if !name.is_empty() && !matches!(name, "const" | "volatile" | "restrict")
+                    && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                     let mut ty = p.to_string();
-                    ty.replace_range(start + 1..end, "*");
+                    let name_end = start + 2 + name_start + name.len();
+                    ty.replace_range(start + 2 + name_start..name_end, "");
+                    let ty = ty.replace(" )", ")");
                     return (ty, name.to_string());
                 }
             }
@@ -138,6 +179,34 @@ fn split_param(p: &str, i: usize) -> (String, String) {
     (toks.join(" ").replace(" *", "*").replace('*', " *").trim().to_string(), format!("a{}", i + 1))
 }
 
+/// Recognize a function whose return type is a function pointer or array pointer.
+fn returned_pointer_declaration(d: &str) -> Option<(String, String, String)> {
+    let start = d.find("(*").or_else(|| d.find("(&"))?;
+    let marker = &d[start + 1..start + 2];
+    let tail = &d[start + 2..];
+    let open = start + 2 + tail.find('(')?;
+    let prefix = d[start + 2..open].trim();
+    let name_start = prefix.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map_or(0, |i| i + 1);
+    let name = &prefix[name_start..];
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) { return None; }
+    let pointer = &prefix[..name_start];
+    if !pointer.chars().all(|c| c == '*' || c == '&' || c.is_ascii_whitespace())
+        && !pointer.split_whitespace().all(|s| matches!(s, "*" | "&" | "&&" | "const" | "volatile" | "restrict"))
+    { return None; }
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, c) in d[open..].char_indices() {
+        if c == '(' { depth += 1; }
+        if c == ')' { depth -= 1; if depth == 0 { close = Some(open + i); break; } }
+    }
+    let close = close?;
+    let suffix = d[close + 1..].trim_start().strip_prefix(')')?.trim_start();
+    if !suffix.starts_with('(') && !suffix.starts_with('[') { return None; }
+    let ret = format!("{} ({marker}{pointer}){suffix}", d[..start].trim());
+    Some((name.to_string(), ret, d[open + 1..close].to_string()))
+}
+
 /// Parses C-style declarations such as `int open(const char *path, int flags, ...);`. Lines that aren't declarations are skipped.
 pub fn parse(text: &str) -> (Vec<Proto>, Vec<String>) {
     let clean = strip_comments(text);
@@ -155,6 +224,17 @@ pub fn parse(text: &str) -> (Vec<Proto>, Vec<String>) {
             }
         }
         if d.is_empty() || d.starts_with("typedef") || d.starts_with("struct ") && !d.contains('(') || d.starts_with('#') { continue; }
+        if let Some((name, ret, inner)) = returned_pointer_declaration(&d) {
+            let mut params = Vec::new();
+            let mut variadic = false;
+            for (i, p) in split_top(&inner).into_iter().enumerate() {
+                if p == "..." { variadic = true; continue; }
+                if p == "void" && i == 0 || p.is_empty() { continue; }
+                params.push(split_param(&p, params.len()));
+            }
+            out.push(Proto { name, ret, params, variadic, noreturn: leading_noret });
+            continue;
+        }
         let Some(open) = d.find('(') else { errs.push(format!("Not a function declaration: {d}")); continue };
         let mut depth = 0i32;
         let mut close = None;
@@ -193,8 +273,12 @@ pub fn parse(text: &str) -> (Vec<Proto>, Vec<String>) {
 
 static BUILTIN: OnceLock<HashMap<String, Proto>> = OnceLock::new();
 static USER: RwLock<Option<HashMap<String, Proto>>> = RwLock::new(None);
+static OVERRIDES: RwLock<Option<HashMap<String, Proto>>> = RwLock::new(None);
 #[cfg(test)]
-thread_local! { static TEST_USER: RefCell<Option<HashMap<String, Proto>>> = const { RefCell::new(None) }; }
+thread_local! {
+    static TEST_USER: RefCell<Option<HashMap<String, Proto>>> = const { RefCell::new(None) };
+    static TEST_OVERRIDES: RefCell<Option<HashMap<String, Proto>>> = const { RefCell::new(None) };
+}
 
 fn builtin() -> &'static HashMap<String, Proto> {
     BUILTIN.get_or_init(|| parse(LIBRARY).0.into_iter().map(|p| (p.name.clone(), p)).collect())
@@ -209,13 +293,34 @@ pub fn set_user(text: &str) {
     let m: HashMap<String, Proto> = parse(text).0.into_iter().map(|p| (p.name.clone(), p)).collect();
     #[cfg(test)]
     {
+        TEST_OVERRIDES.with(|user| *user.borrow_mut() = Some(m.clone()));
         TEST_USER.with(|user| *user.borrow_mut() = Some(m));
         return;
     }
     #[cfg(not(test))]
-    if let Ok(mut g) = USER.write() {
-        *g = Some(m);
+    {
+        if let Ok(mut g) = OVERRIDES.write() { *g = Some(m.clone()); }
+        if let Ok(mut g) = USER.write() { *g = Some(m); }
     }
+}
+
+/// Keep user annotations separate from debug declarations, which can share
+/// names across translation units.
+pub fn set_sources(debug: &str, overrides: &str) {
+    set_user(&format!("{debug}\n{overrides}"));
+    let explicit = parse(overrides).0.into_iter().map(|p| (p.name.clone(), p)).collect();
+    #[cfg(test)]
+    TEST_OVERRIDES.with(|user| *user.borrow_mut() = Some(explicit));
+    #[cfg(not(test))]
+    if let Ok(mut g) = OVERRIDES.write() { *g = Some(explicit); }
+}
+
+fn find_override(name: &str) -> Option<Proto> {
+    let normalized = norm(name);
+    #[cfg(test)]
+    { TEST_OVERRIDES.with(|user| user.borrow().as_ref().and_then(|m| m.get(name).or_else(|| m.get(&normalized)).cloned())) }
+    #[cfg(not(test))]
+    { OVERRIDES.read().ok().and_then(|user| user.as_ref().and_then(|m| m.get(name).or_else(|| m.get(&normalized)).cloned())) }
 }
 
 fn norm(name: &str) -> String {
@@ -241,6 +346,12 @@ pub fn find(name: &str) -> Option<Proto> {
     if let Some(p) = b.get(&n) {
         return Some(p.clone());
     }
+    // glibc redirects these public scanf functions to versioned entry points.
+    if let Some(base) = n.strip_prefix("isoc99_").or_else(|| n.strip_prefix("isoc23_")) {
+        if matches!(base, "scanf" | "fscanf" | "sscanf" | "vscanf" | "vfscanf" | "vsscanf") {
+            if let Some(proto) = b.get(base) { return Some(proto.clone()); }
+        }
+    }
     // Win32 A/W variants: CreateFileW -> CreateFile entry
     if n.len() > 3 && (n.ends_with('W') || n.ends_with('A')) {
         if let Some(p) = b.get(&n[..n.len() - 1]) {
@@ -250,6 +361,13 @@ pub fn find(name: &str) -> Option<Proto> {
         }
     }
     None
+}
+
+/// Resolve the same signature used by the decompiler for a function entry.
+pub fn for_function(bin: &crate::loader::Binary, address: u64, name: &str) -> Option<Proto> {
+    find_override(name)
+        .or_else(|| bin.debug_function_protos.get(&address).cloned())
+        .or_else(|| find(name))
 }
 
 pub fn count_builtin_names() -> Vec<String> {
@@ -277,6 +395,12 @@ void *memcpy(void *dst, const void *src, size_t n); void *memmove(void *dst, con
 void *memset(void *s, int c, size_t n); int memcmp(const void *a, const void *b, size_t n); void *memchr(const void *s, int c, size_t n);
 int memset_s(void *s, size_t smax, int c, size_t n); void *memccpy(void *dst, const void *src, int c, size_t n);
 size_t strlen(const char *s); size_t strnlen(const char *s, size_t n); char *strcpy(char *dst, const char *src); char *strncpy(char *dst, const char *src, size_t n);
+// Fortified libc entry points retain the destination size argument.
+void *memcpy_chk(void *dst, const void *src, size_t n, size_t dst_size);
+void *memmove_chk(void *dst, const void *src, size_t n, size_t dst_size);
+void *memset_chk(void *dst, int value, size_t n, size_t dst_size);
+char *strcpy_chk(char *dst, const char *src, size_t dst_size);
+char *strncpy_chk(char *dst, const char *src, size_t n, size_t dst_size);
 char *strcat(char *dst, const char *src); char *strncat(char *dst, const char *src, size_t n); int strcmp(const char *a, const char *b);
 int strncmp(const char *a, const char *b, size_t n); int strcasecmp(const char *a, const char *b); int strncasecmp(const char *a, const char *b, size_t n);
 char *strchr(const char *s, int c); char *strrchr(const char *s, int c); char *strstr(const char *h, const char *n); char *strdup(const char *s);
@@ -293,9 +417,17 @@ double strtod(const char *s, char **end); double atof(const char *s); char *gete
 int putenv(char *s); int system(const char *cmd); int abs(int x); long labs(long x); int rand(void); void srand(unsigned seed);
 void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)); void *bsearch(const void *key, const void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));
 // ---- stdio
+int printf_chk(int flag, const char *fmt, ...); int fprintf_chk(FILE *f, int flag, const char *fmt, ...);
+int sprintf_chk(char *buf, int flag, size_t size, const char *fmt, ...);
+int snprintf_chk(char *buf, size_t maxlen, int flag, size_t size, const char *fmt, ...);
+int asprintf_chk(char **buf, int flag, const char *fmt, ...); int dprintf_chk(int fd, int flag, const char *fmt, ...);
 int printf(const char *fmt, ...); int fprintf(FILE *f, const char *fmt, ...); int sprintf(char *buf, const char *fmt, ...); int snprintf(char *buf, size_t n, const char *fmt, ...);
 int vprintf(const char *fmt, va_list ap); int vfprintf(FILE *f, const char *fmt, va_list ap); int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap);
 int vasprintf(char **buf, const char *fmt, va_list ap); int asprintf(char **buf, const char *fmt, ...); ssize_t getline(char **line, size_t *cap, FILE *f); ssize_t getdelim(char **line, size_t *cap, int delim, FILE *f);
+int wprintf(const wchar_t *fmt, ...); int fwprintf(FILE *f, const wchar_t *fmt, ...);
+int swprintf(wchar_t *buf, size_t n, const wchar_t *fmt, ...);
+int wscanf(const wchar_t *fmt, ...); int fwscanf(FILE *f, const wchar_t *fmt, ...);
+int swscanf(const wchar_t *s, const wchar_t *fmt, ...);
 int scanf(const char *fmt, ...); int sscanf(const char *s, const char *fmt, ...); int fscanf(FILE *f, const char *fmt, ...);
 int puts(const char *s); int putchar(int c); int fputs(const char *s, FILE *f); int fputc(int c, FILE *f); int getchar(void); int fgetc(FILE *f);
 char *fgets(char *buf, int n, FILE *f); FILE *fopen(const char *path, const char *mode); int fclose(FILE *f); size_t fread(void *buf, size_t size, size_t n, FILE *f);
@@ -569,6 +701,42 @@ pub fn replace_word(text: &str, from: &str, to: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unnamed_tagged_parameters_keep_the_type() {
+        for ty in ["struct LensFloatPair", "const struct Item", "union Value", "enum Mode",
+            "const ItemAlias", "ItemAlias volatile", "long double"] {
+            assert_eq!(super::split_param(ty, 0), (ty.to_string(), "a1".to_string()));
+        }
+        assert_eq!(super::split_param("struct Item value", 0), ("struct Item".into(), "value".into()));
+        assert_eq!(super::split_param("const ItemAlias value", 0), ("const ItemAlias".into(), "value".into()));
+        assert_eq!(super::split_param("long double value", 0), ("long double".into(), "value".into()));
+    }
+    #[test]
+    fn callback_return_declarations_round_trip() {
+        let declarations = [
+            "int (*factory(int value))(int);",
+            "int (**factory(void))(int);",
+            "const int (*row(int index))[4];",
+        ];
+        for declaration in declarations {
+            let (protos, errors) = super::parse(declaration);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(protos.len(), 1);
+            let signature = protos[0].signature();
+            let (reparsed, errors) = super::parse(&format!("{signature};"));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(reparsed, protos, "{signature}");
+        }
+    }
+
+    #[test]
+    fn nested_callback_parameter_retains_pointer_depth() {
+        let (protos, errors) = super::parse("void install(int (**slot)(int), int (* const *other)(int));");
+        assert!(errors.is_empty());
+        assert_eq!(protos[0].params[0], ("int (**)(int)".into(), "slot".into()));
+        assert_eq!(protos[0].params[1], ("int (* const *)(int)".into(), "other".into()));
+        assert_eq!(protos[0].signature(), "void install(int (**slot)(int), int (* const *other)(int))");
+    }
     use super::*;
 
     #[test]
@@ -581,6 +749,19 @@ mod tests {
         assert!(p[0].variadic);
         assert!(p[1].noreturn);
         assert_eq!(p[2].params[0].0.replace(' ', ""), "constchar*");
+    }
+
+    #[test]
+    fn preserves_cpp_reference_declarators() {
+        let (p, errors) = parse("const int & fetch(const int &value, int &&other, int (&rows)[4], int (&callback)(int));");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(p[0].ret, "const int &");
+        assert_eq!(p[0].params, vec![
+            ("const int &".into(), "value".into()), ("int &&".into(), "other".into()),
+            ("int (&)[4]".into(), "rows".into()), ("int (&)(int)".into(), "callback".into()),
+        ]);
+        assert_eq!(p[0].signature(), "const int & fetch(const int &value, int &&other, int (&rows)[4], int (&callback)(int))");
+        assert_eq!(crate::dwarf::abi_type("int (&&)[4]"), "int (*)[4]");
     }
 
     #[test]
@@ -700,6 +881,17 @@ mod tests {
         assert_eq!(find("CreateEventW").unwrap().params.len(), 4);
         assert_eq!(find("SetEvent").unwrap().params.len(), 1);
         assert_eq!(find("QueueUserWorkItem").unwrap().params.len(), 3);
+    }
+
+    #[test]
+    fn resolves_glibc_scanf_redirects() {
+        for name in ["__isoc99_sscanf", "__isoc23_sscanf"] {
+            let proto = find(name).unwrap();
+            assert_eq!(proto.name, "sscanf");
+            assert_eq!(proto.params.len(), 2);
+            assert!(proto.variadic);
+        }
+        assert!(find("__isoc99_unknown").is_none());
     }
 
     #[test]

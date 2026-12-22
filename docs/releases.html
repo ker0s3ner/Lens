@@ -3,15 +3,17 @@
 <title>Lens releases</title><meta name="theme-color" content="#efece4"><link rel="icon" href="favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"><style>h2[id] { scroll-margin-top: 5rem; }</style></head>
 <body><header class="bar"><div class="wrap"><a class="mark" href="./"><img src="logo.svg" alt="">Lens</a><nav><a href="docs.html">Documentation</a><a href="https://github.com/ker0s3ner/Lens/releases">GitHub releases</a><a class="btn sm" href="https://github.com/ker0s3ner/Lens/releases/latest">Download</a></nav></div></header>
 <main><div class="wrap docs"><article style="grid-column: 1 / -1"><p class="eyebrow">Release archive</p><h1>What's new in Lens.</h1><p class="lead">Lens uses mathematical codenames. Versions follow <code>x.y.z</code>: major theme releases, monthly minor feature releases, and patch releases for fixes and quality of life.</p>
-<p class="note"><strong>Latest release: <a href="https://github.com/ker0s3ner/Lens/releases/tag/v1.1.2">1.1.2 — Stokes</a>. Download the Apple Silicon app from GitHub Releases.</strong></p>
+<p class="note"><strong>Current version: <a href="release-2.0.0.html">2.0.0 — Cauchy</a>. <a href="https://github.com/ker0s3ner/Lens/releases/latest">Downloads on GitHub</a>.</strong></p>
 
 <nav aria-labelledby="recent-releases">
 <h2 id="recent-releases">Recent releases</h2>
 <p>
+<a href="release-2.0.0.html">2.0.0</a> ·
 <a href="release-1.1.2.html">1.1.2</a> ·
 <a href="release-1.1.1.html">1.1.1</a> ·
 <a href="release-1.1.0.html">1.1.0</a> ·
 <a href="release-1.0.0.html">1.0.0</a> ·
+</p><details class="archive-older"><summary>Older releases</summary><p>
 <a href="release-0.6.562.html">0.6.562</a> ·
 <a href="release-0.6.561.html">0.6.561</a> ·
 <a href="release-0.6.560.html">0.6.560</a> ·
@@ -108,8 +110,11 @@
 <a href="#v0.6.469">0.6.469</a> ·
 <a href="#v0.6.468">0.6.468</a> ·
 <a href="#v0.6.467">0.6.467</a>
-</p>
+</p></details>
 </nav>
+<h2 id="v2.0.0">2.0.0 — Cauchy</h2><p class="mono"><a href="release-2.0.0.html">Full release notes</a></p><p>Expanded type recovery, decompilation and live agent interaction.</p>
+<h2 id="v1.1.2">1.1.2 — Stokes</h2><p class="mono"><a href="release-1.1.2.html">Full release notes</a></p><p>Docked assistant chat and clipboard fixes.</p>
+<h2 id="v1.1.1">1.1.1 — Stokes</h2><p class="mono"><a href="release-1.1.1.html">Full release notes</a></p><p>Live process activity views and expanded local MCP annotations.</p>
 <h2 id="v1.1.0">1.1.0 — Stokes</h2><p class="mono">December 2026 · <a href="https://github.com/ker0s3ner/Lens/actions/runs/47526280926">GitHub Actions run 47526280926 passed</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v1.1.0">GitHub release and download</a> · <a href="release-1.1.0.html">Full release notes</a></p><p>Local read-only MCP and signed-in AI CLI workflows, expanded processor semantics, and decompiler/control-flow improvements.</p><ul><li>Use binary-analysis tools locally from Codex or Claude Code over stdio MCP.</li><li>Connect Claude Code or Codex using its signed-in CLI account without a separate API key.</li><li>Expand SPARC, SystemZ, M6809, AArch64, RISC-V, and eBPF pseudocode and control-flow coverage.</li><li>Improve MCP pagination, bounded reads, type layouts, and assistant request handling.</li></ul><p>Provisional source-based IDA Pro estimate: 55.4% (approximate 51.4–59.4% uncertainty); runtime equivalence remains unverified.</p>
 <h2 id="v1.0.0">1.0.0 — Stokes</h2><p class="mono">November 2026 · <a href="https://github.com/ker0s3ner/Lens/actions/runs/46364078176">GitHub Actions run 46364078176 passed</a> · <a href="https://github.com/ker0s3ner/Lens/releases/tag/v1.0.0">GitHub release and download</a> · <a href="release-1.0.0.html">Full release notes</a></p><p>The first major release adds a first-launch changelog overlay and gathers the 0.6 series' analysis, type recovery, debugger, and malware-triage improvements.</p><h3>New</h3><ul><li>Show New, Fixed, and Removed release sections the first time each version starts; remember the dismissed version.</li><li>Type Windows ACL, SID/SDDL, security-descriptor, token, privilege, and registry APIs.</li><li>Highlight bounded object-security, token, registry, memory-write, and execution-control trace sequences.</li><li>Analyze ELF eBPF files with selected relocations, helper names, control flow, BTF metadata, and pseudocode.</li><li>Import supported DWARF, CodeView/PDB, and BTF types and local variables.</li><li>Recover additional ABI arguments, return values, switch tables, safe CFG merges, and nested array indexes.</li><li>Add per-section entropy findings, linked import call sites, and debugger memory watchpoints.</li><li>Reduce dense call-graph rendering work and share file-backed section storage.</li></ul><h3>Fixed</h3><ul><li>Reduce dense graph stalls and use bounded raw-symbol fallback when demangling fails.</li><li>Bound runtime sequence scans and keep trace interpretation explicitly heuristic.</li></ul><h3>Removed</h3><p>No user-facing analysis capabilities were removed.</p><p>Latest complete estimate: 50.3% through the 0.6.561 source audit; 1.0.0 awaits separate scoring. Not runtime equivalence.</p>
 <h2 id="v0.6.562">0.6.562 — Fourier <span class="mono">(release candidate)</span></h2><p class="mono">November 2026 · GitHub Actions <a href="https://github.com/ker0s3ner/Lens/actions/runs/46322768066">run 46322768066 passed</a> · Draft PR #26 · Not published · <a href="release-0.6.562.html">Candidate details</a></p><p>More Windows object-security and ACL APIs now have typed prototypes. Static analysis surfaces access-control imports; dynamic review categorizes observed security calls and highlights bounded object-security setters followed by process creation.</p><ul><li>Type 46 Win32/native ACL, security-descriptor, SID/SDDL, and object-security API symbols.</li><li>Add a dedicated static capability/triage clue and an access-control runtime event category.</li><li>Correlate documented object-security setter calls with nearby process creation using a bounded heuristic.</li><li>Preserve explicit uncertainty about object identity, API result, and malicious intent.</li></ul><p>The latest complete source-based audit remains 0.6.561 at 50.3% (approximate 46.8–53.8% range); 0.6.562 is built but awaits re-scoring. Runtime equivalence remains unverified.</p>

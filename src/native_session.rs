@@ -2512,6 +2512,14 @@ impl NativeSession {
     }
 
     fn terminate(&mut self) -> io::Result<()> {
+        self.poll()?;
+        if self.traced && !self.attached && self.state == State::Paused {
+            // A traced stop can retain a pending SIGKILL until the tracer
+            // resumes the child. Deliver it through the tracing interface.
+            trace_continue(self.pid, libc::SIGKILL)?;
+            self.state = State::Running;
+            self.native_registers.clear();
+        }
         self.signal(libc::SIGKILL)
     }
 
@@ -2679,7 +2687,58 @@ impl Drop for NativeSession {
     }
 }
 
+impl NativeDebugger {
+    fn control(&mut self, pid: i64, operation: &str, count: u32) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("no native debugger session")?;
+        session.poll().map_err(|error| error.to_string())?;
+        if i64::from(session.pid) != pid { return Err("debugger process changed".into()); }
+        let result = match (operation, session.state) {
+            ("pause", State::Running) => session.pause(),
+            ("resume", State::Paused) => session.resume(),
+            ("step", State::Paused) => session.step(count),
+            _ => return Err("operation is unavailable in the current debugger state".into()),
+        };
+        result.map_err(|error| error.to_string())
+    }
+
+    fn snapshot(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let session = self.session.as_ref()?;
+        let state = match session.state {
+            State::Running => "running",
+            State::Paused => "stopped",
+            State::Exited(_) => "exited",
+            State::Detached => "detached",
+            State::OwnershipLost => "ownership_lost",
+        };
+        let controls = match session.state {
+            State::Running => vec!["pause"],
+            State::Paused if session.traced => vec!["resume", "step"],
+            State::Paused => vec!["resume"],
+            _ => Vec::new(),
+        };
+        Some(json!({"backend":"native", "state":state, "pid":session.pid,
+            "controls":controls,
+            "reason":session.stop_reason, "pc":session.native_registers.iter()
+                .find(|(name, _)| matches!(name.as_str(), "pc" | "rip" | "eip"))
+                .filter(|_| session.state == State::Paused).map(|(_, value)| format!("0x{value:X}")),
+            "registers":if session.state == State::Paused {
+                session.native_registers.iter().map(|(name, value)| (name, format!("0x{value:X}"))).collect::<Vec<_>>()
+            } else { Vec::new() },
+            "events":session.events.iter().rev().take(20)
+                .map(|event| event.chars().take(512).collect::<String>()).collect::<Vec<_>>() }))
+    }
+}
+
 impl LensApp {
+    pub(crate) fn native_debug_snapshot(&self) -> Option<serde_json::Value> {
+        self.native_debugger.snapshot()
+    }
+
+    pub(crate) fn native_debug_control(&mut self, pid: i64, operation: &str, count: u32) -> Result<(), String> {
+        self.native_debugger.control(pid, operation, count)
+    }
+
     /// Render at the top of the debugger window. True means the native session owns the pane.
     pub(crate) fn native_session_ui(&mut self, ui: &mut egui::Ui) -> bool {
         if self.dbg.is_some() {
@@ -3137,6 +3196,27 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reports_stopped_native_child() {
+        // Trace the test executable itself, which is an owned local child.
+        let executable = std::env::current_exe().unwrap();
+        let session = NativeSession::launch(&executable, &[OsString::from("--list")], &[], None, true).unwrap();
+        let debugger = NativeDebugger { session: Some(session), ..Default::default() };
+        let snapshot = debugger.snapshot().unwrap();
+        assert_eq!(snapshot["backend"], "native");
+        assert_eq!(snapshot["state"], "stopped");
+        assert_eq!(snapshot["controls"], serde_json::json!(["resume", "step"]));
+        assert!(snapshot["pid"].as_i64().unwrap() > 0);
+        assert!(snapshot["events"].as_array().is_some_and(|events| !events.is_empty()));
+        let has_registers = snapshot["registers"].as_array().is_some_and(|registers| !registers.is_empty());
+        if has_registers {
+            assert!(snapshot["pc"].as_str().is_some());
+        } else {
+            assert!(snapshot["events"].as_array().unwrap().iter()
+                .any(|event| event.as_str().is_some_and(|s| s.contains("Register snapshot unavailable"))));
+        }
+    }
+
+    #[test]
     fn observes_stop_continue_and_forced_exit() {
         let mut child = sleeper();
         child.pause().unwrap();
@@ -3148,6 +3228,31 @@ mod tests {
             &mut child,
             State::Exited(ExitStatus::from_raw(libc::SIGKILL)),
         );
+    }
+
+    #[test]
+    fn agent_control_checks_process_and_state() {
+        let child = sleeper();
+        let pid = i64::from(child.pid);
+        let mut debugger = NativeDebugger { session: Some(child), ..Default::default() };
+        assert!(debugger.control(pid + 1, "pause", 1).is_err());
+        assert!(debugger.control(pid, "resume", 1).is_err());
+        debugger.control(pid, "pause", 1).unwrap();
+        await_state(debugger.session.as_mut().unwrap(), State::Paused);
+        assert!(debugger.control(pid, "step", 1).is_err());
+        debugger.control(pid, "resume", 1).unwrap();
+        await_state(debugger.session.as_mut().unwrap(), State::Running);
+    }
+
+    #[test]
+    fn agent_control_steps_owned_traced_child() {
+        let executable = std::env::current_exe().unwrap();
+        let child = NativeSession::launch(&executable, &[OsString::from("--list")], &[], None, true).unwrap();
+        let pid = i64::from(child.pid);
+        let mut debugger = NativeDebugger { session: Some(child), ..Default::default() };
+        assert!(debugger.control(pid, "step", 0).is_err());
+        debugger.control(pid, "step", 1).unwrap();
+        await_state(debugger.session.as_mut().unwrap(), State::Paused);
     }
 
     #[test]

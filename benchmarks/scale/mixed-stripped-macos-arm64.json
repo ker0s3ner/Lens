@@ -1,0 +1,51 @@
+{
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "results": [
+    {
+      "functions_requested": 100,
+      "stripped": true,
+      "workload": "mixed",
+      "file_bytes": 16936,
+      "exit_code": 0,
+      "status": "ok",
+      "peak_rss_bytes": 15024128,
+      "elapsed_seconds": 0.01,
+      "analysis_stats": [
+        "101 functions, 1610 instructions, 0 strings, 0 imports"
+      ],
+      "functions_recovered": 101,
+      "instructions_recovered": 1610
+    },
+    {
+      "functions_requested": 1000,
+      "stripped": true,
+      "workload": "mixed",
+      "file_bytes": 67384,
+      "exit_code": 0,
+      "status": "ok",
+      "peak_rss_bytes": 19005440,
+      "elapsed_seconds": 0.035,
+      "analysis_stats": [
+        "1001 functions, 16010 instructions, 0 strings, 0 imports"
+      ],
+      "functions_recovered": 1001,
+      "instructions_recovered": 16010
+    },
+    {
+      "functions_requested": 5000,
+      "stripped": true,
+      "workload": "mixed",
+      "file_bytes": 335608,
+      "exit_code": 0,
+      "status": "ok",
+      "peak_rss_bytes": 36945920,
+      "elapsed_seconds": 0.158,
+      "analysis_stats": [
+        "5001 functions, 80010 instructions, 0 strings, 0 imports"
+      ],
+      "functions_recovered": 5001,
+      "instructions_recovered": 80010
+    }
+  ]
+}

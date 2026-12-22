@@ -108,32 +108,81 @@ pub fn macho_unwind_info(blob: &[u8], text_base: u64, bin: &Binary) -> Vec<u64> 
     out
 }
 
-/// PE x64 .pdata uses 12-byte records; ARM/ARM64 use 8-byte records with
-/// packed unwind data. Function starts occupy the first word in both forms.
-pub fn pe_pdata(bin: &Binary, base: u64) -> Vec<u64> {
+/// PE runtime function records may live in a renamed section. Prefer the
+/// exception directory's RVA and size when the image declares one.
+pub fn pe_pdata(bin: &Binary, base: u64, directory: Option<(u32, u32)>) -> Vec<u64> {
+    let stride = match bin.arch {
+        crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb | crate::loader::Arch::Arm64 => 8,
+        crate::loader::Arch::X64 => 12,
+        _ => return vec![],
+    };
     let mut out = vec![];
-    let arm_unwind = matches!(bin.arch, crate::loader::Arch::Arm32 | crate::loader::Arch::Thumb | crate::loader::Arch::Arm64);
-    let record_size = if arm_unwind { 8 } else { 12 };
-    for s in bin.segments.iter().filter(|s| s.name.eq_ignore_ascii_case(".pdata")) {
-        for c in bin.segment_bytes(s).chunks_exact(record_size) {
-            let b = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64;
-            let valid_record = if arm_unwind {
-                b != 0
-            } else {
-                let e = u32::from_le_bytes([c[4], c[5], c[6], c[7]]) as u64;
-                b != 0 && e > b
+    let mut scan = |data: &[u8]| {
+        for record in data.chunks_exact(stride).take(1_000_000) {
+            let begin = u32::from_le_bytes(record[0..4].try_into().unwrap());
+            let valid = if stride == 8 { begin != 0 } else {
+                let end = u32::from_le_bytes(record[4..8].try_into().unwrap());
+                begin != 0 && end > begin
             };
-            if valid_record {
-                let Some(addr) = base.checked_add(b) else { continue };
-                if bin.is_exec(addr) {
-                    out.push(addr);
+            if valid {
+                if let Some(address) = base.checked_add(u64::from(begin)).filter(|addr| bin.is_exec(*addr)) {
+                    out.push(address);
                 }
             }
+        }
+    };
+    if let Some((rva, size)) = directory {
+        let size = size as usize;
+        if rva == 0 || size == 0 || size % stride != 0 || size / stride > 1_000_000 { return out; }
+        let Some(address) = base.checked_add(u64::from(rva)) else { return out };
+        let data = bin.read(address, size);
+        if data.len() == size { scan(data); }
+    } else {
+        for segment in bin.segments.iter().filter(|s| s.name.eq_ignore_ascii_case(".pdata")) {
+            scan(bin.segment_bytes(segment));
         }
     }
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// ARM EHABI exception index entries contain two words. The first is a
+/// signed 31-bit PC-relative function address. The second is a compact
+/// descriptor, a cant-unwind marker, or a reference to an extab entry.
+pub fn arm_exidx(bin: &Binary, base: u64, size: u64) -> Vec<u64> {
+    if base & 3 != 0 || size == 0 || size % 8 != 0 || size > 64 * 1024 * 1024 {
+        return vec![];
+    }
+    let data = bin.read(base, size as usize);
+    if data.len() != size as usize { return vec![]; }
+    let word = |bytes: &[u8]| {
+        let bytes: [u8; 4] = bytes.try_into().unwrap();
+        if bin.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) }
+    };
+    let relative = |field: u64, value: u32| {
+        let offset = ((value << 1) as i32 >> 1) as i64;
+        field.checked_add_signed(offset)
+    };
+    let mut starts = Vec::new();
+    for (index, entry) in data.chunks_exact(8).enumerate() {
+        let first = word(&entry[..4]);
+        let descriptor = word(&entry[4..]);
+        if first & 0x8000_0000 != 0 { continue; }
+        let Some(field) = base.checked_add((index as u64) * 8) else { break };
+        let Some(target) = relative(field, first) else { continue };
+        let target = target & !1;
+        if bin.arch_at(target) == crate::loader::Arch::Arm32 && target & 3 != 0 { continue; }
+        if !bin.is_exec(target) { continue; }
+        if descriptor != 1 && descriptor & 0x8000_0000 == 0 {
+            let Some(extab) = field.checked_add(4).and_then(|field| relative(field, descriptor)) else { continue };
+            if extab & 3 != 0 || bin.read(extab, 4).len() != 4 { continue; }
+        }
+        starts.push(target);
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
 }
 
 fn read_enc(d: &[u8], p: &mut usize, enc: u8, field_addr: u64) -> Option<u64> {
@@ -151,6 +200,70 @@ fn read_enc(d: &[u8], p: &mut usize, enc: u8, field_addr: u64) -> Option<u64> {
         0x10 => (field_addr as i64).wrapping_add(v) as u64,
         _ => v as u64,
     })
+}
+
+/// GNU ELF PT_GNU_EH_FRAME search table, also available without section headers.
+pub fn eh_frame_header(bin: &Binary, base: u64, size: u64) -> Vec<u64> {
+    let Ok(size) = usize::try_from(size.min(64 * 1024 * 1024)) else { return vec![] };
+    let data = bin.read(base, size);
+    if data.len() < 4 || data[0] != 1 { return vec![]; }
+    fn encoded(data: &[u8], pos: &mut usize, encoding: u8, base: u64, bin: &Binary) -> Option<u64> {
+        if encoding == 0xff || encoding & 0x80 != 0 { return None; }
+        let field = base.checked_add(*pos as u64)?;
+        let width = match encoding & 0x0f {
+            0 => (bin.bitness() / 8) as usize,
+            2 | 10 => 2, 3 | 11 => 4, 4 | 12 => 8, _ => return None,
+        };
+        let end = pos.checked_add(width)?;
+        let bytes = data.get(*pos..end)?;
+        *pos = end;
+        let unsigned = match (width, bin.big_endian) {
+            (2, false) => u16::from_le_bytes(bytes.try_into().ok()?) as u64,
+            (2, true) => u16::from_be_bytes(bytes.try_into().ok()?) as u64,
+            (4, false) => u32::from_le_bytes(bytes.try_into().ok()?) as u64,
+            (4, true) => u32::from_be_bytes(bytes.try_into().ok()?) as u64,
+            (8, false) => u64::from_le_bytes(bytes.try_into().ok()?),
+            (8, true) => u64::from_be_bytes(bytes.try_into().ok()?),
+            _ => return None,
+        };
+        let signed = match (encoding & 0x0f, width) {
+            (10, 2) => unsigned as i16 as i64,
+            (11, 4) => unsigned as i32 as i64,
+            (12, 8) => unsigned as i64,
+            _ => unsigned as i64,
+        };
+        match encoding & 0x70 {
+            0 => Some(unsigned),
+            0x10 => field.checked_add_signed(signed),
+            0x30 => base.checked_add_signed(signed),
+            _ => None,
+        }
+    }
+    let mut pos = 4;
+    if encoded(data, &mut pos, data[1], base, bin).is_none() { return vec![]; }
+    let Some(count) = encoded(data, &mut pos, data[2], base, bin) else { return vec![] };
+    if count > 1_000_000 { return vec![]; }
+    let mut starts = Vec::new();
+    for _ in 0..count {
+        let Some(start) = encoded(data, &mut pos, data[3], base, bin) else { break };
+        let Some(fde) = encoded(data, &mut pos, data[3], base, bin) else { break };
+        if !bin.is_exec(start) { continue; }
+        let record = bin.read(fde, 8);
+        if record.len() != 8 { continue; }
+        let word = |bytes: &[u8]| if bin.big_endian {
+            u32::from_be_bytes(bytes.try_into().unwrap())
+        } else { u32::from_le_bytes(bytes.try_into().unwrap()) };
+        let length = word(&record[..4]);
+        let cie = word(&record[4..]);
+        if length < 4 || length == u32::MAX || cie == 0 { continue; }
+        let Some(cie_address) = fde.checked_add(4).and_then(|field| field.checked_sub(u64::from(cie))) else { continue };
+        let cie_record = bin.read(cie_address, 8);
+        if cie_record.len() != 8 || word(&cie_record[4..]) != 0 { continue; }
+        starts.push(start);
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
 }
 
 /// ELF .eh_frame: every FDE names the start of one function.
@@ -405,6 +518,11 @@ mod tests {
             0x10, 0, 0, 0, 1, 0, 0, 0,
             0x20, 0, 0, 0, 1, 0, 0, 0,
         ]);
-        assert_eq!(pe_pdata(&bin, 0x1000), vec![0x1010, 0x1020]);
+        assert_eq!(pe_pdata(&bin, 0x1000, None), vec![0x1010, 0x1020]);
+        bin.segments[1].name = ".custom".into();
+        assert!(pe_pdata(&bin, 0x1000, None).is_empty());
+        assert_eq!(pe_pdata(&bin, 0x1000, Some((0x1000, 16))), vec![0x1010, 0x1020]);
+        assert!(pe_pdata(&bin, 0x1000, Some((0x1000, 15))).is_empty());
+        assert!(pe_pdata(&bin, 0x1000, Some((0x1008, 16))).is_empty());
     }
 }

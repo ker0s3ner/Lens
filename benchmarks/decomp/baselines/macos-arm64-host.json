@@ -1,0 +1,126 @@
+{
+  "scope": "source-known fixtures and sampled behavior; no IDA parity score",
+  "results": [
+    {
+      "architecture": "arm64",
+      "structural_checks": [
+        44,
+        44
+      ],
+      "source_type_checks": [
+        46,
+        46
+      ],
+      "source_type_mismatches": [],
+      "qualified_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_discovery_baseline": [
+        {
+          "optimization": "-O0",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        },
+        {
+          "optimization": "-O2",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        }
+      ],
+      "behavior": "passed",
+      "seconds": 26.99
+    },
+    {
+      "architecture": "x86_64",
+      "structural_checks": [
+        44,
+        44
+      ],
+      "source_type_checks": [
+        46,
+        46
+      ],
+      "source_type_mismatches": [],
+      "qualified_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_signature_baseline": [
+        {
+          "optimization": "-O0",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        },
+        {
+          "optimization": "-O2",
+          "correct_slots": 55,
+          "total_slots": 57,
+          "exact_signatures": 21,
+          "total_signatures": 22
+        }
+      ],
+      "stripped_discovery_baseline": [
+        {
+          "optimization": "-O0",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        },
+        {
+          "optimization": "-O2",
+          "expected": 22,
+          "recovered": 22,
+          "missing": []
+        }
+      ],
+      "behavior": "passed",
+      "seconds": 23.97
+    }
+  ],
+  "failures": []
+}

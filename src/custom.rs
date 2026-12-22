@@ -136,6 +136,39 @@ pub fn spec(map: &HashMap<String, String>, id: &str) -> String {
     map.get(id).cloned().unwrap_or_else(|| BINDINGS.iter().find(|b| b.0 == id).map(|b| b.2.to_string()).unwrap_or_default())
 }
 
+/// Shared binding lookup for menus and the command palette.
+pub fn action_binding(action: &crate::app::Action) -> Option<&'static str> {
+    use crate::app::{Action, DataDef, Side, View};
+    Some(match action {
+        Action::OpenDialog => "open", Action::Search => "search", Action::Palette => "palette",
+        Action::Settings => "settings", Action::Assistant => "assistant", Action::Jump => "jump",
+        Action::Back => "back", Action::Forward => "forward", Action::Follow => "follow",
+        Action::ToggleGraph => "graph", Action::SetView(View::Pseudo) => "pseudo",
+        Action::SetView(View::Hex) => "hex", Action::Rename(_) => "rename", Action::Comment(_) => "comment",
+        Action::Xrefs(_) => "xrefs", Action::Mark(_) => "mark", Action::MakeFunction(_) => "make_func",
+        Action::DefineData(_, DataDef::Cycle) => "data", Action::DefineData(_, DataDef::Pointer) => "pointer",
+        Action::DefineData(_, DataDef::Str) => "ascii", Action::DefineData(_, DataDef::Undefine) => "undef",
+        Action::DefinePointerTable(_) => "table", Action::DefineArray(_) => "array",
+        Action::ToggleBreakpoint(_) => "breakpoint", Action::Find => "find", Action::FindNext => "find_next",
+        Action::SetSide(Side::Functions) => "side_funcs", Action::SetSide(Side::Strings) => "side_strings",
+        Action::SetSide(Side::Segments) => "side_segs", _ => return None,
+    })
+}
+
+/// Render the primary command modifier using the host platform's name.
+pub fn display_spec(spec: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return spec.to_string();
+    }
+    spec.split('+').map(|part| {
+        if part.eq_ignore_ascii_case("cmd") || part.eq_ignore_ascii_case("command") {
+            "Ctrl"
+        } else {
+            part
+        }
+    }).collect::<Vec<_>>().join("+")
+}
+
 pub fn parse(spec: &str) -> Option<(Modifiers, Key)> {
     let parts: Vec<&str> = spec.split('+').collect();
     // a trailing "+" key leaves an empty last part

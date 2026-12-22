@@ -1,4 +1,8 @@
-## Current release: 1.1.2 — Stokes
+## Current release: 2.0.0 — Cauchy
+
+Cauchy expands type recovery, decompilation and live agent interaction. The provisional source based feature estimate is 61.92%; see [the audit](docs/parity-audit.md).
+
+## Previous release: 1.1.2 — Stokes
 
 Lens 1.1.2 turns the assistant into a docked side panel that can work with the open program, and fixes copying to the clipboard. The last complete source-based IDA estimate remains 55.4% through 1.1.0 (approximate 51.4–59.4% uncertainty range); later changes have not been rescored.
 

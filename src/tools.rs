@@ -59,6 +59,7 @@ pub struct SearchState {
     pub scope: SearchScope,
     pub scope_function: Option<u64>,
     pub text: String,
+    pub result_query: String,
     pub results: Vec<(u64, String)>,
     pub note: String,
 }
@@ -90,7 +91,7 @@ pub struct Tools {
 impl Default for Tools {
     fn default() -> Self {
         Tools {
-            search: SearchState { open: false, focus: false, mode: SearchMode::Listing, scope: SearchScope::Program, scope_function: None, text: String::new(), results: vec![], note: String::new() },
+            search: SearchState { open: false, focus: false, mode: SearchMode::Listing, scope: SearchScope::Program, scope_function: None, text: String::new(), result_query: String::new(), results: vec![], note: String::new() },
             hex: HexState { open: false, text: String::new(), arch: Arch::X64, big: false, base: "0".into(), file: None, key: 0, rows: vec![], note: String::new() },
             settings_open: false,
         }
@@ -182,19 +183,21 @@ impl LensApp {
         if self.protos.open {
             self.protos_window(ctx);
         }
+        self.poll_diff(ctx);
         if self.diff.open {
             self.diff_window(ctx);
         }
     }
 
     // ---------------------------------------------------------------- search
-    fn run_search(&mut self) {
+    pub(crate) fn run_search(&mut self) {
         let mode = self.tools.search.mode;
         let scope = self.tools.search.scope;
         let q = self.tools.search.text.trim().to_string();
         if q.is_empty() {
             return;
         }
+        self.tools.search.result_query = q.clone();
         let State::Ready(l) = &mut self.state else { return };
         let current_function = match scope {
             SearchScope::Program => None,
@@ -462,15 +465,7 @@ impl LensApp {
                     ui.add(TextEdit::singleline(&mut h.base).desired_width(100.0).font(FontId::monospace(13.0)));
                 }
                 if ui.button("Load file…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().set_title("Choose a .bin, .hex or .srec file").pick_file() {
-                        if let Ok(bytes) = std::fs::read(&path) {
-                            let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4_000_000)]).to_string();
-                            let segs = loader::parse_ihex(&text).or_else(|| loader::parse_srec(&text)).unwrap_or_else(|| vec![(parse_base(&h.base), bytes)]);
-                            h.file = Some(FileSrc { name, path: path.to_string_lossy().to_string(), segs });
-                            h.key = 0;
-                        }
-                    }
+                    self.actions.push(Action::OpenRawFile);
                 }
             });
             ui.separator();
@@ -512,10 +507,12 @@ impl LensApp {
                 });
             });
         });
+        self.tools.hex.open = open;
         if open_prog {
+            // Opening the program closes this tool. Preserve that state
+            // after applying the window's close-button state.
             self.open_hex_as_program();
         }
-        self.tools.hex.open = open;
     }
 
     fn open_hex_as_program(&mut self) {

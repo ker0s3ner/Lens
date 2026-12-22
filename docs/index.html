@@ -19,7 +19,7 @@
 <div class="row">
 <p class="sub">Lens opens an executable and lays it out as disassembly, a control-flow graph, or pseudocode you can read. It works out the compiler, language and calling convention on its own.</p>
 <div><div class="act"><a class="btn" href="https://github.com/ker0s3ner/Lens/releases/latest">Download for Apple Silicon</a><a class="btn ghost" href="docs.html">Read the docs</a></div>
-<p class="facts" id="facts">Free · macOS, Apple Silicon · updates itself</p></div>
+<p class="facts" id="facts">Free · macOS, Apple Silicon · 2.0 Cauchy</p></div>
 </div>
 </div></div>
 
@@ -47,7 +47,7 @@
 <div><dt>Patching</dt><dd>Change bytes, NOP, flip a branch, save a copy<small>The copy is re-signed so it still launches. The original is never touched.</small></dd></div>
 <div><dt>Debugging</dt><dd>Breakpoints, stepping and registers through lldb<small>Won't attach to Apple-protected system binaries.</small></dd></div>
 <div><dt>Scripting</dt><dd>Rhai scripts and plugins<small>Read functions, strings and cross-references. Rename, comment and patch.</small></dd></div>
-<div><dt>Assistants</dt><dd>Send a function to Claude Code, Codex or any command<small>The decompiled function goes to the tool you already have installed. Nothing is sent anywhere else.</small></dd></div>
+<div><dt>Assistants</dt><dd>Connect Claude Code or Codex via local MCP<small>Agents can open files, navigate the workspace and edit local annotations.</small></dd></div>
 <div><dt>Yours</dt><dd>Every shortcut rebindable, your own fonts, your own sizes</dd></div>
 </dl>
 </div>
@@ -62,7 +62,7 @@
 
 <div class="where"><div class="wrap split">
 <div><h2>Where it stands</h2></div>
-<div><p>Lens is young. It is a long way from IDA Pro or Ghidra: type recovery is still partial, while switch-table and conservative C++ vtable/RTTI recovery cover common patterns. It has seen far fewer odd binaries than they have. It's good for reading a program quickly, and it's getting better in the open.</p>
+<div><p>The provisional source based estimate is 61.92% of IDA Pro feature coverage. Type recovery and decompilation remain heuristic; coverage varies by architecture and input. The roadmap tracks the remaining gaps.</p>
 <p>The plan to close the gap, phase by phase, is in the <a href="https://github.com/ker0s3ner/Lens/blob/main/ROADMAP.md">roadmap</a>.</p></div>
 </div></div>
 

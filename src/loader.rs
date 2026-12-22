@@ -1,8 +1,15 @@
 //! Reads a program file (ELF, PE, Mach-O, or plain bytes) into a simple memory image.
 
 use goblin::Object;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod coff;
+
+// ELF for Arm defines these Thumb-16 relocation numbers.
+const ARM_THM_JUMP11: u32 = 102;
+const ARM_THM_JUMP8: u32 = 103;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Arch {
@@ -132,17 +139,29 @@ pub struct Import {
     pub slot: u64,
     pub name: String,
     pub library: String,
+    /// GNU ELF symbol version, when recorded in the dynamic version tables.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Export {
     pub addr: u64,
     pub name: String,
+    pub version: Option<String>,
+    /// GNU versioned exports distinguish the default (@@) from non-default (@).
+    pub default_version: Option<bool>,
+    /// PE export forwarder target, such as `KERNEL32.Sleep` or `OTHER.#12`.
+    /// The address then points to a forwarder string in the export directory.
+    pub forwarder: Option<String>,
+    /// PE export ordinal, including entries without an exported name.
+    pub ordinal: Option<u32>,
 }
 
 #[derive(Clone)]
 pub struct Binary {
     pub path: String,
+    /// Metadata identity of the source when it was loaded.
+    pub source_stamp: Option<String>,
     pub file_name: String,
     pub format: String,
     pub arch: Arch,
@@ -151,6 +170,8 @@ pub struct Binary {
     pub segments: Vec<Segment>,
     /// Ranges inside executable sections that Mach-O marks as embedded data.
     pub data_ranges: Vec<(u64, u64)>,
+    /// ELF ARM mapping-symbol ranges. Each range has its own instruction state.
+    pub arm_modes: Vec<(u64, u64, Arch)>,
     /// Function-like symbols (address, name).
     pub symbols: Vec<(u64, String)>,
     /// Data symbols (address, name).
@@ -179,6 +200,8 @@ pub struct Binary {
     pub func_hints: Vec<u64>,
     /// C prototypes taken from DWARF debug info (one per line).
     pub debug_protos: String,
+    /// DWARF signatures keyed by entry address, including overloaded methods.
+    pub debug_function_protos: HashMap<u64, crate::protos::Proto>,
     /// Procedure names marked never-returning by CodeView/PDB.
     pub debug_noreturn: Vec<String>,
     /// struct / union / enum definitions from DWARF, as C text.
@@ -187,13 +210,107 @@ pub struct Binary {
     pub debug_structs: Vec<crate::types::StructDef>,
     /// DWARF/PDB locals with supported x86 stack and architecture-mapped register locations.
     pub debug_locals: Vec<crate::dwarf::DebugLocal>,
+    pub debug_variables: Vec<crate::dwarf::DebugVariable>,
+    pub debug_source_lines: Vec<crate::dwarf::DebugSourceLine>,
 }
 
 fn is_elf_function_type(ty: u8) -> bool {
     ty == goblin::elf::sym::STT_FUNC || ty == goblin::elf::sym::STT_GNU_IFUNC
 }
 
+/// Read GNU version metadata through PT_DYNAMIC when section headers are absent.
+#[derive(Default)]
+struct DynamicElfVersions {
+    symbols: Option<u64>,
+    required: std::collections::HashMap<u16, (String, String)>,
+    defined: std::collections::HashMap<u16, String>,
+}
+
+fn dynamic_elf_versions(bin: &Binary, elf: &goblin::elf::Elf) -> DynamicElfVersions {
+    use goblin::elf::dynamic::{DT_VERDEF, DT_VERDEFNUM, DT_VERNEED, DT_VERNEEDNUM, DT_VERSYM};
+    let mut result = DynamicElfVersions::default();
+    let Some(dynamic) = &elf.dynamic else { return result };
+    let tag = |key| dynamic.dyns.iter().find(|entry| entry.d_tag == key).map(|entry| entry.d_val);
+    result.symbols = tag(DT_VERSYM);
+    let u16_at = |address: u64| -> Option<u16> {
+        let bytes: [u8; 2] = bin.read(address, 2).try_into().ok()?;
+        Some(if bin.big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) })
+    };
+    let u32_at = |address: u64| -> Option<u32> {
+        let bytes: [u8; 4] = bin.read(address, 4).try_into().ok()?;
+        Some(if bin.big_endian { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+    };
+    if let Some(mut address) = tag(DT_VERNEED) {
+        let count = tag(DT_VERNEEDNUM).unwrap_or(0).min(65_536);
+        let mut budget = 65_536usize;
+        for _ in 0..count {
+            if u16_at(address) != Some(1) { break; }
+            let Some(count) = address.checked_add(2).and_then(u16_at) else { break };
+            let Some(file) = address.checked_add(4).and_then(u32_at) else { break };
+            let Some(aux) = address.checked_add(8).and_then(u32_at) else { break };
+            let Some(next) = address.checked_add(12).and_then(u32_at) else { break };
+            let library = elf.dynstrtab.get_at(file as usize);
+            let mut cursor = address.checked_add(u64::from(aux));
+            for _ in 0..count {
+                if budget == 0 { break; }
+                budget -= 1;
+                let Some(at) = cursor else { break };
+                let Some(index) = at.checked_add(6).and_then(u16_at) else { break };
+                let Some(name) = at.checked_add(8).and_then(u32_at).and_then(|n| elf.dynstrtab.get_at(n as usize)) else { break };
+                if let Some(library) = library {
+                    result.required.insert(index & 0x7fff, (library.to_string(), name.to_string()));
+                }
+                let Some(next) = at.checked_add(12).and_then(u32_at) else { break };
+                if next == 0 { break; }
+                cursor = at.checked_add(u64::from(next));
+            }
+            if next == 0 || budget == 0 { break; }
+            let Some(next_address) = address.checked_add(u64::from(next)) else { break };
+            address = next_address;
+        }
+    }
+    if let Some(mut address) = tag(DT_VERDEF) {
+        for _ in 0..tag(DT_VERDEFNUM).unwrap_or(0).min(65_536) {
+            if u16_at(address) != Some(1) { break; }
+            let Some(index) = address.checked_add(4).and_then(u16_at) else { break };
+            let Some(aux) = address.checked_add(12).and_then(u32_at) else { break };
+            let Some(next) = address.checked_add(16).and_then(u32_at) else { break };
+            if index > 1 {
+                if let Some(name) = address.checked_add(u64::from(aux)).and_then(u32_at)
+                    .and_then(|n| elf.dynstrtab.get_at(n as usize))
+                { result.defined.insert(index & 0x7fff, name.to_string()); }
+            }
+            if next == 0 { break; }
+            let Some(next_address) = address.checked_add(u64::from(next)) else { break };
+            address = next_address;
+        }
+    }
+    result
+}
+
+fn elf_symbol_version(
+    bin: &Binary, elf: &goblin::elf::Elf, dynamic: &DynamicElfVersions, index: usize,
+) -> Option<(u16, bool)> {
+    if let Some(version) = elf.versym.as_ref().and_then(|versions| versions.get_at(index)) {
+        return Some((version.version(), version.is_hidden()));
+    }
+    let address = dynamic.symbols?.checked_add(u64::try_from(index).ok()?.checked_mul(2)?)?;
+    let bytes: [u8; 2] = bin.read(address, 2).try_into().ok()?;
+    let raw = if bin.big_endian { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) };
+    Some((raw & 0x7fff, raw & 0x8000 != 0))
+}
+
 impl Binary {
+    pub fn arch_at(&self, address: u64) -> Arch {
+        let end = self.arm_modes.partition_point(|(start, _, _)| *start <= address);
+        end.checked_sub(1).and_then(|i| self.arm_modes.get(i))
+            .filter(|(_, limit, _)| address < *limit).map(|(_, _, arch)| *arch).unwrap_or(self.arch)
+    }
+
+    pub fn source_line(&self, address: u64) -> Option<&crate::dwarf::DebugSourceLine> {
+        let end = self.debug_source_lines.partition_point(|line| line.start <= address);
+        self.debug_source_lines[..end].iter().rev().take(64).find(|line| address < line.end)
+    }
     pub fn segment_of(&self, a: u64) -> Option<&Segment> {
         // Segments are address-sorted after loading. Start at the last segment
         // whose base is not above `a`; reverse scanning handles overlapping
@@ -420,6 +537,12 @@ fn resolve_program(path: &Path, depth: u32) -> Result<PathBuf, String> {
     })
 }
 
+pub fn source_stamp(path: &str) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}", metadata.len(), modified.as_nanos()))
+}
+
 pub fn load(path: &str) -> Result<Binary, String> {
     let picked = Path::new(path);
     let real = resolve_program(picked, 0)?;
@@ -429,7 +552,11 @@ pub fn load(path: &str) -> Result<Binary, String> {
         format!("{inside} is a folder; opened the main program inside it: {shown}")
     });
     let path = real.to_str().ok_or("The file's path can't be read as text.")?;
+    let source_stamp = source_stamp(path);
     let bytes = Arc::new(std::fs::read(path).map_err(|e| format!("Couldn't read the file: {e}"))?);
+    if source_stamp != self::source_stamp(path) {
+        return Err("The file changed while it was being read. Open it again.".into());
+    }
     let file_size = bytes.len() as u64;
     let file_name = std::path::Path::new(path)
         .file_name()
@@ -437,6 +564,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         .unwrap_or_else(|| path.to_string());
     let mut bin = Binary {
         path: path.to_string(),
+        source_stamp,
         file_name,
         format: String::new(),
         arch: Arch::Other,
@@ -444,6 +572,7 @@ pub fn load(path: &str) -> Result<Binary, String> {
         entry: None,
         segments: vec![],
         data_ranges: vec![],
+        arm_modes: vec![],
         symbols: vec![],
         data_symbols: vec![],
         debug_data_types: vec![],
@@ -461,21 +590,35 @@ pub fn load(path: &str) -> Result<Binary, String> {
         file_base: 0,
         func_hints: vec![],
         debug_protos: String::new(),
+        debug_function_protos: HashMap::new(),
         debug_noreturn: vec![],
         debug_types: String::new(),
         debug_structs: vec![],
         debug_locals: vec![],
+        debug_variables: vec![],
+        debug_source_lines: vec![],
     };
     match Object::parse(bytes.as_slice()) {
+        _ if matches!(object::FileKind::parse(bytes.as_slice()), Ok(object::FileKind::CoffBig)) => {
+            coff::load(&mut bin, bytes.as_slice())?;
+        }
         Ok(Object::Elf(elf)) => {
             load_elf(&mut bin, &elf, bytes.as_slice());
         }
         Ok(Object::PE(pe)) => {
             load_pe(&mut bin, &pe, bytes.as_slice());
             if matches!(bin.arch, Arch::X64 | Arch::Arm64 | Arch::Arm32 | Arch::Thumb) {
-                bin.func_hints = crate::hints::pe_pdata(&bin, pe.image_base as u64);
+                let directory = pe.header.optional_header.as_ref()
+                    .and_then(|header| header.data_directories.get_exception_table())
+                    .filter(|entry| entry.virtual_address != 0 && entry.size != 0)
+                    .map(|entry| (entry.virtual_address, entry.size));
+                let starts = crate::hints::pe_pdata(&bin, pe.image_base as u64, directory);
+                bin.func_hints.extend(starts);
+                bin.func_hints.sort_unstable();
+                bin.func_hints.dedup();
             }
         }
+        Ok(Object::COFF(_)) => coff::load(&mut bin, bytes.as_slice())?,
         Ok(Object::Mach(mach)) => load_mach(&mut bin, mach, bytes.as_slice())?,
         _ => {}
     }
@@ -571,6 +714,20 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         _ => {}
     }
     bin.big_endian = !elf.little_endian;
+    if elf.header.e_machine == EM_ARM {
+        // ELF mapping symbols identify instruction state. Use Thumb decoding
+        // only when all mapped code is Thumb.
+        let mut arm = false;
+        let mut thumb = false;
+        for sym in &elf.syms {
+            let Some(section) = elf.section_headers.get(sym.st_shndx as usize) else { continue };
+            if section.sh_flags as u32 & SHF_EXECINSTR == 0 { continue; }
+            let name = elf.strtab.get_at(sym.st_name).unwrap_or("");
+            arm |= name == "$a" || name.starts_with("$a.");
+            thumb |= name == "$t" || name.starts_with("$t.");
+        }
+        if thumb && !arm { bin.arch = Arch::Thumb; }
+    }
     if bin.arch != Arch::X64 && bin.arch != Arch::X86 {
         bin.arch_name = if bin.arch == Arch::Other {
             goblin::elf::header::machine_to_str(elf.header.e_machine).to_string()
@@ -578,7 +735,9 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             bin.arch.name().to_string()
         };
     }
-    bin.entry = if elf.entry != 0 { Some(elf.entry) } else { None };
+    bin.entry = if elf.entry != 0 {
+        Some(if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) { elf.entry & !1 } else { elf.entry })
+    } else { None };
     let mut section_bases = vec![None; elf.section_headers.len()];
     let mut next_object_addr = 0x1000_0000u64;
     for (section_index, sh) in elf.section_headers.iter().enumerate() {
@@ -613,6 +772,44 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             file_offset: foff,
         });
     }
+    if elf.header.e_machine == EM_ARM {
+        // Mapping symbols delimit ARM instructions, Thumb instructions and
+        // literal data within a single executable section.
+        let mut mappings: HashMap<usize, Vec<(u64, Arch)>> = HashMap::new();
+        for sym in &elf.syms {
+            let index = sym.st_shndx as usize;
+            let Some(section) = elf.section_headers.get(index) else { continue };
+            if section.sh_flags as u32 & SHF_EXECINSTR == 0 { continue; }
+            let name = elf.strtab.get_at(sym.st_name).unwrap_or("");
+            let state = match name.split('.').next().unwrap_or("") {
+                "$a" => Arch::Arm32, "$t" => Arch::Thumb, "$d" => Arch::Other, _ => continue,
+            };
+            let base = if relocatable { section_bases.get(index).copied().flatten() } else { Some(section.sh_addr) };
+            let Some(address) = base.and_then(|base| if relocatable { base.checked_add(sym.st_value) } else { Some(sym.st_value) }) else { continue };
+            mappings.entry(index).or_default().push((address, state));
+        }
+        for (index, mut entries) in mappings {
+            let section = &elf.section_headers[index];
+            let base = if relocatable { section_bases[index].unwrap_or(0) } else { section.sh_addr };
+            let Some(end) = base.checked_add(section.sh_size) else { continue };
+            entries.sort_unstable_by_key(|(address, _)| *address);
+            entries.dedup_by_key(|(address, _)| *address);
+            for (i, &(start, state)) in entries.iter().enumerate() {
+                let limit = entries.get(i + 1).map(|entry| entry.0).unwrap_or(end).min(end);
+                if start < base || start >= limit { continue; }
+                if state == Arch::Other { bin.data_ranges.push((start, limit)); }
+                else { bin.arm_modes.push((start, limit, state)); }
+            }
+        }
+        bin.arm_modes.sort_unstable_by_key(|range| range.0);
+        bin.data_ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in bin.data_ranges.drain(..) {
+            if let Some(last) = merged.last_mut().filter(|last| start <= last.1) { last.1 = last.1.max(end); }
+            else { merged.push((start, end)); }
+        }
+        bin.data_ranges = merged;
+    }
     if bin.segments.is_empty() {
         // No sections: fall back to program headers.
         for ph in &elf.program_headers {
@@ -640,6 +837,16 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         }
     }
     bin.segments.sort_by_key(|s| s.start);
+    if matches!(elf.header.e_type, ET_EXEC | ET_DYN) {
+        let applied = apply_elf_relative_relocations(bin, elf);
+        if applied != 0 {
+            bin.notes.push(format!("Applied {applied} ELF relative relocations at the image's link-time addresses."));
+        }
+        let (resolved, preemptible) = apply_elf_defined_symbol_relocations(bin, elf);
+        if resolved != 0 {
+            bin.notes.push(format!("Resolved {resolved} ELF defined-symbol relocations at link-time addresses, including {preemptible} potentially interposed references."));
+        }
+    }
     if relocatable {
         bin.entry = bin.segments.iter().find(|s| s.exec).map(|s| s.start);
         let (applied, skipped) = apply_elf_object_relocations(bin, elf, &section_bases);
@@ -681,7 +888,8 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         let sym_addr = if relocatable {
             section_bases.get(sym.st_shndx as usize).and_then(|base| *base).map(|base| base.saturating_add(sym.st_value))
         } else { Some(sym.st_value) };
-        let Some(sym_addr) = sym_addr else { continue };
+        let Some(mut sym_addr) = sym_addr else { continue };
+        if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) && sym.st_type() == goblin::elf::sym::STT_FUNC { sym_addr &= !1; }
         if sym_addr == 0 { continue; }
         let name = elf
             .strtab
@@ -699,17 +907,42 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             bin.data_symbols.push((sym_addr, clean_symbol(name)));
         }
     }
-    for sym in elf.dynsyms.iter() {
-        if sym.st_value != 0 && sym.st_shndx != 0 && sym.st_bind() != goblin::elf::sym::STB_LOCAL {
+    let dynamic_versions = dynamic_elf_versions(bin, elf);
+    let mut defined_versions = dynamic_versions.defined.clone();
+    if let Some(definitions) = &elf.verdef {
+        for definition in definitions.iter() {
+            if definition.vd_ndx <= 1 { continue; }
+            if let Some(name) = definition.iter().next().and_then(|aux| elf.dynstrtab.get_at(aux.vda_name)) {
+                defined_versions.insert(definition.vd_ndx & 0x7fff, name.to_string());
+            }
+        }
+    }
+    for (index, sym) in elf.dynsyms.iter().enumerate() {
+        if sym.st_value != 0 && sym.st_shndx != 0 && sym.st_bind() != goblin::elf::sym::STB_LOCAL
+            && matches!(sym.st_visibility(), goblin::elf::sym::STV_DEFAULT | goblin::elf::sym::STV_PROTECTED)
+        {
             if let Some(n) = elf.dynstrtab.get_at(sym.st_name) {
                 if !n.is_empty() {
-                    bin.exports.push(Export { addr: sym.st_value, name: n.to_string() });
+                    let versym = elf_symbol_version(bin, elf, &dynamic_versions, index);
+                    let version = versym.and_then(|(index, _)| defined_versions.get(&index)).cloned();
+                    let default_version = version.as_ref().and_then(|_| versym.map(|(_, hidden)| !hidden));
+                    bin.exports.push(Export { addr: sym.st_value, name: n.to_string(), version, default_version, forwarder: None, ordinal: None });
                 }
             }
         }
     }
-    let lib = elf.libraries.first().map(|s| s.to_string()).unwrap_or_default();
     bin.libraries = elf.libraries.iter().map(|s| s.to_string()).collect();
+    let mut required_versions = dynamic_versions.required.clone();
+    if let Some(needs) = &elf.verneed {
+        for need in needs.iter() {
+            let Some(library) = elf.dynstrtab.get_at(need.vn_file) else { continue };
+            for aux in need.iter() {
+                if let Some(version) = elf.dynstrtab.get_at(aux.vna_name) {
+                    required_versions.insert(aux.vna_other & 0x7fff, (library.to_string(), version.to_string()));
+                }
+            }
+        }
+    }
     for rel in elf.pltrelocs.iter().chain(elf.dynrelas.iter()).chain(elf.dynrels.iter()) {
         if rel.r_sym == 0 {
             continue;
@@ -720,8 +953,13 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
             }
             if let Some(n) = elf.dynstrtab.get_at(sym.st_name) {
                 if !n.is_empty() {
+                    let version = elf_symbol_version(bin, elf, &dynamic_versions, rel.r_sym)
+                        .and_then(|(index, _)| required_versions.get(&index));
+                    let library = version.map(|(library, _)| library.clone())
+                        .or_else(|| (bin.libraries.len() == 1).then(|| bin.libraries[0].clone())).unwrap_or_default();
                     let n = n.split('@').next().unwrap_or(n).to_string();
-                    bin.imports.push(Import { slot: rel.r_offset, name: n, library: lib.clone() });
+                    bin.imports.push(Import { slot: rel.r_offset, name: n, library,
+                        version: version.map(|(_, version)| version.clone()) });
                 }
             }
         }
@@ -730,7 +968,19 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
     bin.imports.dedup_by_key(|i| i.slot);
     if !relocatable {
         let mut function_hints = crate::hints::eh_frame(bin);
+        function_hints.extend(elf_dynamic_function_hints(bin, elf));
+        for header in &elf.program_headers {
+            if header.p_type == goblin::elf::program_header::PT_GNU_EH_FRAME {
+                function_hints.extend(crate::hints::eh_frame_header(bin, header.p_vaddr, header.p_filesz));
+            }
+            if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) && header.p_type == goblin::elf::program_header::PT_ARM_EXIDX {
+                function_hints.extend(crate::hints::arm_exidx(bin, header.p_vaddr, header.p_filesz));
+            }
+        }
         for section in &elf.section_headers {
+            if matches!(bin.arch, Arch::Arm32 | Arch::Thumb) && elf.shdr_strtab.get_at(section.sh_name) == Some(".ARM.exidx") {
+                function_hints.extend(crate::hints::arm_exidx(bin, section.sh_addr, section.sh_size));
+            }
             if elf.shdr_strtab.get_at(section.sh_name) != Some(".debug_frame")
                 || section.sh_size == 0
                 || section.sh_flags as u32 & SHF_COMPRESSED != 0
@@ -751,6 +1001,102 @@ fn load_elf(bin: &mut Binary, elf: &goblin::elf::Elf, bytes: &[u8]) {
         bin.func_hints = function_hints;
     }
     crate::btf::apply(bin, elf, bytes, &section_bases);
+}
+
+/// Recover entry points referenced by ELF dynamic initialization metadata.
+/// Read arrays from the mapped image after relative relocations have been applied.
+fn elf_dynamic_function_hints(bin: &Binary, elf: &goblin::elf::Elf) -> Vec<u64> {
+    let Some(dynamic) = &elf.dynamic else { return Vec::new() };
+    let mut hints = Vec::new();
+    let mut arrays = [(0u64, 0u64); 3];
+    for tag in &dynamic.dyns {
+        match tag.d_tag {
+            12 | 13 if bin.is_exec(tag.d_val) => hints.push(tag.d_val), // DT_INIT, DT_FINI
+            25 => arrays[0].0 = tag.d_val, // DT_INIT_ARRAY
+            27 => arrays[0].1 = tag.d_val,
+            26 => arrays[1].0 = tag.d_val, // DT_FINI_ARRAY
+            28 => arrays[1].1 = tag.d_val,
+            32 => arrays[2].0 = tag.d_val, // DT_PREINIT_ARRAY
+            33 => arrays[2].1 = tag.d_val,
+            _ => {}
+        }
+    }
+    let width = if elf.is_64 { 8 } else { 4 };
+    for (base, size) in arrays {
+        if base == 0 || size % width != 0 { continue; }
+        // Bound work on malformed files with untrusted dynamic sizes.
+        for i in 0..(size / width).min(65536) {
+            let Some(address) = base.checked_add(i * width) else { break };
+            let Some(raw) = read_elf_word(bin, address, width as usize) else { break };
+            let value = if width == 4 { raw as u32 as u64 } else { raw as u64 };
+            if value != 0 && bin.is_exec(value) { hints.push(value); }
+        }
+    }
+    hints
+}
+
+/// Map RELA relative pointers at the image's link-time virtual addresses.
+/// The analysis image has zero load bias, so REL and packed RELR entries
+/// already contain their final values. Defined-symbol relocations are handled
+/// separately; resolver relocations remain unresolved.
+fn apply_elf_relative_relocations(bin: &mut Binary, elf: &goblin::elf::Elf) -> usize {
+    use goblin::elf::{header::*, reloc::*};
+    let relative = match elf.header.e_machine {
+        EM_X86_64 => R_X86_64_RELATIVE,
+        EM_386 => R_386_RELATIVE,
+        EM_AARCH64 => R_AARCH64_RELATIVE,
+        EM_ARM => R_ARM_RELATIVE,
+        EM_RISCV => R_RISCV_RELATIVE,
+        EM_PPC => R_PPC_RELATIVE,
+        EM_PPC64 => R_PPC64_RELATIVE,
+        _ => return 0,
+    };
+    let width = if elf.is_64 { 8 } else { 4 };
+    let mut applied = 0;
+    for relocation in elf.dynrelas.iter().chain(elf.pltrelocs.iter()) {
+        if relocation.r_type != relative || relocation.r_sym != 0 { continue; }
+        let Some(addend) = relocation.r_addend else { continue };
+        if write_elf_word(bin, relocation.r_offset, width, addend) { applied += 1; }
+    }
+    applied
+}
+
+/// Resolve ordinary defined dynamic symbols in the static analysis image.
+/// Default-visible shared-library definitions may be interposed at runtime.
+/// IFUNCs, TLS, undefined symbols and resolver relocations remain unresolved.
+fn apply_elf_defined_symbol_relocations(bin: &mut Binary, elf: &goblin::elf::Elf) -> (usize, usize) {
+    use goblin::elf::{header::*, reloc::*, sym::*};
+    let (absolute, global) = match elf.header.e_machine {
+        EM_X86_64 => (R_X86_64_64, Some(R_X86_64_GLOB_DAT)),
+        EM_386 => (R_386_32, Some(R_386_GLOB_DAT)),
+        EM_AARCH64 => (R_AARCH64_ABS64, Some(R_AARCH64_GLOB_DAT)),
+        EM_ARM => (R_ARM_ABS32, Some(R_ARM_GLOB_DAT)),
+        EM_RISCV => (if elf.is_64 { R_RISCV_64 } else { R_RISCV_32 }, None),
+        EM_PPC64 => (R_PPC64_ADDR64, None),
+        _ => return (0, 0),
+    };
+    let width = if elf.is_64 { 8 } else { 4 };
+    let (mut resolved, mut preemptible) = (0, 0);
+    for relocation in elf.dynrelas.iter().chain(elf.dynrels.iter()) {
+        let is_absolute = relocation.r_type == absolute;
+        if !is_absolute && Some(relocation.r_type) != global { continue; }
+        let Some(symbol) = elf.dynsyms.get(relocation.r_sym) else { continue; };
+        if relocation.r_sym == 0 || symbol.st_shndx == 0
+            || !matches!(symbol.st_type(), STT_NOTYPE | STT_OBJECT | STT_FUNC) { continue; }
+        let addend = if is_absolute {
+            let Some(addend) = relocation.r_addend.or_else(|| read_elf_word(bin, relocation.r_offset, width)) else { continue; };
+            addend
+        } else { relocation.r_addend.unwrap_or(0) };
+        let value = symbol.st_value.wrapping_add(addend as u64);
+        if write_elf_word(bin, relocation.r_offset, width, value as i64) {
+            resolved += 1;
+            if elf.header.e_type == ET_DYN && elf.interpreter.is_none()
+                && symbol.st_bind() != STB_LOCAL && symbol.st_visibility() == STV_DEFAULT {
+                preemptible += 1;
+            }
+        }
+    }
+    (resolved, preemptible)
 }
 
 fn read_elf_word(bin: &Binary, addr: u64, width: usize) -> Option<i64> {
@@ -807,11 +1153,250 @@ fn s390_relocation_width_formula(r_type: u32) -> Option<(usize, u8)> {
     })
 }
 
+/// Apply RISC-V instruction relocations in a relocatable object. Paired
+/// PC-relative lows use the address of their matching AUIPC relocation.
+fn riscv_object_relocation(
+    bin: &mut Binary, place: u64, symbol: u64, kind: u32, addend: i64,
+    pcrel_highs: &std::collections::HashMap<u64, i128>,
+) -> bool {
+    use goblin::elf::reloc::*;
+    if bin.big_endian { return false; }
+    let absolute = symbol as i128 + addend as i128;
+    let relative = absolute - place as i128;
+    if matches!(kind, R_RISCV_RVC_BRANCH | R_RISCV_RVC_JUMP) {
+        let Some(raw) = read_elf_word(bin, place, 2) else { return false };
+        let old = raw as u16;
+        if relative & 1 != 0 { return false; }
+        let imm = relative as u16;
+        let patched = if kind == R_RISCV_RVC_BRANCH {
+            if old & 3 != 1 || !matches!(old >> 13, 6 | 7) || !(-256..256).contains(&relative) { return false; }
+            (old & !0x1c7c) | ((imm >> 8 & 1) << 12) | ((imm >> 3 & 3) << 10)
+                | ((imm >> 6 & 3) << 5) | ((imm >> 1 & 3) << 3) | ((imm >> 5 & 1) << 2)
+        } else {
+            if old & 3 != 1 || !matches!(old >> 13, 1 | 5) || !(-2048..2048).contains(&relative) { return false; }
+            (old & !0x1ffc) | ((imm >> 11 & 1) << 12) | ((imm >> 4 & 1) << 11)
+                | ((imm >> 8 & 3) << 9) | ((imm >> 10 & 1) << 8) | ((imm >> 6 & 1) << 7)
+                | ((imm >> 7 & 1) << 6) | ((imm >> 1 & 7) << 3) | ((imm >> 5 & 1) << 2)
+        };
+        return write_elf_word(bin, place, 2, patched as i64);
+    }
+    let Some(raw) = read_elf_word(bin, place, 4) else { return false };
+    let old = raw as u32;
+    // On RV64 AUIPC/LUI sign-extend the rounded 20-bit high part.
+    let signed32 = |v: i128| (i32::MIN as i128..=0x7fff_f7ff).contains(&v);
+    let high = |v: i128| (((v + 0x800) >> 12) as u32 & 0xfffff) << 12;
+    let low_i = |ins: u32, v: i128| (ins & 0x000f_ffff) | ((v as u32 & 0xfff) << 20);
+    let patched = match kind {
+        R_RISCV_BRANCH if old & 0x7f == 0x63 && relative & 1 == 0 && (-4096..4096).contains(&relative) => {
+            let v = relative as u32;
+            (old & !0xfe00_0f80) | ((v >> 12 & 1) << 31) | ((v >> 5 & 0x3f) << 25)
+                | ((v >> 1 & 0xf) << 8) | ((v >> 11 & 1) << 7)
+        }
+        R_RISCV_JAL if old & 0x7f == 0x6f && relative & 1 == 0 && (-(1 << 20)..(1 << 20)).contains(&relative) => {
+            let v = relative as u32;
+            (old & 0xfff) | ((v >> 20 & 1) << 31) | ((v >> 1 & 0x3ff) << 21)
+                | ((v >> 11 & 1) << 20) | ((v >> 12 & 0xff) << 12)
+        }
+        R_RISCV_CALL | R_RISCV_CALL_PLT if old & 0x7f == 0x17 && signed32(relative) && relative & 1 == 0 => {
+            let Some(second) = read_elf_word(bin, place.saturating_add(4), 4).map(|v| v as u32) else { return false };
+            if second & 0x707f != 0x67 || (old >> 7 & 31) != (second >> 15 & 31) { return false; }
+            let first = (old & 0xfff) | high(relative);
+            return write_elf_word(bin, place, 4, first as i64)
+                && write_elf_word(bin, place + 4, 4, low_i(second, relative) as i64);
+        }
+        R_RISCV_PCREL_HI20 if old & 0x7f == 0x17 && signed32(relative) => (old & 0xfff) | high(relative),
+        R_RISCV_HI20 if old & 0x7f == 0x37 && signed32(absolute) => (old & 0xfff) | high(absolute),
+        R_RISCV_LO12_I | R_RISCV_LO12_S | R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S => {
+            let value = if matches!(kind, R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S) {
+                if addend != 0 { return false; }
+                let Some(value) = pcrel_highs.get(&symbol) else { return false };
+                *value
+            } else { absolute };
+            if matches!(kind, R_RISCV_LO12_S | R_RISCV_PCREL_LO12_S) {
+                if !matches!(old & 0x7f, 0x23 | 0x27) { return false; }
+                let v = value as u32;
+                (old & !0xfe00_0f80) | ((v >> 5 & 0x7f) << 25) | ((v & 31) << 7)
+            } else {
+                if !matches!(old & 0x7f, 0x03 | 0x07 | 0x13 | 0x1b | 0x67) { return false; }
+                low_i(old, value)
+            }
+        }
+        _ => return false,
+    };
+    write_elf_word(bin, place, 4, patched as i64)
+}
+
+/// Apply ARM-state instruction and PREL31 relocations without a linker.
+/// Interworking branches and out-of-range targets require linker veneers.
+fn arm_object_relocation(bin: &mut Binary, place: u64, symbol: u64, kind: u32, explicit: Option<i64>) -> bool {
+    use goblin::elf::reloc::*;
+    let Some(raw) = read_elf_word(bin, place, 4) else { return false };
+    let instruction = raw as u32;
+    let patched = match kind {
+        R_ARM_PC24 | R_ARM_CALL | R_ARM_JUMP24 => {
+            if symbol & 1 != 0 || instruction & 0x0e00_0000 != 0x0a00_0000
+                || instruction >> 28 == 15 { return false; }
+            let implicit = (((instruction & 0x00ff_ffff) << 8) as i32 >> 6) as i64;
+            let value = symbol as i128 + explicit.unwrap_or(implicit) as i128 - place as i128;
+            if value % 4 != 0 || !(-(1i128 << 25)..(1i128 << 25)).contains(&value) { return false; }
+            (instruction & 0xff00_0000) | ((value >> 2) as u32 & 0x00ff_ffff)
+        }
+        R_ARM_PREL31 => {
+            let implicit = ((instruction << 1) as i32 >> 1) as i64;
+            let value = symbol as i128 + explicit.unwrap_or(implicit) as i128 - place as i128;
+            if !(-(1i128 << 30)..(1i128 << 30)).contains(&value) { return false; }
+            (instruction & 0x8000_0000) | (value as u32 & 0x7fff_ffff)
+        }
+        R_ARM_MOVW_ABS_NC | R_ARM_MOVT_ABS | R_ARM_MOVW_PREL_NC | R_ARM_MOVT_PREL => {
+            let high = matches!(kind, R_ARM_MOVT_ABS | R_ARM_MOVT_PREL);
+            let opcode = if high { 0x0340_0000 } else { 0x0300_0000 };
+            if instruction & 0x0ff0_0000 != opcode { return false; }
+            let literal = ((instruction >> 4) & 0xf000) | (instruction & 0xfff);
+            let addend = explicit.unwrap_or(literal as i16 as i64);
+            let mut value = symbol as i128 + addend as i128;
+            if matches!(kind, R_ARM_MOVW_PREL_NC | R_ARM_MOVT_PREL) { value -= place as i128; }
+            let imm = if high { (value >> 16) as u32 & 0xffff } else { value as u32 & 0xffff };
+            (instruction & !0x000f_0fff) | ((imm & 0xf000) << 4) | (imm & 0xfff)
+        }
+        _ => return false,
+    };
+    write_elf_word(bin, place, 4, patched as i32 as i64)
+}
+
+/// Relocate Thumb-2 instructions as two ordered halfwords.
+fn thumb_object_relocation(bin: &mut Binary, place: u64, symbol: u64, kind: u32,
+    explicit: Option<i64>, thumb_target: bool) -> bool
+{
+    use goblin::elf::reloc::*;
+    if matches!(kind, ARM_THM_JUMP11 | ARM_THM_JUMP8) {
+        if !thumb_target { return false; }
+        let Some(raw) = read_elf_word(bin, place, 2) else { return false };
+        let insn = raw as u16;
+        let (mask, bits) = if kind == ARM_THM_JUMP11 {
+            if insn & 0xf800 != 0xe000 { return false; }
+            (0x7ffu16, 12u32)
+        } else {
+            if insn & 0xf000 != 0xd000 || insn & 0x0f00 >= 0x0e00 { return false; }
+            (0xffu16, 9u32)
+        };
+        let encoded = u32::from(insn & mask) << 1;
+        let implicit = ((encoded << (32 - bits)) as i32 >> (32 - bits)) as i64;
+        let value = (symbol & !1) as i128 + explicit.unwrap_or(implicit) as i128 - place as i128;
+        let limit = 1i128 << (bits - 1);
+        if value & 1 != 0 || !(-limit..limit).contains(&value) { return false; }
+        let patched = (insn & !mask) | ((value >> 1) as u16 & mask);
+        return write_elf_word(bin, place, 2, patched as i64);
+    }
+    let Some(next) = place.checked_add(2) else { return false };
+    let (Some(first), Some(second)) = (read_elf_word(bin, place, 2), read_elf_word(bin, next, 2))
+        else { return false };
+    let (first, second) = (first as u16, second as u16);
+    let (a, b) = match kind {
+        // Goblin names R_ARM_THM_CALL R_ARM_THM_PC22.
+        R_ARM_THM_JUMP19 => {
+            if !thumb_target || first & 0xf800 != 0xf000 || second & 0xd000 != 0x8000
+                || first & 0x03c0 >= 0x0380 { return false; }
+            let encoded = (((first as u32 >> 10) & 1) << 20)
+                | (((second as u32 >> 11) & 1) << 19) | (((second as u32 >> 13) & 1) << 18)
+                | ((first as u32 & 0x3f) << 12) | ((second as u32 & 0x7ff) << 1);
+            let implicit = ((encoded << 11) as i32 >> 11) as i64;
+            let value = (symbol & !1) as i128 + explicit.unwrap_or(implicit) as i128 - place as i128;
+            if value & 1 != 0 || !(-(1i128 << 20)..(1i128 << 20)).contains(&value) { return false; }
+            let value = value as u32;
+            ((first & 0xfbc0) | ((value >> 10) as u16 & 0x400) | ((value >> 12) as u16 & 0x3f),
+             (second & 0xd000) | ((value >> 5) as u16 & 0x2000)
+                | ((value >> 8) as u16 & 0x800) | ((value >> 1) as u16 & 0x7ff))
+        }
+        R_ARM_THM_PC22 | R_ARM_THM_JUMP24 => {
+            let opcode = if kind == R_ARM_THM_PC22 { 0xd000 } else { 0x9000 };
+            if !thumb_target || first & 0xf800 != 0xf000 || second & 0xd000 != opcode {
+                return false;
+            }
+            let sign = (first as u32 >> 10) & 1;
+            let j1 = (second as u32 >> 13) & 1;
+            let j2 = (second as u32 >> 11) & 1;
+            let i1 = (!(j1 ^ sign)) & 1;
+            let i2 = (!(j2 ^ sign)) & 1;
+            let encoded = (sign << 24) | (i1 << 23) | (i2 << 22)
+                | ((first as u32 & 0x3ff) << 12) | ((second as u32 & 0x7ff) << 1);
+            let implicit = ((encoded << 7) as i32 >> 7) as i64;
+            let value = (symbol & !1) as i128 + explicit.unwrap_or(implicit) as i128 - place as i128;
+            if value & 1 != 0 || !(-(1i128 << 24)..(1i128 << 24)).contains(&value) { return false; }
+            let value = value as u32;
+            let sign = (value >> 24) & 1;
+            let j1 = (!(value >> 23) ^ sign) & 1;
+            let j2 = (!(value >> 22) ^ sign) & 1;
+            ((first & 0xf800) | ((sign as u16) << 10) | ((value >> 12) as u16 & 0x3ff),
+             (second & 0xd000) | ((j1 as u16) << 13) | ((j2 as u16) << 11) | ((value >> 1) as u16 & 0x7ff))
+        }
+        R_ARM_THM_MOVW_ABS_NC | R_ARM_THM_MOVT_ABS | R_ARM_THM_MOVW_PREL_NC | R_ARM_THM_MOVT_PREL => {
+            let high = matches!(kind, R_ARM_THM_MOVT_ABS | R_ARM_THM_MOVT_PREL);
+            if first & 0xfbf0 != if high { 0xf2c0 } else { 0xf240 } || second & 0x8000 != 0 {
+                return false;
+            }
+            let literal = ((first & 0xf) << 12) | ((first & 0x400) << 1)
+                | ((second & 0x7000) >> 4) | (second & 0xff);
+            let mut value = symbol as i128 + explicit.unwrap_or(literal as i16 as i64) as i128;
+            if matches!(kind, R_ARM_THM_MOVW_PREL_NC | R_ARM_THM_MOVT_PREL) { value -= place as i128; }
+            let imm = if high { (value >> 16) as u16 } else { value as u16 };
+            ((first & 0xfbf0) | ((imm >> 1) & 0x400) | (imm >> 12),
+             (second & 0x8f00) | ((imm << 4) & 0x7000) | (imm & 0xff))
+        }
+        _ => return false,
+    };
+    write_elf_word(bin, place, 2, a as i64) && write_elf_word(bin, next, 2, b as i64)
+}
+
 fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases: &[Option<u64>]) -> (usize, usize) {
     use goblin::elf::header::*;
     use goblin::elf::reloc::*;
     let mut applied = 0usize;
     let mut skipped = 0usize;
+    // PIC objects refer to linker-created GOT slots. Provide an analysis
+    // image of those slots without changing the instructions or pretending
+    // that an undefined symbol's runtime address is known.
+    let mut got_slots = HashMap::<usize, u64>::new();
+    if matches!(elf.header.e_machine, EM_X86_64 | EM_AARCH64) {
+        let mut symbols = std::collections::BTreeSet::new();
+        for (index, relocs) in &elf.shdr_relocs {
+            let Some(section) = elf.section_headers.get(*index) else { continue };
+            let symtab = elf.section_headers.get(section.sh_link as usize)
+                .and_then(|sh| elf.shdr_strtab.get_at(sh.sh_name));
+            if symtab != Some(".symtab") || bases.get(section.sh_info as usize).copied().flatten().is_none() { continue; }
+            for rel in relocs.iter().filter(|rel| match elf.header.e_machine {
+                EM_X86_64 => matches!(rel.r_type, 9 | 41 | 42),
+                EM_AARCH64 => matches!(rel.r_type, 311 | 312),
+                _ => false,
+            }) {
+                if symbols.len() < 65_536 { symbols.insert(rel.r_sym); }
+            }
+        }
+        let start = bin.segments.iter().map(Segment::end).max().unwrap_or(0)
+            .checked_add(0x1fff).map(|address| address & !0xfff);
+        if let Some(start) = start {
+            let mut data = Vec::new();
+            for index in symbols {
+                let Some(sym) = elf.syms.get(index) else { continue };
+                let name = elf.strtab.get_at(sym.st_name).unwrap_or("");
+                let target = object_symbol_addr(&sym, bases);
+                let undefined = sym.st_shndx == 0 && !name.is_empty();
+                if target.is_none() && !undefined { continue; }
+                let Some(slot) = start.checked_add(data.len() as u64) else { break };
+                got_slots.insert(index, slot);
+                data.extend_from_slice(&target.unwrap_or(0).to_le_bytes());
+                if undefined {
+                    bin.imports.push(Import { slot, name: name.into(), library: String::new(), version: None });
+                } else if !name.is_empty() {
+                    bin.data_symbols.push((slot, format!("__got_{name}")));
+                }
+            }
+            if !data.is_empty() {
+                bin.segments.push(Segment { name: ".got (analysis)".into(), start,
+                    size: data.len() as u64, file_len: 0, data: Arc::new(data),
+                    exec: false, write: true, file_offset: None });
+            }
+        }
+    }
     for (relsec_index, relocs) in &elf.shdr_relocs {
         let Some(relsec) = elf.section_headers.get(*relsec_index) else { continue };
         let target_index = relsec.sh_info as usize;
@@ -819,10 +1404,86 @@ fn apply_elf_object_relocations(bin: &mut Binary, elf: &goblin::elf::Elf, bases:
         let symtab_name = elf.section_headers.get(relsec.sh_link as usize)
             .and_then(|sh| elf.shdr_strtab.get_at(sh.sh_name)).unwrap_or("");
         let symtab = match symtab_name { ".symtab" => &elf.syms, ".dynsym" => &elf.dynsyms, _ => { skipped += relocs.len(); continue } };
+        let mut riscv_highs = std::collections::HashMap::new();
+        if elf.header.e_machine == EM_RISCV {
+            for rel in relocs.iter().filter(|rel| rel.r_type == R_RISCV_PCREL_HI20) {
+                let Some(symbol) = symtab.get(rel.r_sym).and_then(|sym| object_symbol_addr(&sym, bases)) else { continue };
+                let Some(addend) = rel.r_addend else { continue };
+                let Some(place) = target_base.checked_add(rel.r_offset) else { continue };
+                let delta = symbol as i128 + addend as i128 - place as i128;
+                if (i32::MIN as i128..=0x7fff_f7ff).contains(&delta)
+                    && read_elf_word(bin, place, 4).is_some_and(|word| word as u32 & 0x7f == 0x17)
+                {
+                    riscv_highs.insert(place, delta);
+                }
+            }
+        }
         for rel in relocs.iter() {
+            if elf.header.e_machine == EM_RISCV && matches!(rel.r_type, R_RISCV_NONE | R_RISCV_RELAX) {
+                // Relaxation hints do not change the unrelaxed instruction stream.
+                continue;
+            }
             let Some(sym) = symtab.get(rel.r_sym) else { skipped += 1; continue };
-            let Some(s) = object_symbol_addr(&sym, bases) else { skipped += 1; continue };
             let place = target_base.saturating_add(rel.r_offset);
+            if elf.header.e_machine == EM_AARCH64 && matches!(rel.r_type, 311 | 312) && symtab_name == ".symtab" {
+                let ok = got_slots.get(&rel.r_sym).zip(rel.r_addend).is_some_and(|(slot, addend)| {
+                    let target = i128::from(*slot) + i128::from(addend);
+                    if !(0..=u64::MAX as i128).contains(&target) { return false; }
+                    let Some(word) = read_elf_word(bin, place, 4) else { return false; };
+                    let word = word as u32;
+                    let patched = if rel.r_type == 311 {
+                        // ADRP encodes a signed 21-bit page displacement.
+                        let pages = (target >> 12) - (i128::from(place) >> 12);
+                        if word & 0x9f00_0000 != 0x9000_0000 || !(-(1 << 20)..(1 << 20)).contains(&pages) { return false; }
+                        let imm = pages as u32 & 0x1f_ffff;
+                        (word & !0x60ff_ffe0) | ((imm & 3) << 29) | ((imm >> 2) << 5)
+                    } else {
+                        // LDR Xn, [Xm, #imm] scales its immediate by eight.
+                        if word & 0xffc0_0000 != 0xf940_0000 || target & 7 != 0 { return false; }
+                        (word & !0x003f_fc00) | (((target as u32 & 0xfff) >> 3) << 10)
+                    };
+                    write_elf_word(bin, place, 4, i64::from(patched))
+                });
+                if ok { applied += 1; } else { skipped += 1; }
+                continue;
+            }
+            if elf.header.e_machine == EM_X86_64 && matches!(rel.r_type, 9 | 41 | 42) && symtab_name == ".symtab" {
+                let value = got_slots.get(&rel.r_sym).zip(rel.r_addend)
+                    .map(|(slot, addend)| i128::from(*slot) + i128::from(addend) - i128::from(place));
+                if value.is_some_and(|value| i32::try_from(value).is_ok()
+                    && write_elf_word(bin, place, 4, value as i64)) { applied += 1; }
+                else { skipped += 1; }
+                continue;
+            }
+            let Some(s) = object_symbol_addr(&sym, bases) else { skipped += 1; continue };
+            if elf.header.e_machine == EM_RISCV && matches!(rel.r_type,
+                R_RISCV_BRANCH | R_RISCV_JAL | R_RISCV_CALL | R_RISCV_CALL_PLT |
+                R_RISCV_PCREL_HI20 | R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S |
+                R_RISCV_HI20 | R_RISCV_LO12_I | R_RISCV_LO12_S | R_RISCV_RVC_BRANCH | R_RISCV_RVC_JUMP)
+            {
+                if rel.r_addend.is_some_and(|addend| riscv_object_relocation(bin, place, s, rel.r_type, addend, &riscv_highs)) {
+                    applied += 1;
+                } else { skipped += 1; }
+                continue;
+            }
+            if elf.header.e_machine == EM_ARM && matches!(rel.r_type,
+                R_ARM_THM_PC22 | R_ARM_THM_JUMP24 | R_ARM_THM_JUMP19 | ARM_THM_JUMP11 |
+                ARM_THM_JUMP8 | R_ARM_THM_MOVW_ABS_NC |
+                R_ARM_THM_MOVT_ABS | R_ARM_THM_MOVW_PREL_NC | R_ARM_THM_MOVT_PREL)
+            {
+                let thumb_target = s & 1 != 0 || (sym.st_type() == goblin::elf::sym::STT_SECTION && bin.arch == Arch::Thumb);
+                if thumb_object_relocation(bin, place, s, rel.r_type, rel.r_addend, thumb_target) { applied += 1; }
+                else { skipped += 1; }
+                continue;
+            }
+            if elf.header.e_machine == EM_ARM && matches!(rel.r_type,
+                R_ARM_PC24 | R_ARM_CALL | R_ARM_JUMP24 | R_ARM_PREL31 |
+                R_ARM_MOVW_ABS_NC | R_ARM_MOVT_ABS | R_ARM_MOVW_PREL_NC | R_ARM_MOVT_PREL)
+            {
+                if arm_object_relocation(bin, place, s, rel.r_type, rel.r_addend) { applied += 1; }
+                else { skipped += 1; }
+                continue;
+            }
             if elf.header.e_machine == 247 {
                 match rel.r_type {
                     // R_BPF_64_64 relocates the two immediate halves of an
@@ -1004,6 +1665,7 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
             slot: base + imp.rva as u64,
             name: imp.name.to_string(),
             library: imp.dll.to_string(),
+            version: None,
         });
     }
     bin.libraries = pe.libraries.iter().map(|s| s.to_string()).collect();
@@ -1012,10 +1674,49 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
             bin.libraries.push(library);
         }
     }
+    let mut named_ordinals = HashMap::new();
+    let mut named_indices = std::collections::HashSet::new();
+    if let Some(data) = &pe.export_data {
+        for (&name_rva, &index) in data.export_name_pointer_table.iter().zip(&data.export_ordinal_table) {
+            let bytes = bin.read(base.saturating_add(name_rva as u64), 4096);
+            let Some(end) = bytes.iter().position(|b| *b == 0) else { continue };
+            let name = String::from_utf8_lossy(&bytes[..end]).into_owned();
+            if let Some(ordinal) = data.export_directory_table.ordinal_base.checked_add(u32::from(index)) {
+                named_ordinals.insert(name, ordinal);
+                named_indices.insert(usize::from(index));
+            }
+        }
+    }
     for e in &pe.exports {
+        if e.rva == 0 { continue; }
         if let Some(n) = e.name {
-            bin.exports.push(Export { addr: base + e.rva as u64, name: n.to_string() });
-            bin.symbols.push((base + e.rva as u64, n.to_string()));
+            let forwarder = e.reexport.as_ref().map(|target| match target {
+                goblin::pe::export::Reexport::DLLName { export, lib } => format!("{lib}.{export}"),
+                goblin::pe::export::Reexport::DLLOrdinal { ordinal, lib } => format!("{lib}.#{ordinal}"),
+            });
+            bin.exports.push(Export { addr: base + e.rva as u64, name: n.to_string(), version: None, default_version: None, forwarder: forwarder.clone(), ordinal: named_ordinals.get(n).copied() });
+            if forwarder.is_none() { bin.symbols.push((base + e.rva as u64, n.to_string())); }
+        }
+    }
+    if let Some(data) = &pe.export_data {
+        use goblin::pe::export::ExportAddressTableEntry;
+        for (index, entry) in data.export_address_table.iter().enumerate() {
+            if named_indices.contains(&index) { continue; }
+            let Some(ordinal) = u32::try_from(index).ok().and_then(|i| data.export_directory_table.ordinal_base.checked_add(i)) else { continue };
+            let (rva, forward) = match *entry {
+                ExportAddressTableEntry::ExportRVA(rva) => (rva, false),
+                ExportAddressTableEntry::ForwarderRVA(rva) => (rva, true),
+            };
+            if rva == 0 { continue; } // Empty address-table slot.
+            let addr = base.saturating_add(rva as u64);
+            let forwarder = if forward {
+                let bytes = bin.read(addr, 4096);
+                let Some(end) = bytes.iter().position(|b| *b == 0) else { continue };
+                Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+            } else { None };
+            let name = format!("ordinal_{ordinal}");
+            bin.exports.push(Export { addr, name: name.clone(), version: None, default_version: None, forwarder: forwarder.clone(), ordinal: Some(ordinal) });
+            if forwarder.is_none() { bin.symbols.push((addr, name)); }
         }
     }
     let mut pdb_candidates = vec![PathBuf::from(&bin.path).with_extension("pdb")];
@@ -1033,7 +1734,7 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
         }
     }
     for candidate in pdb_candidates {
-        let Some((symbols, data_symbols, protos, noreturn, enum_decls, pdb_structs, pdb_locals)) = crate::pdb::symbols(&candidate, (bin.bitness() / 8) as u32) else { continue };
+        let Some((symbols, data_symbols, protos, noreturn, enum_decls, pdb_structs, pdb_locals, pdb_variables)) = crate::pdb::symbols(&candidate, (bin.bitness() / 8) as u32) else { continue };
         let mut added = 0;
         let mut added_data = 0;
         for (rva, name) in symbols {
@@ -1069,13 +1770,23 @@ fn load_pe(bin: &mut Binary, pe: &goblin::pe::PE, bytes: &[u8]) {
             local.function = base.saturating_add(local.function);
             local
         }));
+        bin.debug_variables.extend(pdb_variables.into_iter().map(|mut variable| {
+            variable.function = base.saturating_add(variable.function);
+            for location in &mut variable.locations {
+                if let Some((start, end)) = location.range {
+                    location.range = Some((base.saturating_add(start), base.saturating_add(end)));
+                }
+            }
+            variable
+        }));
+        // Prefer CodeView's recorded layouts and enum widths to parsed C text.
+        for def in pdb_structs {
+            if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
+        }
         for decl in enum_decls.iter().filter(|decl| !decl.starts_with("typedef ")) {
             if let Ok(def) = crate::types::parse_c_for_binary(decl, bin, &bin.debug_structs) {
                 if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
             }
-        }
-        for def in pdb_structs {
-            if !bin.debug_structs.iter().any(|existing| existing.name == def.name) { bin.debug_structs.push(def); }
         }
         for decl in enum_decls.iter().filter(|decl| decl.starts_with("typedef ")) {
             if let Ok(def) = crate::types::parse_c_for_binary(decl, bin, &bin.debug_structs) {
@@ -1144,7 +1855,7 @@ fn add_pe_delay_imports(bin: &mut Binary, pe: &goblin::pe::PE, base: u64) -> Vec
             } else {
                 read_string(is_rva(attrs, raw & 0x7fff_ffff).saturating_add(2)).unwrap_or_else(|| "<unnamed>".into())
             };
-            discovered.push(Import { slot: iat_addr.saturating_add(slot * ptr_size), name, library: library.clone() });
+            discovered.push(Import { slot: iat_addr.saturating_add(slot * ptr_size), name, library: library.clone(), version: None });
         }
     }
     bin.imports.extend(discovered);
@@ -1437,15 +2148,14 @@ fn load_macho(bin: &mut Binary, m: &goblin::mach::MachO, slice: &[u8]) {
                 slot: i.address,
                 name: i.name.to_string(),
                 library: i.dylib.to_string(),
+                version: None,
             });
         }
     }
-    if bin.imports.is_empty() {
-        chained_imports(bin, m);
-    }
+    chained_fixups(bin, m);
     if let Ok(exps) = m.exports() {
         for e in exps {
-            bin.exports.push(Export { addr: text_base + e.offset, name: e.name.clone() });
+            bin.exports.push(Export { addr: text_base + e.offset, name: e.name.clone(), version: None, default_version: None, forwarder: None, ordinal: None });
         }
     }
     bin.libraries = m.libs.iter().filter(|l| **l != "self").map(|s| s.to_string()).collect();
@@ -1518,8 +2228,9 @@ fn apply_macho_object_relocations(
     (applied, skipped)
 }
 
-/// Imports from `LC_DYLD_CHAINED_FIXUPS` (what current arm64 Mach-O files use instead of bind opcodes).
-fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
+/// Decode imports and image-relative pointers from `LC_DYLD_CHAINED_FIXUPS`.
+/// Authenticated pointers are represented as their unsigned analysis addresses.
+fn chained_fixups(bin: &mut Binary, m: &goblin::mach::MachO) {
     use goblin::mach::load_command::CommandVariant;
     let Some((off, size)) = m.load_commands.iter().find_map(|lc| match &lc.command {
         CommandVariant::DyldChainedFixups(c) => Some((c.dataoff as usize, c.datasize as usize)),
@@ -1593,6 +2304,7 @@ fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
         let extra_count = (seg_end - extra_starts) / 2;
         // find the segment this belongs to (offset is relative to the image's first segment address)
         let Some(base) = m.segments.iter().find(|s| s.name().map(|n| n == "__TEXT").unwrap_or(false)).map(|s| s.vmaddr) else { continue };
+        let max_valid_pointer = seg.checked_add(16).and_then(u32_at).unwrap_or(0);
         let Some(vm) = base.checked_add(seg_off) else { continue };
         let Some(sg) = m.segments.iter().find(|s| s.vmaddr == vm) else { continue };
         let (stride, next_shift, next_bits, pointer_width) = match ptr_fmt {
@@ -1649,7 +2361,17 @@ fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
                     };
                     if bind {
                         if let Some((name, lib)) = imps.get(ord) {
-                            bin.imports.push(Import { slot: addr, name: name.clone(), library: lib.clone() });
+                            bin.imports.push(Import { slot: addr, name: name.clone(), library: lib.clone(), version: None });
+                        }
+                    } else if ptr_fmt == 3 {
+                        if let Some(value) = macho_chained_32_value(v as u32, max_valid_pointer) {
+                            bin.write(addr, &value.to_le_bytes());
+                        }
+                    } else if let Some(target) = macho_chained_rebase(ptr_fmt, v, base) {
+                        // Read chain links from the original segment bytes above.
+                        // The mapped image receives the decoded link-time address.
+                        if pointer_width == 8 {
+                            bin.write(addr, &target.to_le_bytes());
                         }
                     }
                     let next = (v >> next_shift) & ((1u64 << next_bits) - 1);
@@ -1660,6 +2382,43 @@ fn chained_imports(bin: &mut Binary, m: &goblin::mach::MachO) {
                 }
             }
         }
+    }
+}
+
+/// Decode a DYLD_CHAINED_PTR_32 rebase or an in-chain non-pointer value.
+fn macho_chained_32_value(value: u32, max_valid_pointer: u32) -> Option<u32> {
+    if value >> 31 != 0 { return None; }
+    let target = value & 0x03FF_FFFF;
+    if target > max_valid_pointer {
+        let bias = (0x0400_0000u64 + u64::from(max_valid_pointer)) / 2;
+        Some(target.wrapping_sub(bias as u32))
+    } else {
+        Some(target)
+    }
+}
+
+/// Decode non-bind 64-bit chained pointers. The high byte is restored after
+/// adding the image base for offset formats. Authentication metadata is omitted.
+fn macho_chained_rebase(format: u16, value: u64, base: u64) -> Option<u64> {
+    match format {
+        2 | 6 => {
+            if value >> 63 != 0 { return None; }
+            let target = value & ((1u64 << 36) - 1);
+            let high = (value >> 36) & 0xFF;
+            let target = if format == 6 { base.checked_add(target)? } else { target };
+            Some(target | (high << 56))
+        }
+        1 | 9 | 12 => {
+            if (value >> 62) & 1 != 0 { return None; }
+            if value >> 63 != 0 {
+                return base.checked_add(value & 0xFFFF_FFFF);
+            }
+            let target = value & ((1u64 << 43) - 1);
+            let high = (value >> 43) & 0xFF;
+            let target = if format == 1 { target } else { base.checked_add(target)? };
+            Some(target | (high << 56))
+        }
+        _ => None,
     }
 }
 
@@ -1683,6 +2442,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
     });
     let mut bin = Binary {
         path: spec.path.clone(),
+        source_stamp: source_stamp(&spec.path),
         file_name: spec.name.clone(),
         format: spec.format.clone(),
         arch: spec.arch,
@@ -1690,6 +2450,7 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         entry: spec.entry.or_else(|| spec.segs.first().map(|s| s.0)),
         segments: vec![],
         data_ranges: vec![],
+        arm_modes: vec![],
         symbols: vec![],
         data_symbols: vec![],
         debug_data_types: vec![],
@@ -1707,10 +2468,13 @@ pub fn raw_binary(spec: &RawSpec) -> Binary {
         file_base: 0,
         func_hints: vec![],
         debug_protos: String::new(),
+        debug_function_protos: HashMap::new(),
         debug_noreturn: vec![],
         debug_types: String::new(),
         debug_structs: vec![],
         debug_locals: vec![],
+        debug_variables: vec![],
+        debug_source_lines: vec![],
     };
     for (i, (start, data)) in spec.segs.iter().enumerate() {
         bin.segments.push(Segment {
@@ -1810,6 +2574,29 @@ pub fn parse_srec(text: &str) -> Option<Vec<(u64, Vec<u8>)>> {
 #[cfg(test)]
 mod raw_tests {
     use super::*;
+    #[test]
+    fn chained_rebase_formats_preserve_targets_and_reject_binds() {
+        let base = 0x1_0000_0000;
+        assert_eq!(macho_chained_rebase(2, 0x1234 | (3 << 51), base), Some(0x1234));
+        assert_eq!(macho_chained_rebase(6, 0x1234 | (3 << 51), base), Some(base + 0x1234));
+        assert_eq!(macho_chained_rebase(9, 0x1234 | (0xAB << 43), base), Some(0xAB00_0001_0000_1234));
+        assert_eq!(macho_chained_rebase(1, 0x1234, base), Some(0x1234));
+        for format in [1, 9, 12] {
+            assert_eq!(macho_chained_rebase(format, (1 << 63) | 0x1234, base), Some(base + 0x1234));
+            assert_eq!(macho_chained_rebase(format, 1 << 62, base), None);
+        }
+        assert_eq!(macho_chained_rebase(6, 1 << 63, base), None);
+        assert_eq!(macho_chained_rebase(6, 1, u64::MAX), None);
+        assert_eq!(macho_chained_rebase(3, 1, base), None);
+    }
+    #[test]
+    fn chained_32_restores_pointers_and_non_pointer_values() {
+        assert_eq!(macho_chained_32_value(0x1234 | (3 << 26), 0x200000), Some(0x1234));
+        assert_eq!(macho_chained_32_value(0x200000, 0x200000), Some(0x200000));
+        assert_eq!(macho_chained_32_value(0x2100000, 0x200000), Some(0));
+        assert_eq!(macho_chained_32_value(0x20FFFFF, 0x200000), Some(u32::MAX));
+        assert_eq!(macho_chained_32_value(0x80000001, 0x200000), None);
+    }
     #[test]
     fn hex_forms() {
         assert_eq!(parse_hex_text("48 8B EC"), vec![0x48, 0x8b, 0xec]);
